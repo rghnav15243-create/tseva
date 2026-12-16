@@ -259,3 +259,221 @@ fn bilinear(img: &Linear, x: f32, y: f32, k: usize) -> Option<f32> {
     let b = d[(yb * iw + xa) * 3 + k] * (1.0 - tx) + d[(yb * iw + xb) * 3 + k] * tx;
     Some(a * (1.0 - ty) + b * ty)
 }
+
+/// Upright: what to straighten. Level = horizon only (rotation); Vertical = rotation and
+/// converging verticals; Full = rotation, vertical and horizontal perspective; Auto = Full
+/// held back to a natural-looking amount.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Upright {
+    Auto,
+    Level,
+    Vertical,
+    Full,
+}
+
+/// Upright: the Angle, Vertical and Horizontal settings that make the photo's straight lines
+/// level and plumb, or None when there aren't enough clear lines.
+pub fn upright(img: &Linear, p: &Params, mode: Upright) -> Option<(f32, f32, f32)> {
+    use rayon::prelude::*;
+    let step = (img.width.max(img.height) / 1000).max(1) as usize;
+    let (w, h) = (img.width as usize / step, img.height as usize / step);
+    if w < 32 || h < 32 {
+        return None;
+    }
+    let iw = img.width as usize;
+    let g: Vec<f32> = (0..w * h)
+        .into_par_iter()
+        .map(|i| {
+            let (x, y) = ((i % w) * step, (i / w) * step);
+            let j = (y * iw + x) * 3;
+            (0.2126 * img.data[j] + 0.7152 * img.data[j + 1] + 0.0722 * img.data[j + 2]).max(0.0).powf(1.0 / 2.2)
+        })
+        .collect();
+    // Gradients, then the structure tensor over a 7×7 window: straight edges are strong and
+    // point the same way all along (coherent); leaves and grass are not.
+    let mut gxx = vec![0f32; w * h];
+    let mut gyy = vec![0f32; w * h];
+    let mut gxy = vec![0f32; w * h];
+    let mut grad = vec![(0f32, 0f32); w * h];
+    for y in 1..h - 1 {
+        for x in 1..w - 1 {
+            let a = |dx: isize, dy: isize| g[(y as isize + dy) as usize * w + (x as isize + dx) as usize];
+            let gx = a(1, -1) + 2.0 * a(1, 0) + a(1, 1) - a(-1, -1) - 2.0 * a(-1, 0) - a(-1, 1);
+            let gy = a(-1, 1) + 2.0 * a(0, 1) + a(1, 1) - a(-1, -1) - 2.0 * a(0, -1) - a(1, -1);
+            let k = y * w + x;
+            (gxx[k], gyy[k], gxy[k], grad[k]) = (gx * gx, gy * gy, gx * gy, (gx, gy));
+        }
+    }
+    let sum = |v: &[f32]| box_sum(v, w, h, 3);
+    let (sxx, syy, sxy) = (sum(&gxx), sum(&gyy), sum(&gxy));
+    // Edge points: position (source pixels) and line direction (unit), with a weight.
+    let mut pts: Vec<([f32; 2], [f32; 2], f32)> = Vec::new();
+    for y in 4..h - 4 {
+        for x in 4..w - 4 {
+            let k = y * w + x;
+            let (gx, gy) = grad[k];
+            let m = gx.hypot(gy);
+            if m < 0.12 {
+                continue;
+            }
+            let (a, b, c) = (sxx[k], syy[k], sxy[k]);
+            let tr = a + b;
+            let coh = ((a - b).powi(2) + 4.0 * c * c).sqrt() / tr.max(1e-6);
+            if coh < 0.9 {
+                continue;
+            }
+            // Keep only local maxima across the edge (one point per edge, not a band).
+            let (nx, ny) = (gx / m, gy / m);
+            let at = |d: f32| {
+                let (xx, yy) = ((x as f32 + nx * d).round() as usize, (y as f32 + ny * d).round() as usize);
+                let (u, v) = grad[yy * w + xx];
+                u.hypot(v)
+            };
+            if at(1.0) > m || at(-1.0) > m {
+                continue;
+            }
+            // Direction from the smoothed tensor (steadier than one pixel's gradient).
+            let th = 0.5 * (2.0 * c).atan2(a - b);
+            let (tx, ty) = (-th.sin(), th.cos());
+            pts.push(([(x * step) as f32, (y * step) as f32], [tx, ty], m.min(1.5)));
+        }
+    }
+    if std::env::var_os("LUMEN_DEBUG_UPRIGHT").is_some() {
+        eprintln!("upright: {} edge points", pts.len());
+    }
+    if pts.len() < 300 {
+        return None;
+    }
+    if pts.len() > 30000 {
+        let keep = pts.len() / 30000 + 1;
+        pts = pts.into_iter().step_by(keep).collect();
+    }
+    // Source pixel → canvas-oriented, centred, normalised point (before Transform).
+    let (sw, sh) = (img.width as f32, img.height as f32);
+    let rn = 0.5 * (sw * sw + sh * sh).sqrt();
+    let rot = (p.rot90.round() as i32).rem_euclid(4) as u8;
+    let flip = p.flip_h >= 0.5;
+    let to_q = |s: [f32; 2]| {
+        let (mut x, mut y) = ((s[0] + 0.5 - sw / 2.0) / rn, (s[1] + 0.5 - sh / 2.0) / rn);
+        for _ in 0..rot {
+            (x, y) = (-y, x);
+        }
+        if flip {
+            x = -x;
+        }
+        [x, y]
+    };
+    let aspect = 2f32.powf(p.tr_aspect / 100.0 * 0.5);
+    let base: Vec<([f32; 2], [f32; 2], f32)> = pts.iter().map(|(s, d, m)| (to_q(*s), to_q([s[0] + d[0] * 4.0, s[1] + d[1] * 4.0]), *m)).collect();
+    // The forward of `Geometry::unview` for the settings (angle°, vertical, horizontal).
+    let fwd = move |q: [f32; 2], a: f32, pv: f32, ph: f32| {
+        let (px, py) = (ph / 100.0 * 0.45, pv / 100.0 * 0.45);
+        let wq = 1.0 / (1.0 - px * q[0] - py * q[1]).max(0.05);
+        let (x, y) = (q[0] * wq * aspect, q[1] * wq / aspect);
+        let (s, c) = a.to_radians().sin_cos();
+        [x * c + y * s, -x * s + y * c]
+    };
+    let (use_v, use_h) = match mode {
+        Upright::Level => (false, false),
+        Upright::Vertical => (true, false),
+        Upright::Full | Upright::Auto => (true, true),
+    };
+    // Robust cost: each line pulls towards level or plumb, whichever it's near; texture that
+    // is far from both adds a constant, so it doesn't steer.
+    let cost_s = |a: f32, pv: f32, ph: f32, sigma: f32| -> f32 {
+        let c: f32 = base
+            .par_iter()
+            .map(|(q0, q1, m)| {
+                let (p0, p1) = (fwd(*q0, a, pv, ph), fwd(*q1, a, pv, ph));
+                let (dx, dy) = (p1[0] - p0[0], p1[1] - p0[1]);
+                // Same sign for both: a turn by θ tilts horizontals by +θ and verticals by −θ.
+                let (dev, vertical) = if dy.abs() > dx.abs() { ((-dx / dy).atan(), true) } else { ((dy / dx).atan(), false) };
+                // Level mode: only the horizon-like lines and the clearest verticals count the same.
+                let wgt = if vertical && !use_v && mode != Upright::Level { 0.3 } else { 1.0 };
+                let d2 = dev * dev;
+                m * wgt * d2 / (d2 + sigma * sigma)
+            })
+            .sum();
+        // Auto: perspective costs a little, so it's used only where lines clearly need it.
+        let reg = if mode == Upright::Auto { 0.0006 * (pv * pv + ph * ph) * base.len() as f32 / 1000.0 } else { 0.0 };
+        c + reg
+    };
+    // Coarse search over the angle, then a shrinking pattern search over all settings.
+    let mut best = (0f32, 0f32, 0f32);
+    let wide = 2.5f32.to_radians();
+    let cost = |a: f32, pv: f32, ph: f32| cost_s(a, pv, ph, wide);
+    let mut bc = cost(0.0, 0.0, 0.0);
+    let start = bc;
+
+    for i in -40..=40 {
+        let a = i as f32 * 0.5;
+        let c = cost(a, 0.0, 0.0);
+        if c < bc {
+            (bc, best) = (c, (a, 0.0, 0.0));
+        }
+    }
+    // Then tighten: a narrower tolerance lets the exact lines decide, not the near-misses.
+    let mut final_cost = bc;
+    for (k, sd) in [2.5f32, 1.0, 0.4].into_iter().enumerate() {
+        let sigma = sd.to_radians();
+        let mut bc = cost_s(best.0, best.1, best.2, sigma);
+        let mut steps = if k == 0 { (0.5f32, 16.0f32) } else { (0.1, 4.0) };
+        while steps.0 > 0.02 {
+            let mut moved = false;
+            let (a, v, hh) = best;
+            let mut cands = vec![(a + steps.0, v, hh), (a - steps.0, v, hh)];
+            if use_v {
+                cands.extend([(a, v + steps.1, hh), (a, v - steps.1, hh)]);
+            }
+            if use_h {
+                cands.extend([(a, v, hh + steps.1), (a, v, hh - steps.1)]);
+            }
+            for (a, v, hh) in cands {
+                if v.abs() > 100.0 || hh.abs() > 100.0 || a.abs() > 25.0 {
+                    continue;
+                }
+                let c = cost_s(a, v, hh, sigma);
+                if c < bc {
+                    (bc, best, moved) = (c, (a, v, hh), true);
+                }
+            }
+            if !moved {
+                steps = (steps.0 / 2.0, steps.1 / 2.0);
+            }
+        }
+        if k == 0 {
+            final_cost = bc;
+        }
+    }
+    let bc = final_cost;
+    if std::env::var_os("LUMEN_DEBUG_UPRIGHT").is_some() {
+        eprintln!("upright: start {start:.1} best {bc:.1} at {best:?}");
+    }
+    // Nothing clearly straight to fix.
+    if bc > start * 0.97 && best.0.abs() < 0.05 {
+        return None;
+    }
+    let r = |v: f32, k: f32| (v * k).round() / k;
+    Some((r(best.0, 100.0), r(best.1, 1.0), r(best.2, 1.0)))
+}
+
+/// Sum over a (2r+1)² box (edges clamped), via an integral image.
+fn box_sum(v: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+    let mut s = vec![0f64; (w + 1) * (h + 1)];
+    for y in 0..h {
+        let mut row = 0f64;
+        for x in 0..w {
+            row += v[y * w + x] as f64;
+            s[(y + 1) * (w + 1) + x + 1] = s[y * (w + 1) + x + 1] + row;
+        }
+    }
+    let mut out = vec![0f32; w * h];
+    for y in 0..h {
+        let (y0, y1) = (y.saturating_sub(r), (y + r + 1).min(h));
+        for x in 0..w {
+            let (x0, x1) = (x.saturating_sub(r), (x + r + 1).min(w));
+            out[y * w + x] = (s[y1 * (w + 1) + x1] - s[y0 * (w + 1) + x1] - s[y1 * (w + 1) + x0] + s[y0 * (w + 1) + x0]) as f32;
+        }
+    }
+    out
+}

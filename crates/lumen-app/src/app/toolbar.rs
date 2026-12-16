@@ -181,8 +181,12 @@ impl LumenApp {
                     actions.push(Action::BeforeAfter);
                 }
                 let split = self.dev.as_ref().is_some_and(|d| d.split.pos.is_some());
-                if icon_button(ui, Icon::Split, "Before / after split: drag the line across the photo (Y)", split, None).clicked() {
+                if icon_button(ui, Icon::Split, "Before / after split: drag the line across the photo (Y; Alt+Y top / bottom)", split, None).clicked() {
                     actions.push(Action::SplitView);
+                }
+                let clip = self.dev.as_ref().is_some_and(|d| d.clipping);
+                if icon_button(ui, Icon::Clipping, "Clipping: blown highlights red, black shadows blue (J)", clip, None).clicked() {
+                    actions.push(Action::Clipping);
                 }
             } else {
                 if icon_button(ui, Icon::Grid, "Grid (G)", self.view == View::Grid, None).clicked() {

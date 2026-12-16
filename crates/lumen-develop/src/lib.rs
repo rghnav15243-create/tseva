@@ -30,7 +30,7 @@ pub use wgpu;
 pub use spots::{find_source, Spot, SpotKind};
 pub use look::{auto_noise, green_hue, purple_hue, Look, LOOK_NAMES};
 pub use ai::{set_ai_no_wait, set_segmenter, Person, Segmenter, AI_KINDS, INDIVIDUAL_COLORS};
-pub use geometry::Geometry;
+pub use geometry::{upright, Geometry, Upright};
 pub use masks::{Dab, LocalAdj, Mask, MaskKind, Op, Part, LOCAL_NAMES};
 
 /// Brightness added to every photo before the tone curve. A RAW file's linear data is
@@ -2128,6 +2128,37 @@ mod tests {
         let b = out2[(10 * 40 + 5) * 4];
         assert!(b > px(30) && b < px(5), "half Amount is in between: {b}");
         assert_eq!(out[(10 * 40 + 36) * 4], out[(10 * 40 + 36) * 4 + 2], "brush made it grey");
+    }
+
+    #[test]
+    fn upright_levels_like_auto_straighten() {
+        let (w, h) = (600u32, 400u32);
+        let a = 3f32.to_radians();
+        let mut lin = vec![0.05f32; (w * h * 3) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                // A few long lines tilted by 3°, horizontal and vertical.
+                let (fx, fy) = (x as f32 - 300.0, y as f32 - 200.0);
+                let (u, v) = (fx * a.cos() + fy * a.sin(), -fx * a.sin() + fy * a.cos());
+                // Soft-edged, like a real photo's lines.
+                let near = |t: f32, period: f32| {
+                    let r = t.rem_euclid(period);
+                    r.min(period - r)
+                };
+                let d = near(v, 80.0).min(near(u, 120.0)) - 1.0;
+                let i = ((y * w + x) * 3) as usize;
+                lin[i..i + 3].copy_from_slice(&[0.05 + 0.75 * ((3.5 - d) / 2.5).clamp(0.0, 1.0); 3]);
+            }
+        }
+        let img = Linear::new(w, h, lin, CameraLook::model());
+        let p = Params::default();
+        let (ang, _, _) = upright(&img, &p, Upright::Level).expect("lines");
+        let st = auto_straighten(&img, &p).expect("lines");
+        assert!((ang - st).abs() < 0.3, "upright {ang} vs straighten {st}");
+        assert!((ang.abs() - 3.0).abs() < 0.3, "{ang}");
+        // Full on a plain tilt: little or no perspective.
+        let (_, v, hh) = upright(&img, &p, Upright::Full).expect("lines");
+        assert!(v.abs() <= 8.0 && hh.abs() <= 8.0, "{v} {hh}");
     }
 
     #[test]

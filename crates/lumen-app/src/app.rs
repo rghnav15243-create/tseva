@@ -99,6 +99,10 @@ enum Action {
     BeforeAfter,
     /// Before/after split view with a draggable divider (Y).
     SplitView,
+    /// Before / after split, top and bottom (Alt+Y).
+    SplitViewVertical,
+    /// Clipping warning (J).
+    Clipping,
     Library,
     Export,
     ExportPrevious,
@@ -840,6 +844,7 @@ impl LumenApp {
                     _ if *repeat => continue,
                     Key::R if modifiers.shift && !modifiers.alt => Action::Reference,
                     Key::F if modifiers.shift && !modifiers.alt => Action::ToggleFocus,
+                    Key::Y if modifiers.alt && !modifiers.shift => Action::SplitViewVertical,
                     // Shift/Alt + letter belong to the tools (Shift+M radial mask, …).
                     _ if modifiers.shift || modifiers.alt => continue,
                     Key::B => Action::ToggleBestOnly,
@@ -862,6 +867,7 @@ impl LumenApp {
                     Key::D => Action::Develop,
                     Key::Backslash => Action::BeforeAfter,
                     Key::Y => Action::SplitView,
+                    Key::J => Action::Clipping,
                     Key::I => Action::ToggleInfo,
                     Key::R => Action::CropTool,
                     Key::Q => Action::RemoveTool,
@@ -982,9 +988,18 @@ impl LumenApp {
                 self.view = if self.return_view == View::Loupe { View::Loupe } else { View::Grid };
                 self.scroll_to_selected = true;
             }
-            Action::SplitView => {
+            Action::Clipping => {
                 if let (View::Develop, Some(d)) = (self.view, &mut self.dev) {
-                    d.split.pos = if d.split.pos.is_some() { None } else { Some(0.5) };
+                    d.clipping = !d.clipping;
+                    self.dev_force_render();
+                }
+            }
+            Action::SplitView | Action::SplitViewVertical => {
+                let vertical = matches!(a, Action::SplitViewVertical);
+                if let (View::Develop, Some(d)) = (self.view, &mut self.dev) {
+                    // The same key turns it off; the other key switches direction.
+                    d.split.pos = if d.split.pos.is_some() && d.split.vertical == vertical { None } else { Some(0.5) };
+                    d.split.vertical = vertical;
                     d.before = false;
                     self.dev_force_render();
                 }

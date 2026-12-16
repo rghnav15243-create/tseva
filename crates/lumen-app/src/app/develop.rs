@@ -63,6 +63,8 @@ fn spawn_load(path: std::path::PathBuf, params: Params, ctx: egui::Context) -> R
 pub(super) struct Split {
     /// Divider position, 0..1 across the photo area; `None` = split view off.
     pub pos: Option<f32>,
+    /// Top / bottom instead of left / right (Alt+Y).
+    pub vertical: bool,
     /// The photo without AI Denoise (only needed when it's on): preview size and full size.
     orig: Option<Arc<Linear>>,
     orig_loading: Option<Receiver<Result<Linear, String>>>,
@@ -84,6 +86,37 @@ fn spawn_plain(path: std::path::PathBuf, edge: u32, ctx: egui::Context) -> Recei
         ctx.request_repaint();
     });
     rx
+}
+
+/// Clipping warning (J): blown highlights red, crushed shadows blue (a copy, so the
+/// histogram and the buffer stay true).
+fn clip_marked(px: &[u8], on: bool) -> std::borrow::Cow<'_, [u8]> {
+    if !on {
+        return std::borrow::Cow::Borrowed(px);
+    }
+    let mut v = px.to_vec();
+    v.chunks_exact_mut(4).for_each(|c| {
+        if c[0] >= 254 || c[1] >= 254 || c[2] >= 254 {
+            c[..3].copy_from_slice(&[255, 40, 40]);
+        } else if c[0] <= 1 && c[1] <= 1 && c[2] <= 1 {
+            c[..3].copy_from_slice(&[40, 110, 255]);
+        }
+    });
+    std::borrow::Cow::Owned(v)
+}
+
+/// Draws the part of `tex` (shown in `r`) before the divider: left of screen x `at`, or above
+/// screen y `at` when `vertical` (Alt+Y, top / bottom).
+fn paint_before(p: &egui::Painter, tex: egui::TextureId, r: Rect, at: f32, vertical: bool) {
+    if !vertical {
+        return paint_left(p, tex, r, at);
+    }
+    if at <= r.min.y {
+        return;
+    }
+    let y = at.min(r.max.y);
+    let f = (y - r.min.y) / r.height();
+    p.image(tex, Rect::from_min_max(r.min, pos2(r.max.x, y)), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, f)), Color32::WHITE);
 }
 
 /// Draws the part of `tex` (shown in `r`) left of screen x `x`.
@@ -112,6 +145,8 @@ pub(super) struct DevState {
     pub(super) tex: Option<TextureHandle>,
     pub(super) dirty: bool,
     pub before: bool,
+    /// Clipping warning (J): blown highlights red, crushed shadows blue.
+    pub clipping: bool,
     pub(super) undo: Vec<Params>,
     pub(super) redo: Vec<Params>,
     /// Params when the current slider drag began (one undo step per drag).
@@ -240,7 +275,8 @@ impl LumenApp {
             opened: std::time::Instant::now(),
             id,
             ai: AiDenoise { loaded: params.look.get("nr.ai"), ..Default::default() },
-            split: Split { pos: self.dev.as_ref().and_then(|d| d.split.pos), ..Default::default() },
+            split: Split { pos: self.dev.as_ref().and_then(|d| d.split.pos), vertical: self.dev.as_ref().is_some_and(|d| d.split.vertical), ..Default::default() },
+            clipping: self.dev.as_ref().is_some_and(|d| d.clipping),
             img: None,
             small: None,
             loading: rx,
@@ -304,6 +340,7 @@ impl LumenApp {
     pub(super) fn dev_force_render(&mut self) {
         if let Some(d) = &mut self.dev {
             d.dirty = true;
+            d.zkey = None;
         }
     }
 
@@ -434,7 +471,7 @@ impl LumenApp {
                 d.canvas = None;
             }
             d.hist = Some(crate::widgets::Histogram::from_rgba(&d.buf));
-            let color = ColorImage::from_rgba_unmultiplied([d.buf_dims.0 as usize, d.buf_dims.1 as usize], &d.buf);
+            let color = ColorImage::from_rgba_unmultiplied([d.buf_dims.0 as usize, d.buf_dims.1 as usize], &clip_marked(&d.buf, d.clipping && !d.before));
             match &mut d.tex {
                 Some(t) => t.set(color, TextureOptions::LINEAR),
                 None => d.tex = Some(ctx.load_texture(format!("develop-{}", d.id), color, TextureOptions::LINEAR)),
@@ -668,7 +705,7 @@ impl LumenApp {
                 let (w, h) = (fx1 - fx0, fy1 - fy0);
                 d.zbuf.resize((w * h * 4) as usize, 0);
                 lumen_develop::render_region(&src, &params, fx0, fy0, w, h, &mut d.zbuf);
-                let color = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &d.zbuf);
+                let color = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &clip_marked(&d.zbuf, d.clipping && !d.before));
                 let opts = if self.zoom_scale >= 2.0 { TextureOptions::NEAREST } else { TextureOptions::LINEAR };
                 match &mut d.ztex {
                     Some(t) => t.set(color, opts),
@@ -728,7 +765,8 @@ impl LumenApp {
                         d.split.zkey = Some(bkey);
                     }
                     if let Some(t) = &d.split.ztex {
-                        paint_left(&p, t.id(), zr, area.left() + pos * area.width());
+                        let at = if d.split.vertical { area.top() + pos * area.height() } else { area.left() + pos * area.width() };
+                        paint_before(&p, t.id(), zr, at, d.split.vertical);
                     }
                 }
             }
@@ -742,7 +780,8 @@ impl LumenApp {
             if let Some(t) = shown {
                 p.image(t.id(), fit_rect, UV, Color32::WHITE);
                 if let (Some(pos), Some(bt), true, false) = (d.split.pos, &d.split.tex, d.img.is_some(), d.before) {
-                    paint_left(&p, bt.id(), fit_rect, area.left() + pos * area.width());
+                    let at = if d.split.vertical { area.top() + pos * area.height() } else { area.left() + pos * area.width() };
+                    paint_before(&p, bt.id(), fit_rect, at, d.split.vertical);
                 }
                 if d.img.is_some() && resp.hovered() && !mask_on {
                     ctx.set_cursor_icon(egui::CursorIcon::ZoomIn);
@@ -755,9 +794,38 @@ impl LumenApp {
         // The split view's divider: drag it (anywhere along the line) to slide over the photo.
         if let (Some(pos), true, false, false) = (d.split.pos, d.img.is_some(), d.crop, d.before) {
             let shown = if self.zoomed { cur_rect(self.zoomed, self.zoom_scale, self.pan).intersect(area) } else { fit_rect };
+            if d.split.vertical {
+                // Top / bottom: a level divider, dragged up and down.
+                let y = (area.top() + pos * area.height()).clamp(shown.top(), shown.bottom());
+                let hit = Rect::from_min_max(pos2(shown.left(), y - 12.0), pos2(shown.right(), y + 12.0));
+                let r = ui.interact(hit, ui.make_persistent_id("before-after-divider-v"), Sense::drag());
+                if r.hovered() || r.dragged() {
+                    ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                }
+                if let Some(m) = r.interact_pointer_pos().filter(|_| r.dragged()) {
+                    let y = m.y.clamp(shown.top(), shown.bottom());
+                    d.split.pos = Some(((y - area.top()) / area.height()).clamp(0.0, 1.0));
+                }
+                let line = egui::Stroke::new(1.5, Color32::from_white_alpha(230));
+                p.line_segment([pos2(shown.left(), y), pos2(shown.right(), y)], egui::Stroke::new(3.5, Color32::from_black_alpha(70)));
+                p.line_segment([pos2(shown.left(), y), pos2(shown.right(), y)], line);
+                let knob = pos2(shown.center().x, y);
+                p.circle_filled(knob, 13.0, Color32::from_black_alpha(150));
+                p.circle_stroke(knob, 13.0, line);
+                for dir in [-1.0f32, 1.0] {
+                    let tip = knob + vec2(0.0, 8.0 * dir);
+                    p.add(egui::Shape::convex_polygon(vec![tip, tip + vec2(4.0, -4.0 * dir), tip + vec2(-4.0, -4.0 * dir)], Color32::WHITE, egui::Stroke::NONE));
+                }
+                if y - shown.top() > 40.0 {
+                    super::pill(&p, pos2(shown.left() + 14.0, y - 30.0), false, "Before", Color32::from_black_alpha(170));
+                }
+                if shown.bottom() - y > 40.0 {
+                    super::pill(&p, pos2(shown.left() + 14.0, y + 10.0), false, "After", Color32::from_black_alpha(170));
+                }
+            } else {
             let x = (area.left() + pos * area.width()).clamp(shown.left(), shown.right());
             let hit = Rect::from_min_max(pos2(x - 12.0, shown.top()), pos2(x + 12.0, shown.bottom()));
-            let r = ui.interact(hit, egui::Id::new("before-after-divider"), Sense::drag());
+            let r = ui.interact(hit, ui.make_persistent_id("before-after-divider"), Sense::drag());
             if r.hovered() || r.dragged() {
                 ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             }
@@ -781,6 +849,7 @@ impl LumenApp {
             }
             if shown.right() - x > 70.0 {
                 super::pill(&p, pos2(x + 10.0, y), false, "After", Color32::from_black_alpha(170));
+            }
             }
         }
         // Mask handles, brush and drawing, over the photo.
@@ -1049,6 +1118,27 @@ impl LumenApp {
                         (p.tr_vertical, p.tr_horizontal, p.tr_aspect, p.tr_scale, p.tr_x, p.tr_y) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
                     }
                 }) {
+                    // Upright: straighten lines automatically.
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let modes = [
+                            ("Auto", lumen_develop::Upright::Auto, "Level the photo and fix converging lines, kept natural"),
+                            ("Level", lumen_develop::Upright::Level, "Level the horizon only"),
+                            ("Vertical", lumen_develop::Upright::Vertical, "Level and make vertical lines plumb (buildings)"),
+                            ("Full", lumen_develop::Upright::Full, "Level, plumb verticals and square horizontals"),
+                        ];
+                        for (name, mode, tip) in modes {
+                            if ui.button(name).on_hover_text(tip).clicked() {
+                                match img.as_ref().and_then(|im| lumen_develop::upright(im, p, mode)) {
+                                    Some((a, v, h)) => (p.angle, p.tr_vertical, p.tr_horizontal) = (a, v, h),
+                                    None => no_lines = true,
+                                }
+                            }
+                        }
+                        if ui.button("Off").on_hover_text("Undo Upright").clicked() {
+                            (p.angle, p.tr_vertical, p.tr_horizontal) = (0.0, 0.0, 0.0);
+                        }
+                    });
                     w::slider(ui, "Vertical", &mut p.tr_vertical, -100.0..=100.0, 0.0, 0, Track::Plain).on_hover_text("Fix buildings that lean back: drag left");
                     w::slider(ui, "Horizontal", &mut p.tr_horizontal, -100.0..=100.0, 0.0, 0, Track::Plain);
                     w::slider(ui, "Aspect", &mut p.tr_aspect, -100.0..=100.0, 0.0, 0, Track::Plain);

@@ -23,6 +23,7 @@ pub enum Icon {
     Eyedropper,
     Focus,
     Split,
+    Clipping,
 }
 
 /// Draws an icon centred in `r` (designed on a 16 px grid).
@@ -96,6 +97,11 @@ pub fn paint_icon(p: &egui::Painter, r: Rect, icon: Icon, c: Color32) {
             p.rect_stroke(Rect::from_min_max(at(1.5, 3.0), at(14.5, 13.0)), 1.5 * s, st, egui::StrokeKind::Middle);
             p.line_segment([at(8.0, 1.0), at(8.0, 15.0)], st);
             p.circle_filled(at(8.0, 8.0), 2.2 * s, c);
+        }
+        Icon::Clipping => {
+            // Two warning triangles: shadows (left) and highlights (right).
+            p.add(egui::Shape::convex_polygon(vec![at(1.5, 12.0), at(6.5, 12.0), at(4.0, 5.0)], egui::Color32::TRANSPARENT, st));
+            p.add(egui::Shape::convex_polygon(vec![at(9.5, 12.0), at(14.5, 12.0), at(12.0, 5.0)], c, egui::Stroke::NONE));
         }
         Icon::Focus => {
             p.rect_stroke(Rect::from_min_max(at(3.0, 4.0), at(13.0, 12.0)), 1.0, st, egui::StrokeKind::Middle);

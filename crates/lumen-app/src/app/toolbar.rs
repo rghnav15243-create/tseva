@@ -41,8 +41,7 @@ impl LumenApp {
                 return;
             }
             widgets::vline(ui);
-            if let Some(f) = &self.folder {
-                let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| f.to_string_lossy().into_owned());
+            if let Some(name) = self.shown_name() {
                 let count = if self.visible.len() == self.records.len() {
                     format!("{} photos", self.records.len())
                 } else {
@@ -50,13 +49,26 @@ impl LumenApp {
                 };
                 let folders = self.catalog.folders().unwrap_or_default();
                 let mut open = None;
+                let mut show = None;
+                let tip = match (self.shown, &self.folder) {
+                    (Some(_), _) => "A collection: pick a folder or another collection here".to_string(),
+                    (None, Some(f)) => f.to_string_lossy().into_owned(),
+                    _ => String::new(),
+                };
                 ui.menu_button(RichText::new(format!("{name}  ▾")).size(14.0).color(theme::TEXT), |ui| {
+                    ui.set_min_width(250.0);
+                    widgets::dim_text(ui, "Folders");
                     for (p, n) in &folders {
-                        let label = format!("{}   {n}", p.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default());
-                        if ui.selectable_label(Some(p) == self.folder.as_ref(), label).on_hover_text(p.to_string_lossy()).clicked() {
+                        let label = p.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
+                        let here = self.shown.is_none() && Some(p) == self.folder.as_ref();
+                        if ui.add(egui::Button::selectable(here, label).shortcut_text(n.to_string())).on_hover_text(p.to_string_lossy()).clicked() {
                             open = Some(p.clone());
                             ui.close();
                         }
+                    }
+                    ui.separator();
+                    if let Some(s) = self.collections_menu(ui) {
+                        show = Some(s);
                     }
                     ui.separator();
                     if ui.button("Add a Folder…").clicked() {
@@ -69,12 +81,19 @@ impl LumenApp {
                     }
                 })
                 .response
-                .on_hover_text(f.to_string_lossy());
+                .on_hover_text(tip);
                 widgets::dim_text(ui, count);
                 if let Some(p) = open {
-                    if Some(&p) != self.folder.as_ref() {
+                    if Some(&p) != self.folder.as_ref() || self.shown.is_some() {
                         self.open_folder(ctx, p);
                     }
+                }
+                if let Some(s) = show {
+                    self.show_collection(ctx, s);
+                }
+                if self.view != View::Develop {
+                    widgets::vline(ui);
+                    actions.extend(self.library_menu(ui));
                 }
             } else if icon_button(ui, Icon::Folder, "Add a folder (Ctrl+O)", false, None).clicked() {
                 actions.push(Action::OpenFolder);
@@ -109,38 +128,51 @@ impl LumenApp {
                     return;
                 }
                 ui.add_space(6.0);
-                // One filter menu: flags and rating.
-                let before = (self.flag_filter, self.min_rating);
-                let on = self.flag_filter != FlagFilter::All || self.min_rating > 0;
+                // The quick filter menu: flags, rating, saved presets; the rest is in the filter bar.
+                let before = self.filter.clone();
+                let on = self.filter.is_active();
                 let label = if on { "Filter  ●" } else { "Filter  ▾" };
+                let presets = self.lib.presets.clone();
                 ui.menu_button(RichText::new(label).color(if on { theme::ACCENT } else { theme::TEXT }), |ui| {
-                    ui.set_min_width(170.0);
+                    ui.set_min_width(190.0);
                     widgets::dim_text(ui, "Flags");
                     for f in [FlagFilter::All, FlagFilter::HideRejected, FlagFilter::Picks, FlagFilter::Unflagged, FlagFilter::Rejected] {
-                        ui.selectable_value(&mut self.flag_filter, f, f.label());
+                        ui.selectable_value(&mut self.filter.flag, f, f.label());
                     }
                     ui.separator();
                     widgets::dim_text(ui, "Rating");
-                    ui.selectable_value(&mut self.min_rating, 0, "Any Rating");
+                    ui.selectable_value(&mut self.filter.min_rating, 0, "Any Rating");
                     for n in 1..=5 {
-                        ui.selectable_value(&mut self.min_rating, n, format!("{} and up", stars(n)));
+                        ui.selectable_value(&mut self.filter.min_rating, n, format!("{} and up", stars(n)));
                     }
-                    if on {
+                    if !presets.is_empty() {
                         ui.separator();
-                        if ui.button("Show All Photos").clicked() {
-                            self.flag_filter = FlagFilter::All;
-                            self.min_rating = 0;
-                            ui.close();
+                        widgets::dim_text(ui, "Presets");
+                        for (name, text) in &presets {
+                            let f = super::library::LibraryFilter::from_text(text);
+                            if ui.add(egui::Button::selectable(self.filter == f, name.as_str())).on_hover_text(f.summary()).clicked() {
+                                self.filter = f;
+                                ui.close();
+                            }
                         }
                     }
+                    ui.separator();
+                    let bar = if self.show_filter_bar { "Hide Filter Bar" } else { "Text, Labels, Camera, Lens…" };
+                    if ui.add(egui::Button::new(bar).shortcut_text("\\")).clicked() {
+                        actions.push(Action::FilterBar);
+                        ui.close();
+                    }
+                    if on && ui.button("Show All Photos").clicked() {
+                        self.filter = Default::default();
+                        ui.close();
+                    }
                 });
-                if before != (self.flag_filter, self.min_rating) {
-                    let pos = self.selected_pos().unwrap_or(0);
-                    self.rebuild_visible(pos);
+                if before != self.filter {
+                    self.filter_changed();
                 }
                 if ui
                     .add_enabled(!self.groups.is_empty(), egui::Button::new("Best Only").selected(self.best_only))
-                    .on_hover_text("Show only the photos marked Best: the best frame of each burst (B)")
+                    .on_hover_text("Show only the photos marked Best: the best frame of each burst (Shift+B)")
                     .on_disabled_hover_text("Press Choose Best Photos first")
                     .clicked()
                 {

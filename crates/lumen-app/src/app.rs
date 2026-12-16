@@ -27,6 +27,7 @@ mod import;
 mod photo_menu;
 mod workflow;
 mod retouch;
+mod library;
 
 /// GPU memory guard: ~384x256 RGBA thumbnails, about 400 KB each.
 const MAX_THUMB_TEXTURES: usize = 1200;
@@ -54,7 +55,7 @@ enum View {
     Import,
 }
 
-#[derive(PartialEq, Clone, Copy)]
+#[derive(PartialEq, Clone, Copy, Debug)]
 enum FlagFilter {
     All,
     HideRejected,
@@ -117,6 +118,29 @@ enum Action {
     CropTool,
     RotateLeft,
     RotateRight,
+    /// Library Filter bar (\ in the grid).
+    FilterBar,
+    /// Metadata panel in the Library (I).
+    MetaPanel,
+    /// B: selected photos in or out of the Quick Collection.
+    QuickCollection,
+    /// Ctrl+K.
+    Keywords,
+    /// Ctrl+G, Ctrl+Shift+G, S.
+    Stack,
+    Unstack,
+    ToggleStack,
+    /// Expand (false) or collapse (true) every stack.
+    AllStacks(bool),
+    /// Stack photos taken within this many seconds.
+    AutoStack(i64),
+    ReadXmp,
+    /// Ctrl+D.
+    DeselectAll,
+    /// [ and ]: one star less or more.
+    RateBy(i8),
+    /// Shift + P/X/U/0-9: do it, then go to the next photo.
+    Next(Box<Action>),
 }
 
 struct ImportJob {
@@ -139,8 +163,19 @@ pub struct LumenApp {
     pos_of: HashMap<i64, usize>,
     selected: Option<i64>,
     view: View,
-    flag_filter: FlagFilter,
-    min_rating: u8,
+    /// The Library Filter bar's filter (also the Filter menu's flags and rating).
+    filter: library::LibraryFilter,
+    /// The filter of the smart collection shown, if one is.
+    smart_filter: Option<library::LibraryFilter>,
+    /// Keywords, titles, stacks and collections, kept in memory.
+    lib: library::LibData,
+    /// The collection shown instead of the folder.
+    shown: Option<i64>,
+    show_filter_bar: bool,
+    show_meta: bool,
+    prompt: Option<library::Prompt>,
+    keyword_dialog: Option<library::KeywordDialog>,
+    meta_edit: Option<library::MetaEdit>,
     thumb_size: f32,
     auto_advance: bool,
     grid_cols: usize,
@@ -329,6 +364,7 @@ impl LumenApp {
                 let _ = models.set(m.map(Arc::new));
             });
         }
+        let lib = library::LibData::load(&catalog);
         let mut app = Self {
             ai_available: model_dir.is_some(),
             models,
@@ -342,8 +378,15 @@ impl LumenApp {
             pos_of: HashMap::new(),
             selected: None,
             view: View::Grid,
-            flag_filter: FlagFilter::All,
-            min_rating: 0,
+            filter: Default::default(),
+            smart_filter: None,
+            lib,
+            shown: None,
+            show_filter_bar: false,
+            show_meta: false,
+            prompt: None,
+            keyword_dialog: None,
+            meta_edit: None,
             thumb_size: 200.0,
             auto_advance: false,
             grid_cols: 1,
@@ -646,6 +689,8 @@ impl LumenApp {
             folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
         )));
         self.folder = Some(folder.clone());
+        self.shown = None;
+        self.smart_filter = None;
         self.thumbs.clear();
         self.failed.clear();
         self.displays.clear();
@@ -702,6 +747,10 @@ impl LumenApp {
                 if r.updated > 0 {
                     self.thumbs.clear();
                 }
+                if r.added > 0 {
+                    // New photos may have brought keywords and titles from XMP sidecars.
+                    self.lib = library::LibData::load(&self.catalog);
+                }
                 self.reload_records();
                 if let Some(folder) = &self.folder {
                     self.analyses = self.catalog.analyses_in_folder(folder, self.ai_available).unwrap_or_default();
@@ -714,29 +763,32 @@ impl LumenApp {
     }
 
     pub(super) fn reload_records(&mut self) {
-        let Some(folder) = &self.folder else { return };
-        match self.catalog.images_in_folder(folder) {
+        self.reload_records_keep(0);
+    }
+
+    /// Reads the photos shown (the collection's, else the folder's) again; the selection
+    /// stays if it's still there, else whatever sits at `pos` is selected.
+    pub(super) fn reload_records_keep(&mut self, pos: usize) {
+        let res = match self.collection_records() {
+            Some(r) => r,
+            None => {
+                let Some(folder) = &self.folder else { return };
+                self.catalog.images_in_folder(folder)
+            }
+        };
+        match res {
             Ok(r) => self.records = r,
             Err(e) => self.status = format!("Catalog error: {e}"),
         }
-        self.rebuild_visible(0);
-    }
-
-    fn passes(&self, r: &ImageRecord) -> bool {
-        let flag_ok = match self.flag_filter {
-            FlagFilter::All => true,
-            FlagFilter::HideRejected => r.flag != Flag::Rejected,
-            FlagFilter::Picks => r.flag == Flag::Pick,
-            FlagFilter::Unflagged => r.flag == Flag::None,
-            FlagFilter::Rejected => r.flag == Flag::Rejected,
-        };
-        flag_ok && r.rating >= self.min_rating && (!self.best_only || self.best_ids.contains(&r.id))
+        self.lib.search_dirty = true;
+        self.refresh_metadata_lists();
+        self.rebuild_visible(pos);
     }
 
     /// Recomputes the filtered list. If the selection got filtered out, selects
     /// whatever now sits at `fallback_pos`.
     fn rebuild_visible(&mut self, fallback_pos: usize) {
-        self.visible = (0..self.records.len()).filter(|&i| self.passes(&self.records[i])).collect();
+        self.visible = self.filtered_indices();
         self.pos_of = self.visible.iter().enumerate().map(|(p, &i)| (self.records[i].id, p)).collect();
         let still_there = self.selected.is_some_and(|id| self.pos_of.contains_key(&id));
         if !still_there {
@@ -786,7 +838,7 @@ impl LumenApp {
         let after = self.marks_at(idx);
         let r = &self.records[idx];
         self.history.push(history::describe(before, after, &r.file_name), vec![history::Change { id: r.id, before, after }]);
-        let was_visible_after = self.passes(&self.records[idx]);
+        let was_visible_after = self.passes_idx(idx);
         if self.auto_advance && was_visible_after {
             self.move_by(1);
         }
@@ -804,9 +856,13 @@ impl LumenApp {
         ctx.input(|i| {
             let mut out = Vec::new();
             for e in &i.events {
-                let egui::Event::Key { key, pressed: true, modifiers, repeat, .. } = e else { continue };
+                let egui::Event::Key { key, physical_key, pressed: true, modifiers, repeat } = e else { continue };
                 if modifiers.command {
                     match key {
+                        Key::K => out.push(Action::Keywords),
+                        Key::G if modifiers.shift => out.push(Action::Unstack),
+                        Key::G => out.push(Action::Stack),
+                        Key::D => out.push(Action::DeselectAll),
                         Key::O => out.push(Action::OpenFolder),
                         Key::S if modifiers.shift => out.push(Action::Sync),
                         Key::S => out.push(Action::Save),
@@ -840,22 +896,20 @@ impl LumenApp {
                     _ if *repeat => continue,
                     Key::R if modifiers.shift && !modifiers.alt => Action::Reference,
                     Key::F if modifiers.shift && !modifiers.alt => Action::ToggleFocus,
+                    Key::B if modifiers.shift && !modifiers.alt => Action::ToggleBestOnly,
+                    // Shift + a marking key: mark, then go to the next photo. Digits by their
+                    // physical key (Shift+1 types "!").
+                    _ if modifiers.shift && !modifiers.alt => match Self::mark_action(physical_key.unwrap_or(*key)) {
+                        Some(a) => Action::Next(Box::new(a)),
+                        None => continue,
+                    },
                     // Shift/Alt + letter belong to the tools (Shift+M radial mask, …).
                     _ if modifiers.shift || modifiers.alt => continue,
-                    Key::B => Action::ToggleBestOnly,
-                    Key::Num0 => Action::Rate(0),
-                    Key::Num1 => Action::Rate(1),
-                    Key::Num2 => Action::Rate(2),
-                    Key::Num3 => Action::Rate(3),
-                    Key::Num4 => Action::Rate(4),
-                    Key::Num5 => Action::Rate(5),
-                    Key::Num6 => Action::Color(ColorLabel::Red),
-                    Key::Num7 => Action::Color(ColorLabel::Yellow),
-                    Key::Num8 => Action::Color(ColorLabel::Green),
-                    Key::Num9 => Action::Color(ColorLabel::Blue),
-                    Key::P => Action::SetFlag(Flag::Pick),
-                    Key::X => Action::SetFlag(Flag::Rejected),
-                    Key::U => Action::SetFlag(Flag::None),
+                    Key::B => Action::QuickCollection,
+                    Key::S => Action::ToggleStack,
+                    Key::OpenBracket => Action::RateBy(-1),
+                    Key::CloseBracket => Action::RateBy(1),
+                    k if Self::mark_action(*k).is_some() => Self::mark_action(*k).unwrap(),
                     Key::G | Key::Escape => Action::Grid,
                     Key::E | Key::Enter => Action::Loupe,
                     Key::C => Action::Cull,
@@ -878,8 +932,65 @@ impl LumenApp {
         })
     }
 
+    /// The action of a marking key (stars, labels, flags), if it is one.
+    fn mark_action(k: Key) -> Option<Action> {
+        Some(match k {
+            Key::Num0 => Action::Rate(0),
+            Key::Num1 => Action::Rate(1),
+            Key::Num2 => Action::Rate(2),
+            Key::Num3 => Action::Rate(3),
+            Key::Num4 => Action::Rate(4),
+            Key::Num5 => Action::Rate(5),
+            Key::Num6 => Action::Color(ColorLabel::Red),
+            Key::Num7 => Action::Color(ColorLabel::Yellow),
+            Key::Num8 => Action::Color(ColorLabel::Green),
+            Key::Num9 => Action::Color(ColorLabel::Blue),
+            Key::P => Action::SetFlag(Flag::Pick),
+            Key::X => Action::SetFlag(Flag::Rejected),
+            Key::U => Action::SetFlag(Flag::None),
+            _ => return None,
+        })
+    }
+
     fn apply(&mut self, ctx: &egui::Context, a: Action) {
         match a {
+            Action::Next(inner) => {
+                let was = self.auto_advance;
+                self.auto_advance = true;
+                self.apply(ctx, *inner);
+                self.auto_advance = was;
+            }
+            // In the mask and retouch tools [ and ] change the brush size.
+            Action::RateBy(_) if self.view == View::Develop && self.dev.as_ref().is_some_and(|d| matches!(d.tab, 2 | 4)) => {}
+            Action::RateBy(d) => self.edit(|c, r| {
+                let n = (r.rating as i8 + d).clamp(0, 5) as u8;
+                c.set_rating(r.id, n)?;
+                r.rating = n;
+                Ok(())
+            }),
+            Action::FilterBar => {
+                self.show_filter_bar = !self.show_filter_bar;
+                if self.show_filter_bar && self.view != View::Grid {
+                    self.apply(ctx, Action::Grid);
+                }
+            }
+            Action::MetaPanel => self.show_meta = !self.show_meta,
+            Action::QuickCollection => self.toggle_quick(),
+            Action::Keywords => self.open_keyword_dialog(),
+            Action::Stack => self.stack_selection(),
+            Action::Unstack => self.unstack_selection(),
+            Action::ToggleStack if self.view != View::Develop => self.toggle_stack(),
+            Action::ToggleStack => {}
+            Action::AllStacks(c) => self.set_all_stacks(c),
+            Action::AutoStack(s) => self.auto_stack(s),
+            Action::ReadXmp => self.read_xmp(),
+            Action::DeselectAll => {
+                self.also.clear();
+                if self.view == View::Grid {
+                    self.selected = None;
+                }
+                self.status = "Nothing selected".into();
+            }
             Action::Move(d) => self.move_by(d),
             Action::Row(d) => {
                 let step = if self.view == View::Grid { self.grid_cols as isize } else { 1 };
@@ -935,9 +1046,11 @@ impl LumenApp {
             }
             Action::Export => self.open_export_dialog(),
             Action::ExportPrevious => self.export_with_previous(),
+            // In the Library, I shows the metadata panel; in Edit, the photo info.
+            Action::ToggleInfo if matches!(self.view, View::Grid | View::Loupe) => self.show_meta = !self.show_meta,
             Action::ToggleInfo => self.show_info = !self.show_info,
             Action::Sync => self.open_sync_dialog(),
-            Action::Save => self.save_catalog(),
+            Action::Save => self.save_all(),
             Action::Copy => self.open_settings_dialog(workflow::Purpose::Copy),
             Action::Paste => self.paste_settings(),
             Action::VirtualCopy => self.create_virtual_copy(),
@@ -989,6 +1102,8 @@ impl LumenApp {
                     self.dev_force_render();
                 }
             }
+            // In the grid, \ shows the Library Filter bar.
+            Action::BeforeAfter if self.view == View::Grid => self.show_filter_bar = !self.show_filter_bar,
             Action::BeforeAfter => {
                 if let (View::Develop, Some(d)) = (self.view, &mut self.dev) {
                     d.before = !d.before;
@@ -1087,7 +1202,7 @@ impl LumenApp {
         } else if self.records.is_empty() {
             ("No RAW photos here", "Lumen reads ARW, CR3, CR2, NEF, RAF and DNG files.")
         } else {
-            ("No photos match", "Change the filters in the top right, or turn off Best Only.")
+            ("No photos match", "Change the filters (Filter menu or the filter bar, \\), or turn off Best Only.")
         };
         p.text(c - vec2(0.0, 40.0), Align2::CENTER_CENTER, title, FontId::proportional(28.0), theme::TEXT);
         p.text(c - vec2(0.0, 8.0), Align2::CENTER_CENTER, sub, FontId::proportional(14.0), theme::TEXT_DIM);
@@ -1247,6 +1362,23 @@ impl LumenApp {
         }
         if self.analyses.get(&r.id).is_some_and(|a| a.eyes_closed > 0) {
             pill(&p, photo.right_top() + vec2(-6.0, 6.0), true, "Eyes closed", theme::RED);
+        }
+        // Quick Collection: a small dot by the flag.
+        if self.lib.quick.contains(&r.id) {
+            p.circle_filled(pos2(rect.max.x - pad - 24.0, text_y), 3.5, theme::TEXT_DIM);
+        }
+        // Stacks: a collapsed stack shows its count, an open one each photo's place.
+        if let Some(st) = self.lib.stack_of.get(&r.id).and_then(|s| self.lib.stacks.get(s)) {
+            let n = st.members.len();
+            if st.collapsed {
+                let edge = egui::Stroke::new(1.5, Color32::from_gray(120));
+                p.line_segment([photo.right_top() + vec2(3.0, 3.0), photo.right_bottom() + vec2(3.0, 3.0)], edge);
+                p.line_segment([photo.left_bottom() + vec2(3.0, 3.0), photo.right_bottom() + vec2(3.0, 3.0)], edge);
+                pill(&p, photo.left_bottom() + vec2(6.0, -24.0), false, &format!("Stack of {n}"), Color32::from_black_alpha(190));
+            } else {
+                let k = st.members.iter().position(|m| *m == r.id).unwrap_or(0) + 1;
+                pill(&p, photo.left_bottom() + vec2(6.0, -24.0), false, &format!("{k} of {n}"), Color32::from_black_alpha(140));
+            }
         }
         if is_sel {
             p.rect_stroke(photo.expand(2.0), 4.0, egui::Stroke::new(2.5, theme::ACCENT), egui::StrokeKind::Outside);
@@ -1433,6 +1565,11 @@ impl eframe::App for LumenApp {
         }
         let bar = |m: i8| egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(10, m));
         egui::Panel::top("header").frame(bar(5)).show(root, |ui| self.header(ctx, ui));
+        if self.view == View::Grid && self.show_filter_bar {
+            egui::Panel::top("filterbar")
+                .frame(egui::Frame::new().fill(Color32::from_rgb(34, 34, 36)).inner_margin(egui::Margin::symmetric(10, 5)))
+                .show(root, |ui| self.filter_bar(ui));
+        }
         if self.view == View::Import {
             egui::Panel::right("import")
                 .resizable(false)
@@ -1453,6 +1590,13 @@ impl eframe::App for LumenApp {
                     .frame(egui::Frame::new().fill(Color32::from_rgb(26, 26, 27)).inner_margin(egui::Margin::symmetric(8, 0)))
                     .show(root, |ui| self.filmstrip(ui));
             }
+        }
+        if self.show_meta && matches!(self.view, View::Grid | View::Loupe) && !self.visible.is_empty() {
+            egui::Panel::right("metadata")
+                .resizable(false)
+                .exact_size(290.0)
+                .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin { left: 14, right: 12, top: 8, bottom: 4 }))
+                .show(root, |ui| self.meta_panel(ui));
         }
         if self.view == View::Develop && !self.visible.is_empty() {
             egui::Panel::right("develop")
@@ -1480,6 +1624,8 @@ impl eframe::App for LumenApp {
         self.export_dialog_ui(ctx);
         self.sync_dialog_ui(ctx);
         self.remove_dialog_ui(ctx);
+        self.prompt_ui(ctx);
+        self.keyword_dialog_ui(ctx);
         self.screenshot_hook(ctx);
         // Keep polling while background work is running.
         if self.import.is_some() || self.analyzer.is_some() || self.export.is_some() || self.dev.as_ref().is_some_and(|d| d.is_loading()) {

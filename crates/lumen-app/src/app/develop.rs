@@ -1392,8 +1392,14 @@ impl LumenApp {
     }
 
     fn load_edited_thumbs_for(&mut self, only: Option<&[i64]>) {
-        let Some(folder) = &self.folder else { return };
-        let mut edits = self.catalog.edits_in_folder(folder).unwrap_or_default();
+        let mut edits = if self.shown.is_some() {
+            // A collection: its photos may come from many folders.
+            let ids = self.catalog.edited_ids().unwrap_or_default();
+            self.records.iter().filter(|r| ids.contains(&r.id)).filter_map(|r| Some((r.id, self.catalog.edit_params(r.id).ok().flatten()?))).collect()
+        } else {
+            let Some(folder) = &self.folder else { return };
+            self.catalog.edits_in_folder(folder).unwrap_or_default()
+        };
         if let Some(only) = only {
             edits.retain(|(id, _)| only.contains(id));
         }

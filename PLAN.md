@@ -164,13 +164,13 @@ Status: **done** = in Lumen now · **next** = being built · **planned** = queue
 | Feature (LrC name, shortcut) | Lumen |
 |---|---|
 | Grid (G), Loupe (E), Compare (C), Survey (N), Filmstrip, zoom (Z, Ctrl +/-), info overlay (I) | done (Survey: planned) |
-| Flags P/X/U, stars 0–5, colour labels 6–9; Shift+key = set and go to next; [ ] change rating | done (Shift+key and [ ]: planned) |
-| Selection: Ctrl/Shift-click, Ctrl+A, Ctrl+D deselect, / deselect active | done (Ctrl+D, /: planned) |
-| Library Filter bar (\): text, attribute (flag/stars/label/edited), metadata columns; filter presets | partial (Best Only, flags): planned |
+| Flags P/X/U, stars 0–5, colour labels 6–9; Shift+key = set and go to next; [ ] change rating | done |
+| Selection: Ctrl/Shift-click, Ctrl+A, Ctrl+D deselect, / deselect active | done (/: planned) |
+| Library Filter bar (\): text, attribute (flag/stars/label/edited), metadata columns; filter presets | done (grid view; text over name/keywords/title/caption/camera/lens, flag, stars, labels, edited, camera, lens, keyword, ISO and focal ranges; presets saved in the catalog; Filter menu and Best Only (now Shift+B) share it) |
 | Assisted Culling (best photo picks, eyes, focus, duplicates) | done (Lumen's own) |
-| Stacks (Ctrl+G, S), auto-stack by capture time | planned |
-| Collections, smart collections, Quick Collection (B), target collection | planned |
-| Keywords (Ctrl+K), keyword sets, metadata panel, IPTC, capture-time edit, XMP sidecars (Ctrl+S) | planned |
+| Stacks (Ctrl+G, S), auto-stack by capture time | done (Ctrl+Shift+G unstacks, expand/collapse all, auto-stack within 1–60 s; collapsed stacks show the top photo with a count) |
+| Collections, smart collections, Quick Collection (B), target collection | done (in the folder menu: create, rename, delete, add/remove photos, smart collections from the filter; target collection: planned) |
+| Keywords (Ctrl+K), keyword sets, metadata panel, IPTC, capture-time edit, XMP sidecars (Ctrl+S) | done: Ctrl+K, keyword list with counts, metadata panel (I: capture info, title, caption, keywords), XMP sidecars written with Ctrl+S (keeps other programs' fields) and read on import; keyword sets, full IPTC, capture-time edit: planned |
 | Virtual copies, rename, move, rotate/flip in Library, Show in Explorer, remove from catalog | done: virtual copies, right-click photo menu (rating, flag, label, copy/paste settings, apply preset, reset, reference, Show in Explorer, export, remove from catalog); rename/move: planned |
 | Find duplicates, face recognition / People view, focus points view, Visual Search | focus points done (Shift+F; Sony focus location, Canon AFInfo, LibRaw patched to read all of it); rest later |
 | Quick Develop panel in Library | planned |

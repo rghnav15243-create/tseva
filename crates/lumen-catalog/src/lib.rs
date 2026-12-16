@@ -11,6 +11,10 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 pub use rusqlite::Error as DbError;
 
+mod library;
+pub mod xmp;
+pub use library::{Collection, CollectionKind, Stack};
+
 #[derive(Debug)]
 pub enum ImportError {
     Io(std::io::Error),
@@ -110,7 +114,14 @@ pub struct ImportReport {
 
 pub struct Catalog {
     conn: Connection,
+    /// Goes up whenever a photo's edit is stored, so the app knows when its cached
+    /// "edited" set is stale (no query per frame).
+    edit_gen: std::cell::Cell<u64>,
 }
+
+/// The catalog's layout version (PRAGMA user_version). Older catalogs are brought up to
+/// date when opened; nothing in them is lost.
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS images (
@@ -168,6 +179,37 @@ CREATE TABLE IF NOT EXISTS analysis (
     smiling       INTEGER NOT NULL DEFAULT 0,
     subject_sharp REAL NOT NULL DEFAULT -1,
     subject       INTEGER NOT NULL DEFAULT 0
+);
+-- Version 2: library organisation. Photo ids here may be negative (virtual copies).
+CREATE TABLE IF NOT EXISTS keywords (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE);
+CREATE TABLE IF NOT EXISTS image_keywords (
+    image_id   INTEGER NOT NULL,
+    keyword_id INTEGER NOT NULL,
+    PRIMARY KEY (image_id, keyword_id)
+);
+CREATE INDEX IF NOT EXISTS image_keywords_by_keyword ON image_keywords(keyword_id);
+CREATE TABLE IF NOT EXISTS meta (
+    image_id INTEGER PRIMARY KEY,
+    title    TEXT NOT NULL DEFAULT '',
+    caption  TEXT NOT NULL DEFAULT ''
+);
+-- kind: 0 collection, 1 smart collection (filter), 2 the Quick Collection.
+CREATE TABLE IF NOT EXISTS collections (
+    id     INTEGER PRIMARY KEY,
+    name   TEXT NOT NULL,
+    kind   INTEGER NOT NULL DEFAULT 0,
+    filter TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS collection_images (
+    collection_id INTEGER NOT NULL,
+    image_id      INTEGER NOT NULL,
+    PRIMARY KEY (collection_id, image_id)
+);
+CREATE TABLE IF NOT EXISTS stacks (id INTEGER PRIMARY KEY, collapsed INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS stack_members (
+    image_id INTEGER PRIMARY KEY,
+    stack    INTEGER NOT NULL,
+    pos      INTEGER NOT NULL
 );
 ";
 
@@ -250,13 +292,23 @@ impl Catalog {
                 conn.execute_batch(&format!("ALTER TABLE analysis ADD COLUMN {col} {def}"))?;
             }
         }
-        Ok(Self { conn })
+        // Version 1 catalogs (no library tables) got them from SCHEMA above.
+        let v: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if v < SCHEMA_VERSION {
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
+        Ok(Self { conn, edit_gen: Default::default() })
     }
 
     pub fn open_in_memory() -> Result<Self, DbError> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
-        Ok(Self { conn })
+        Ok(Self { conn, edit_gen: Default::default() })
+    }
+
+    /// Changes whenever any photo's edit is stored.
+    pub fn edit_generation(&self) -> u64 {
+        self.edit_gen.get()
     }
 
     /// Scans `folder`, reads metadata of new/changed RAW files in parallel, and
@@ -283,6 +335,7 @@ impl Catalog {
         }
 
         let mut report = ImportReport::default();
+        let mut added_ids: Vec<(i64, PathBuf)> = Vec::new();
         let mut todo: Vec<(PathBuf, u64, i64)> = Vec::new();
         let mut present = std::collections::HashSet::new();
         let excluded: std::collections::HashSet<String> = {
@@ -321,6 +374,7 @@ impl Catalog {
             }
         });
 
+        let mut gone: Vec<i64> = Vec::new();
         let tx = self.conn.transaction()?;
         {
             let mut upsert = tx.prepare(
@@ -352,6 +406,7 @@ impl Catalog {
                             report.updated += 1;
                         } else {
                             report.added += 1;
+                            added_ids.push((tx.last_insert_rowid(), path.clone()));
                         }
                     }
                     Err(e) => report.failed.push((path.clone(), e)),
@@ -362,11 +417,20 @@ impl Catalog {
                 if !present.contains(p) {
                     tx.execute("DELETE FROM analysis WHERE image_id = ?1", [id])?;
                     del.execute([id])?;
+                    gone.push(*id);
                     report.removed += 1;
                 }
             }
         }
         tx.commit()?;
+        self.forget_ids(&gone)?;
+        // New photos take their rating, label, keywords, title and caption from an XMP
+        // sidecar written by Lightroom, Bridge or Lumen, if there is one.
+        for (id, path) in added_ids {
+            if let Some(d) = xmp::read(&path) {
+                self.apply_xmp(id, &d)?;
+            }
+        }
         Ok(report)
     }
 
@@ -377,9 +441,16 @@ impl Catalog {
             let key = path_key(p);
             self.conn.execute("INSERT OR IGNORE INTO excluded (path) VALUES (?1)", [&key])?;
             if let Some(id) = self.conn.query_row("SELECT id FROM images WHERE path = ?1", [&key], |r| r.get::<_, i64>(0)).optional()? {
+                let copies: Vec<i64> = {
+                    let mut st = self.conn.prepare("SELECT -id FROM copies WHERE master = ?1")?;
+                    let rows = st.query_map([id], |r| r.get(0))?;
+                    rows.collect::<Result<_, _>>()?
+                };
                 for sql in ["DELETE FROM analysis WHERE image_id = ?1", "DELETE FROM edits WHERE image_id = ?1", "DELETE FROM copies WHERE master = ?1", "DELETE FROM images WHERE id = ?1"] {
                     self.conn.execute(sql, [id])?;
                 }
+                self.forget_ids(&[id])?;
+                self.forget_ids(&copies)?;
             }
         }
         Ok(())
@@ -418,20 +489,23 @@ impl Catalog {
         self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
     }
 
-    /// All images in a folder, in shooting order.
     /// The folder's photos in capture order, each followed by its virtual copies.
     pub fn images_in_folder(&self, folder: &Path) -> Result<Vec<ImageRecord>, DbError> {
-        let sql = format!(
-            "SELECT {SELECT_COLS} FROM images WHERE folder = ?1 ORDER BY capture_time, file_name"
-        );
+        self.images_where("folder = ?1", [path_key(folder)])
+    }
+
+    /// Photos matching `cond` (on `images`), in capture order, each followed by its
+    /// virtual copies.
+    pub(crate) fn images_where<P: rusqlite::Params + Clone>(&self, cond: &str, args: P) -> Result<Vec<ImageRecord>, DbError> {
+        let sql = format!("SELECT {SELECT_COLS} FROM images WHERE {cond} ORDER BY capture_time, file_name");
         let mut st = self.conn.prepare(&sql)?;
-        let masters: Vec<ImageRecord> = st.query_map([path_key(folder)], row_to_record)?.collect::<Result<_, _>>()?;
+        let masters: Vec<ImageRecord> = st.query_map(args.clone(), row_to_record)?.collect::<Result<_, _>>()?;
         let mut copies: HashMap<i64, Vec<(i64, String, u8, Flag, ColorLabel)>> = HashMap::new();
-        let mut st = self.conn.prepare(
-            "SELECT c.id, c.master, c.name, c.rating, c.flag, c.color_label FROM copies c JOIN images i ON i.id = c.master
-             WHERE i.folder = ?1 ORDER BY c.id",
-        )?;
-        for row in st.query_map([path_key(folder)], |r| {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT c.id, c.master, c.name, c.rating, c.flag, c.color_label FROM copies c
+             WHERE c.master IN (SELECT id FROM images WHERE {cond}) ORDER BY c.id"
+        ))?;
+        for row in st.query_map(args, |r| {
             Ok((r.get::<_, i64>(1)?, (r.get::<_, i64>(0)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?.clamp(0, 5) as u8, Flag::from_i64(r.get(4)?), ColorLabel::from_i64(r.get(5)?))))
         })? {
             let (m, c) = row?;
@@ -479,6 +553,7 @@ impl Catalog {
         let master = if id < 0 { self.conn.query_row("SELECT master FROM copies WHERE id = ?1", [-id], |r| r.get(0))? } else { id };
         let n: i64 = self.conn.query_row("SELECT COUNT(*) FROM copies WHERE master = ?1", [master], |r| r.get(0))?;
         self.conn.execute("INSERT INTO copies (master, name, params) VALUES (?1, ?2, ?3)", params![master, format!("Copy {}", n + 1), params])?;
+        self.edit_gen.set(self.edit_gen.get() + 1);
         Ok(-self.conn.last_insert_rowid())
     }
 
@@ -486,6 +561,8 @@ impl Catalog {
     pub fn remove_virtual_copy(&self, id: i64) -> Result<(), DbError> {
         if id < 0 {
             self.conn.execute("DELETE FROM copies WHERE id = ?1", [-id])?;
+            self.forget_ids(&[id])?;
+            self.edit_gen.set(self.edit_gen.get() + 1);
         }
         Ok(())
     }
@@ -574,6 +651,7 @@ impl Catalog {
 
     /// Stores develop settings; an empty string removes the edit.
     pub fn set_edit_params(&self, id: i64, params: &str) -> Result<(), DbError> {
+        self.edit_gen.set(self.edit_gen.get() + 1);
         if id < 0 {
             self.conn.execute("UPDATE copies SET params = ?2 WHERE id = ?1", params![-id, params])?;
             return Ok(());
@@ -659,6 +737,37 @@ mod tests {
         assert!(c.analyses_in_folder(&dir, true).unwrap().get(&imgs[0].id).is_none());
         let again = c.image(imgs[0].id).unwrap().unwrap();
         assert_eq!((again.rating, again.flag), (4, Flag::Pick));
+    }
+
+    /// A catalog made before the library tables existed opens with its photos intact.
+    #[test]
+    fn old_catalog_migrates() {
+        let path = std::env::temp_dir().join(format!("lumen-migrate-{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE images (id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, folder TEXT NOT NULL, file_name TEXT NOT NULL,
+                    file_size INTEGER NOT NULL, mtime INTEGER NOT NULL, capture_time INTEGER NOT NULL DEFAULT 0,
+                    camera TEXT NOT NULL DEFAULT '', lens TEXT NOT NULL DEFAULT '', iso REAL NOT NULL DEFAULT 0,
+                    shutter REAL NOT NULL DEFAULT 0, aperture REAL NOT NULL DEFAULT 0, focal_len REAL NOT NULL DEFAULT 0,
+                    width INTEGER NOT NULL DEFAULT 0, height INTEGER NOT NULL DEFAULT 0, flip INTEGER NOT NULL DEFAULT 0,
+                    rating INTEGER NOT NULL DEFAULT 0, flag INTEGER NOT NULL DEFAULT 0, color_label INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE analysis (image_id INTEGER PRIMARY KEY, version INTEGER NOT NULL, sharpness REAL NOT NULL,
+                    detail REAL NOT NULL, mean_luma REAL NOT NULL, clip_hi REAL NOT NULL, clip_lo REAL NOT NULL, dhash INTEGER NOT NULL);
+                 INSERT INTO images (path, folder, file_name, file_size, mtime, rating) VALUES ('d/a.ARW', 'd', 'a.ARW', 1, 1, 4);",
+            )
+            .unwrap();
+        }
+        let c = Catalog::open(&path).unwrap();
+        let imgs = c.images_in_folder(Path::new("d")).unwrap();
+        assert_eq!((imgs.len(), imgs[0].rating), (1, 4));
+        c.add_keywords(&[imgs[0].id], &["Kept".into()]).unwrap();
+        assert!(c.collections().unwrap().is_empty());
+        let v: i64 = c.conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        drop(c);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

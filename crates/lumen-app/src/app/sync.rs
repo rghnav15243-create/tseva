@@ -54,7 +54,7 @@ pub(super) fn copy_group(g: usize, from: &Params, to: &mut Params) {
             (to.crop_l, to.crop_t, to.crop_r, to.crop_b, to.angle, to.rot90, to.flip_h, to.no_constrain) =
                 (from.crop_l, from.crop_t, from.crop_r, from.crop_b, from.angle, from.rot90, from.flip_h, from.no_constrain);
             (to.tr_vertical, to.tr_horizontal, to.tr_aspect, to.tr_scale, to.tr_x, to.tr_y) = (from.tr_vertical, from.tr_horizontal, from.tr_aspect, from.tr_scale, from.tr_x, from.tr_y);
-            (to.lens_distortion, to.lens_vignette, to.lens_vig_mid, to.ca_red, to.ca_blue) = (from.lens_distortion, from.lens_vignette, from.lens_vig_mid, from.ca_red, from.ca_blue);
+            (to.lens_distortion, to.lens_vignette, to.lens_vig_mid, to.ca_red, to.ca_blue, to.lens_profile) = (from.lens_distortion, from.lens_vignette, from.lens_vig_mid, from.ca_red, from.ca_blue, from.lens_profile);
         }
         17 => to.masks = from.masks.clone(),
         g => copy_look(LOOK_PREFIXES[g - 18], from, to),

@@ -16,6 +16,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 mod geometry;
+pub mod lens;
 mod ai;
 mod masks;
 mod look;
@@ -31,6 +32,7 @@ pub use spots::{find_source, Spot, SpotKind};
 pub use look::{auto_noise, green_hue, purple_hue, Look, LOOK_NAMES};
 pub use ai::{set_ai_no_wait, set_segmenter, Person, Segmenter, AI_KINDS, INDIVIDUAL_COLORS};
 pub use geometry::{upright, Geometry, Upright};
+pub use lens::LensProfile;
 pub use masks::{Dab, LocalAdj, Mask, MaskKind, Op, Part, LOCAL_NAMES};
 
 /// Brightness added to every photo before the tone curve. A RAW file's linear data is
@@ -197,6 +199,8 @@ pub struct Params {
     pub lens_vig_mid: f32,
     pub ca_red: f32,
     pub ca_blue: f32,
+    /// 1 = apply the lens profile stored in the RAW file.
+    pub lens_profile: f32,
     /// Parametric curve, Color Grading, Detail, Effects, Calibration, B&W mix.
     pub look: Look,
     /// Local adjustments.
@@ -206,9 +210,9 @@ pub struct Params {
 }
 
 /// Names of the geometry settings, in the order used by the text format.
-const GEOMETRY_NAMES: [&str; 19] = [
+const GEOMETRY_NAMES: [&str; 20] = [
     "crop.l", "crop.t", "crop.r", "crop.b", "angle", "rot90", "flip", "no_constrain", "tr.vertical", "tr.horizontal", "tr.aspect", "tr.scale",
-    "tr.x", "tr.y", "lens.distortion", "lens.vignette", "lens.vig_mid", "ca.red", "ca.blue",
+    "tr.x", "tr.y", "lens.distortion", "lens.vignette", "lens.vig_mid", "ca.red", "ca.blue", "lens.profile",
 ];
 
 /// Profiles: the starting look. "Camera" = learned from the camera's own JPEG.
@@ -282,6 +286,7 @@ impl Params {
             "lens.vig_mid" => &mut self.lens_vig_mid,
             "ca.red" => &mut self.ca_red,
             "ca.blue" => &mut self.ca_blue,
+            "lens.profile" => &mut self.lens_profile,
             _ => return None,
         })
     }
@@ -386,6 +391,8 @@ pub struct Linear {
     pub wb_delta: Option<f32>,
     /// The RAW file this came from (for the saved AI masks).
     pub source: Option<std::path::PathBuf>,
+    /// The lens's own correction profile from the RAW file (Sony ARW).
+    pub lens: Option<std::sync::Arc<lens::LensProfile>>,
     // Computed on first use of Texture / Clarity / Dehaze, then reused for every render.
     fine: OnceLock<Vec<f32>>,
     coarse: OnceLock<Grid>,
@@ -398,7 +405,7 @@ pub struct Linear {
 
 impl Linear {
     pub fn new(width: u32, height: u32, data: Vec<f32>, look: CameraLook) -> Self {
-        Self { width, height, data, look, wb_delta: None, source: None, fine: OnceLock::new(), coarse: OnceLock::new(), haze: OnceLock::new(), ai: Default::default(), extra: Default::default(), look_cache: Default::default() }
+        Self { width, height, data, look, wb_delta: None, source: None, lens: None, fine: OnceLock::new(), coarse: OnceLock::new(), haze: OnceLock::new(), ai: Default::default(), extra: Default::default(), look_cache: Default::default() }
     }
 
     /// A copy without the cached effect maps.
@@ -406,6 +413,7 @@ impl Linear {
         let mut c = Self::new(self.width, self.height, self.data.clone(), self.look.clone());
         c.wb_delta = self.wb_delta;
         c.source = self.source.clone();
+        c.lens = self.lens.clone();
         c
     }
 
@@ -669,6 +677,7 @@ fn decode(path: &Path, max_edge: u32) -> Result<Linear, Error> {
     let look = jpeg.and_then(|j| CameraLook::from_jpeg(&data, &j)).unwrap_or_else(CameraLook::model);
     let mut lin = Linear::new(img.width, img.height, data, look);
     lin.source = Some(path.to_path_buf());
+    lin.lens = lens::LensProfile::from_raw(path).map(std::sync::Arc::new);
     let (c, d) = (info.camera_wb, info.daylight_wb);
     if c[0] > 0.0 && c[2] > 0.0 && d[0] > 0.0 && d[2] > 0.0 {
         lin.wb_delta = Some(((c[0] / c[2]) / (d[0] / d[2])).log2());
@@ -717,6 +726,7 @@ pub fn shrink(img: Linear, max_edge: u32) -> Linear {
     let mut out = Linear::new(w as u32, h as u32, data, img.look);
     out.wb_delta = img.wb_delta;
     out.source = img.source.clone();
+    out.lens = img.lens.clone();
     out
 }
 
@@ -1558,7 +1568,7 @@ pub fn set_mask_overlay(i: Option<(usize, [f32; 3])>) {
 
 /// Size of the rendered photo (after crop, turns and straightening).
 pub fn output_size(img: &Linear, p: &Params) -> (u32, u32) {
-    let g = Geometry::new(img.width, img.height, p);
+    let g = Geometry::of(img, p);
     (g.out_w, g.out_h)
 }
 
@@ -1571,16 +1581,16 @@ pub fn render(img: &Linear, p: &Params, out: &mut [u8]) {
 /// Renders a w×h region of the output starting at (x0, y0) (`out.len() == w * h * 4`).
 /// Used when zoomed in: only what's on screen is rendered at full resolution.
 pub fn render_region(img: &Linear, p: &Params, x0: u32, y0: u32, w: u32, h: u32, out: &mut [u8]) {
-    render_with(img, p, &Geometry::new(img.width, img.height, p), x0, y0, w, h, out);
+    render_with(img, p, &Geometry::of(img, p), x0, y0, w, h, out);
 }
 
 /// The whole turned and straightened photo without the crop (for the crop tool), and its
 /// geometry (`crop` there = where the crop sits).
 pub fn render_canvas(img: &Linear, p: &Params, out: &mut Vec<u8>) -> (Geometry, Geometry) {
-    let canvas = Geometry::canvas(img.width, img.height, p);
+    let canvas = Geometry::canvas_of(img, p);
     out.resize((canvas.out_w * canvas.out_h * 4) as usize, 0);
     render_with(img, p, &canvas, 0, 0, canvas.out_w, canvas.out_h, out);
-    (canvas, Geometry::new(img.width, img.height, p))
+    (canvas, Geometry::of(img, p))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1620,7 +1630,7 @@ fn render_with(img: &Linear, p: &Params, g: &Geometry, x0: u32, y0: u32, w: u32,
 
 /// Linear colour (before white balance) around a point of the output (0..1).
 pub fn sample_output(img: &Linear, p: &Params, fx: f32, fy: f32, radius: u32) -> [f32; 3] {
-    let g = Geometry::new(img.width, img.height, p);
+    let g = Geometry::of(img, p);
     let (sx, sy) = if g.identity { (fx, fy) } else { g.out_frac_to_source(fx, fy) };
     img.sample_at(sx.clamp(0.0, 1.0), sy.clamp(0.0, 1.0), radius)
 }
@@ -1653,6 +1663,7 @@ pub fn small_copy(img: &Linear, max_edge: u32) -> Linear {
     let mut out = Linear::new(w as u32, h as u32, data, img.look.clone());
     out.wb_delta = img.wb_delta;
     out.source = img.source.clone();
+    out.lens = img.lens.clone();
     out
 }
 

@@ -264,8 +264,8 @@ impl LumenApp {
         if a < 0.0 {
             return;
         }
-        let canvas = Geometry::canvas(img.width, img.height, &d.params);
-        let eff = Geometry::new(img.width, img.height, &d.params);
+        let canvas = Geometry::canvas_of(&img, &d.params);
+        let eff = Geometry::of(&img, &d.params);
         let (cw, ch) = (canvas.out_w as f32, canvas.out_h as f32);
         let aspect = if a == 0.0 { cw / ch } else { a };
         let r = fit_aspect(rect_of(eff.crop), aspect, cw, ch);

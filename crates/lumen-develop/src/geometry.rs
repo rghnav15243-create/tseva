@@ -8,7 +8,8 @@
 //! Coordinates: "canvas" = the photo after 90° turns (same size as the source, or swapped).
 //! Points are centred and divided by the half-diagonal, so corners are at radius 1.
 
-use crate::{Linear, Params};
+use crate::{lens::{knot, LensProfile}, Linear, Params};
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub struct Geometry {
@@ -31,6 +32,8 @@ pub struct Geometry {
     has_ca: bool,
     vig: f32,
     vig_m0: f32,
+    /// The lens's own profile from the RAW file, when enabled.
+    prof: Option<Arc<LensProfile>>,
     /// Effective crop insets (left, top, right, bottom) as fractions of the canvas.
     pub crop: [f32; 4],
     pub out_w: u32,
@@ -40,16 +43,31 @@ pub struct Geometry {
 
 impl Geometry {
     pub fn new(w: u32, h: u32, p: &Params) -> Self {
-        Self::with_crop(w, h, p, p.no_constrain < 0.5)
+        Self::with_crop(w, h, p, p.no_constrain < 0.5, None)
+    }
+
+    /// Geometry for this photo, with its embedded lens profile when enabled.
+    pub fn of(img: &Linear, p: &Params) -> Self {
+        Self::with_crop(img.width, img.height, p, p.no_constrain < 0.5, Self::profile(img, p))
+    }
+
+    /// The whole canvas for this photo, uncropped (for the crop tool).
+    pub fn canvas_of(img: &Linear, p: &Params) -> Self {
+        let q = Params { crop_l: 0.0, crop_t: 0.0, crop_r: 0.0, crop_b: 0.0, masks: Vec::new(), ..p.clone() };
+        Self::with_crop(img.width, img.height, &q, false, Self::profile(img, p))
+    }
+
+    fn profile(img: &Linear, p: &Params) -> Option<Arc<LensProfile>> {
+        if p.lens_profile >= 0.5 { img.lens.clone() } else { None }
     }
 
     /// The whole turned + straightened canvas, uncropped (for the crop tool).
     pub fn canvas(w: u32, h: u32, p: &Params) -> Self {
         let q = Params { crop_l: 0.0, crop_t: 0.0, crop_r: 0.0, crop_b: 0.0, masks: Vec::new(), ..p.clone() };
-        Self::with_crop(w, h, &q, false)
+        Self::with_crop(w, h, &q, false, None)
     }
 
-    fn with_crop(w: u32, h: u32, p: &Params, constrain: bool) -> Self {
+    fn with_crop(w: u32, h: u32, p: &Params, constrain: bool, prof: Option<Arc<LensProfile>>) -> Self {
         let rot = (p.rot90.round() as i32).rem_euclid(4) as u8;
         let (sw, sh) = (w as f32, h as f32);
         let (cw, ch) = if rot % 2 == 1 { (sh, sw) } else { (sw, sh) };
@@ -72,22 +90,23 @@ impl Geometry {
             offset: [p.tr_x / 100.0 * 0.3, p.tr_y / 100.0 * 0.3],
             k1: -p.lens_distortion / 100.0 * 0.25,
             ca,
-            has_ca: ca != [1.0; 3],
+            has_ca: ca != [1.0; 3] || prof.as_ref().is_some_and(|l| !l.ca_r.is_empty()),
             vig: p.lens_vignette / 100.0,
             vig_m0: (0.45 - 0.35 * p.lens_vig_mid / 100.0).clamp(0.02, 0.9),
+            prof,
             crop: [p.crop_l, p.crop_t, p.crop_r, p.crop_b].map(|v| v.clamp(0.0, 0.95)),
             out_w: w,
             out_h: h,
             identity: false,
         };
-        let warped = p.angle != 0.0 || g.persp != [0.0; 2] || g.scale != 1.0 || g.aspect != 1.0 || g.offset != [0.0; 2] || g.k1 != 0.0 || g.has_ca;
+        let warped = p.angle != 0.0 || g.persp != [0.0; 2] || g.scale != 1.0 || g.aspect != 1.0 || g.offset != [0.0; 2] || g.k1 != 0.0 || g.has_ca || g.prof.is_some();
         if constrain && warped {
             g.constrain();
         }
         let [l, t, r, b] = g.crop;
         g.out_w = ((cw * (1.0 - l - r)).round() as u32).max(1);
         g.out_h = ((ch * (1.0 - t - b)).round() as u32).max(1);
-        g.identity = !warped && rot == 0 && !g.flip && g.crop == [0.0; 4] && g.vig == 0.0;
+        g.identity = !warped && rot == 0 && !g.flip && g.crop == [0.0; 4] && g.vig == 0.0 && g.prof.is_none();
         g
     }
 
@@ -144,7 +163,16 @@ impl Geometry {
     #[inline]
     fn source_from(&self, q: [f32; 2], k: usize) -> (f32, f32) {
         let r2 = q[0] * q[0] + q[1] * q[1];
-        let f = (1.0 + self.k1 * r2) * self.ca[k];
+        let mut f = (1.0 + self.k1 * r2) * self.ca[k];
+        if let Some(l) = &self.prof {
+            let r = r2.sqrt();
+            f *= knot(&l.dist, r)
+                * match k {
+                    0 if !l.ca_r.is_empty() => knot(&l.ca_r, r),
+                    2 if !l.ca_b.is_empty() => knot(&l.ca_b, r),
+                    _ => 1.0,
+                };
+        }
         let (mut x, mut y) = (q[0] * f, q[1] * f);
         if self.flip {
             x = -x;
@@ -230,11 +258,16 @@ impl Geometry {
                 px[k] = a * (1.0 - ty) + b * ty;
             }
         }
-        if self.vig != 0.0 {
+        if self.vig != 0.0 || self.prof.as_ref().is_some_and(|l| !l.vig.is_empty()) {
             // Lens vignetting: brighten (or darken) towards the corners of the original frame.
             let r = (q[0] * q[0] + q[1] * q[1]).sqrt();
             let f = ((r - self.vig_m0) / (1.0 - self.vig_m0)).clamp(0.0, 1.0);
-            let gain = (self.vig * 1.5 * f * f).exp2();
+            let mut gain = (self.vig * 1.5 * f * f).exp2();
+            if let Some(l) = &self.prof {
+                if !l.vig.is_empty() {
+                    gain *= knot(&l.vig, r * knot(&l.dist, r));
+                }
+            }
             for v in &mut px {
                 *v *= gain;
             }

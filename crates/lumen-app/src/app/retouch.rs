@@ -96,7 +96,7 @@ pub(super) fn spots_view(ui: &egui::Ui, d: &mut DevState, resp: &egui::Response,
         return;
     }
     let Some(img) = d.img.clone() else { return };
-    let geo = Geometry::new(img.width, img.height, &d.params);
+    let geo = Geometry::of(&img, &d.params);
     let before = d.params.clone();
     let (ow, _) = (geo.out_w as f32, geo.out_h as f32);
     let long = img.width.max(img.height) as f32;

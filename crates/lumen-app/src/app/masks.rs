@@ -700,7 +700,7 @@ fn mask_detail(ui: &mut egui::Ui, d: &mut DevState, lib: &mut MaskLibrary) {
     let (one, many, them) = if each == Some(3) { ("animal", "animals", "this animal") } else { ("person", "people", "this person") };
     let people: Option<Vec<([f32; 2], Rect)>> = match (each, &d.img) {
         (Some(kind), Some(img)) => img.found(kind).map(|ps| {
-            let geo = Geometry::new(img.width, img.height, &d.params);
+            let geo = Geometry::of(&img, &d.params);
             ps.iter()
                 .map(|q| {
                     let [l, t, r, b] = q.bbox;
@@ -1191,7 +1191,7 @@ pub(super) fn mask_view(ui: &egui::Ui, d: &mut DevState, resp: &egui::Response, 
     if d.before {
         return;
     }
-    let geo = Geometry::new(img.width, img.height, &d.params);
+    let geo = Geometry::of(&img, &d.params);
     let long = img.width.max(img.height) as f32;
     let (aw, ah) = (img.width as f32 / long, img.height as f32 / long);
     let to_src = |p: egui::Pos2| {

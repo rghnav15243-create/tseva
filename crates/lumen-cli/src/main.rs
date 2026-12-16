@@ -587,12 +587,15 @@ fn ai_check(raw: &Path, model: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-/// Full-size export, with Auto settings when the third argument is "auto". Timed.
+/// Full-size export, with Auto settings when the third argument is "auto" (or the RAW's
+/// lens profile for "lens"). Timed.
 fn edit_export(raw: &Path, out: &Path, mode: Option<&str>) -> Result<()> {
     let t0 = std::time::Instant::now();
     let p = if mode == Some("auto") {
         let lin = lumen_develop::load(raw, 2400)?;
         lumen_develop::auto_tone(&lin, &lumen_develop::Params::default())
+    } else if mode == Some("lens") {
+        lumen_develop::Params { lens_profile: 1.0, ..Default::default() }
     } else {
         lumen_develop::Params::default()
     };

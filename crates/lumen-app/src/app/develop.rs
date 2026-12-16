@@ -1387,10 +1387,17 @@ impl LumenApp {
                 }
                 if w::section_with(ui, "Lens Corrections", false, |ui| {
                     if ui.small_button("Reset").clicked() {
-                        (p.lens_distortion, p.lens_vignette, p.lens_vig_mid, p.ca_red, p.ca_blue) = (0.0, 0.0, 0.0, 0.0, 0.0);
+                        (p.lens_distortion, p.lens_vignette, p.lens_vig_mid, p.ca_red, p.ca_blue, p.lens_profile) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
                         p.look.reset("fringe.");
                     }
                 }) {
+                    let has_profile = img.as_ref().is_some_and(|im| im.lens.is_some());
+                    let mut on = p.lens_profile >= 0.5;
+                    let tip = if has_profile { "Use the lens's own distortion, vignetting and colour fringe corrections, stored in the RAW file by the camera" } else { "This photo's RAW file has no lens profile (Sony ARW files carry one)" };
+                    if ui.add_enabled(has_profile || on, egui::Checkbox::new(&mut on, "Enable Profile Corrections")).on_hover_text(tip).on_disabled_hover_text(tip).changed() {
+                        p.lens_profile = f32::from(u8::from(on));
+                    }
+                    ui.add_space(4.0);
                     w::slider(ui, "Distortion", &mut p.lens_distortion, -100.0..=100.0, 0.0, 0, Track::Plain).on_hover_text("Right fixes barrel (bulging) distortion, left fixes pincushion");
                     w::slider(ui, "Vignetting", &mut p.lens_vignette, -100.0..=100.0, 0.0, 0, Track::Plain).on_hover_text("Right brightens dark lens corners");
                     w::slider(ui, "Midpoint", &mut p.lens_vig_mid, -100.0..=100.0, 0.0, 0, Track::Plain);

@@ -165,6 +165,9 @@ impl LumenApp {
         self.edited_thumbs.clear();
         self.analyses.clear();
         self.importer = None;
+        self.shown = None;
+        self.smart_filter = None;
+        self.lib = super::library::LibData::load(&self.catalog);
         self.view = View::Grid;
         let last = self.catalog.setting("last_folder").ok().flatten().map(PathBuf::from).filter(|f| f.is_dir());
         match last {
@@ -510,7 +513,7 @@ impl LumenApp {
         .response
         .on_hover_text(format!("Catalog: {}", self.catalog_path.to_string_lossy()));
         match act {
-            Some("save") => self.save_catalog(),
+            Some("save") => self.save_all(),
             Some("new") => self.open_catalog_dialog(false),
             Some("settings") => self.open_catalog_dialog(true),
             Some("open") => self.open_catalog(ctx),

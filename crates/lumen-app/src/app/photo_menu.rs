@@ -22,6 +22,16 @@ pub(super) enum PhotoCmd {
     Export,
     RemoveFromCatalog,
     Focus,
+    AddToCollection(i64),
+    NewCollection,
+    RemoveFromShown,
+    Quick,
+    Keywords,
+    Stack,
+    Unstack,
+    ToggleStack,
+    SaveXmp,
+    ReadXmp,
 }
 
 /// Focus points: read in the background, kept per photo.
@@ -89,6 +99,39 @@ impl LumenApp {
         });
         item(ui, &format!("Reset All Edits{many}"), "", PhotoCmd::Reset);
         ui.separator();
+        // Library: collections, keywords, stacks.
+        let in_quick = self.lib.quick.contains(&id);
+        item(ui, if in_quick { "Remove from Quick Collection" } else { "Add to Quick Collection" }, "B", PhotoCmd::Quick);
+        let plain: Vec<(i64, String)> = self.lib.collections.iter().filter(|c| c.kind == lumen_catalog::CollectionKind::Normal).map(|c| (c.id, c.name.clone())).collect();
+        ui.menu_button(format!("Add to Collection{many}"), |ui| {
+            for (cid, name) in &plain {
+                item(ui, name, "", PhotoCmd::AddToCollection(*cid));
+            }
+            if !plain.is_empty() {
+                ui.separator();
+            }
+            item(ui, "New Collection…", "", PhotoCmd::NewCollection);
+        });
+        if let Some(c) = self.shown.and_then(|c| self.lib.collection(c)).filter(|c| c.kind != lumen_catalog::CollectionKind::Smart) {
+            item(ui, &format!("Remove from {}{many}", c.name), "", PhotoCmd::RemoveFromShown);
+        }
+        item(ui, &format!("Add Keywords{many}…"), "Ctrl+K", PhotoCmd::Keywords);
+        ui.menu_button("Stacking", |ui| {
+            if n > 1 {
+                item(ui, "Group into Stack", "Ctrl+G", PhotoCmd::Stack);
+            }
+            if self.lib.stack_of.contains_key(&id) {
+                item(ui, "Unstack", "Ctrl+Shift+G", PhotoCmd::Unstack);
+                item(ui, "Expand / Collapse Stack", "S", PhotoCmd::ToggleStack);
+            } else if n < 2 {
+                ui.label(RichText::new("Select two or more photos to stack them").size(12.0).color(theme::TEXT_DIM));
+            }
+        });
+        ui.menu_button("Metadata Files (XMP)", |ui| {
+            item(ui, &format!("Save Metadata to File{many}"), "Ctrl+S", PhotoCmd::SaveXmp);
+            item(ui, &format!("Read Metadata from File{many}"), "", PhotoCmd::ReadXmp);
+        });
+        ui.separator();
         item(ui, "Create Virtual Copy", "Ctrl+'", PhotoCmd::VirtualCopy);
         if id < 0 {
             item(ui, "Remove Virtual Copy", "", PhotoCmd::RemoveCopy);
@@ -147,6 +190,34 @@ impl LumenApp {
             PhotoCmd::Export => self.apply(ctx, Action::Export),
             PhotoCmd::Focus => self.focus.on = !self.focus.on,
             PhotoCmd::RemoveFromCatalog => self.confirm_remove = Some(self.selection()),
+            PhotoCmd::AddToCollection(c) => {
+                let sel = self.selection();
+                self.add_to_collection(c, &sel);
+            }
+            PhotoCmd::NewCollection => self.prompt = Some(super::library::Prompt { kind: super::library::PromptKind::NewCollection(true), text: String::new() }),
+            PhotoCmd::RemoveFromShown => {
+                if let Some(c) = self.shown {
+                    let sel = self.selection();
+                    let pos = self.selected_pos().unwrap_or(0);
+                    self.remove_from_collection(c, &sel);
+                    if !self.visible.is_empty() {
+                        self.select_pos(pos.min(self.visible.len() - 1));
+                    }
+                }
+            }
+            PhotoCmd::Quick => self.apply(ctx, Action::QuickCollection),
+            PhotoCmd::Keywords => self.apply(ctx, Action::Keywords),
+            PhotoCmd::Stack => self.apply(ctx, Action::Stack),
+            PhotoCmd::Unstack => self.apply(ctx, Action::Unstack),
+            PhotoCmd::ToggleStack => self.toggle_stack(),
+            PhotoCmd::SaveXmp => {
+                let sel = self.selection();
+                let n = self.save_xmp(&sel);
+                if !self.status.starts_with("Couldn't") {
+                    self.status = format!("Metadata written to {n} XMP sidecar{}", super::library::plural(n));
+                }
+            }
+            PhotoCmd::ReadXmp => self.read_xmp(),
         }
     }
 

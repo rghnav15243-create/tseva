@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = ["crates/lumen-raw", "crates/lumen-catalog", "crates/lumen-preview", "crates/lumen-cull",
+    "crates/lumen-ai", "crates/lumen-develop", "crates/lumen-cli", "crates/lumen-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+# Image decoding/resizing is far too slow unoptimised; keep dev builds usable.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

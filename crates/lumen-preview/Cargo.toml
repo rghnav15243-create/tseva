@@ -1,0 +1,10 @@
+[package]
+name = "lumen-preview"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Thumbnails and display previews from embedded JPEGs, with a disk cache"
+
+[dependencies]
+lumen-raw = { path = "../lumen-raw" }
+image = { version = "0.25", default-features = false, features = ["jpeg"] }

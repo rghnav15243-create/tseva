@@ -1,0 +1,10 @@
+[package]
+name = "lumen-raw"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Thin safe wrapper around LibRaw for Lumen"
+links = "lumen_libraw"
+
+[build-dependencies]
+cc = "1"

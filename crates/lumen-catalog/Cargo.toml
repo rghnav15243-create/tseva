@@ -1,0 +1,11 @@
+[package]
+name = "lumen-catalog"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SQLite photo catalog for Lumen"
+
+[dependencies]
+lumen-raw = { path = "../lumen-raw" }
+lumen-cull = { path = "../lumen-cull" }
+rusqlite = { version = "0.44", features = ["bundled"] }

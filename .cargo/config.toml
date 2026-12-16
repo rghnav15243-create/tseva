@@ -1,0 +1,4 @@
+# The project folder path is long; build output nested inside it exceeds the
+# Windows 260-character path limit (the linker fails with LNK1104). Build elsewhere.
+[build]
+target-dir = "C:/Users/User/.cache/lumen-target"

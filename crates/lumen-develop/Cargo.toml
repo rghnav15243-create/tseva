@@ -1,0 +1,16 @@
+[package]
+name = "lumen-develop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lumen's RAW editing pipeline: white balance, exposure, tone, colour"
+
+[dependencies]
+lumen-raw = { path = "../lumen-raw" }
+rayon = "1"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+jpeg-encoder = { version = "0.7", features = ["simd"] }
+# The heavy whole-photo steps on the graphics card (same wgpu as the window uses).
+wgpu = "30"
+pollster = "1"
+bytemuck = "1"

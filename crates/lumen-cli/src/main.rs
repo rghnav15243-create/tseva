@@ -1,0 +1,603 @@
+use std::fs;
+use std::io::BufWriter;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::Instant;
+
+use lumen_raw::{is_raw_extension, DevelopOptions, Preview, RawFile};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+const USAGE: &str = "\
+lumen-cli: RAW file developer tool
+
+USAGE:
+  lumen-cli info <file>
+  lumen-cli preview <file> <out.jpg|out.png>
+  lumen-cli decode <file> <out.png> [--half]
+  lumen-cli bench <folder> [--decode]
+  lumen-cli import <folder>     (catalog import + all thumbnails, timed;
+                                 data in $LUMEN_DATA_DIR, default ./out/data)
+  lumen-cli cull <folder>       (group bursts, rank shots, print suggestions)";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // AI masks (Subject, People) use the local models when they're there.
+    if let Some(dir) = lumen_ai::find_models(None) {
+        let seg = lumen_ai::Segmenter::new(&dir);
+        lumen_develop::set_segmenter(Box::new(move |rgb, w, h, k| seg.run_rgb(rgb, w, h, k)));
+    }
+    let model = lumen_ai::model_dirs(None).into_iter().map(|d| d.join(lumen_ai::DENOISE_FILE)).find(|p| p.is_file());
+    if let Some(m) = model.clone() {
+        lumen_develop::set_denoise_model(move || lumen_ai::load_denoise_weights(&m).map_err(|e| eprintln!("{e}")).ok());
+    }
+    lumen_develop::set_ai_denoise_dir(std::env::var_os("LUMEN_AI_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("lumen-denoise")));
+    let result = match args.first().map(String::as_str) {
+        Some("info") if args.len() == 2 => info(Path::new(&args[1])),
+        Some("preview") if args.len() == 3 => preview(Path::new(&args[1]), Path::new(&args[2])),
+        Some("decode") if args.len() >= 3 => {
+            decode(Path::new(&args[1]), Path::new(&args[2]), args.iter().any(|a| a == "--half"))
+        }
+        Some("bench") if args.len() >= 2 => {
+            bench(Path::new(&args[1]), args.iter().any(|a| a == "--decode"))
+        }
+        Some("import") if args.len() == 2 => import(Path::new(&args[1])),
+        Some("cull") if args.len() == 2 => cull(Path::new(&args[1])),
+        Some("eyes") if args.len() >= 3 => eyes_sheet(Path::new(&args[1]), &args[2..]),
+        Some("sheet") if args.len() >= 3 => photo_sheet(Path::new(&args[1]), &args[2..]),
+        Some("aidenoise") if args.len() >= 2 => (|| {
+            for f in &args[1..] {
+                let t = std::time::Instant::now();
+                lumen_develop::ai_denoise_file(Path::new(f), &|d, n| eprint!("\r  tile {d}/{n}   "))?;
+                eprintln!();
+                println!("{f}: AI Denoise in {:?}", t.elapsed());
+            }
+            Ok(())
+        })(),
+        Some("aicheck") if args.len() == 2 => ai_check(Path::new(&args[1]), model.as_deref()),
+        Some("crops") if args.len() >= 3 => crops_sheet(Path::new(&args[1]), &args[2..]),
+        Some("compare") if args.len() >= 3 => compare_sheet(Path::new(&args[1]), &args[2..]),
+        Some("straighten") if args.len() >= 2 => {
+            for f in &args[1..] {
+                let t = std::time::Instant::now();
+                match lumen_develop::load(Path::new(f), 2400) {
+                    Ok(img) => {
+                        let t1 = t.elapsed();
+                        let a = lumen_develop::auto_straighten(&img, &lumen_develop::Params::default());
+                        println!("{f}: {a:?}  (load {:.0} ms, detect {:.0} ms)", t1.as_secs_f64() * 1e3, (t.elapsed() - t1).as_secs_f64() * 1e3);
+                    }
+                    Err(e) => println!("{f}: {e}"),
+                }
+            }
+            Ok(())
+        }
+        // Debug: each person the People mask finds, in its own colour (out_dir, files…).
+        Some(cmd @ ("people" | "animals")) if args.len() >= 3 => {
+            let kind = if cmd == "animals" { 3 } else { 1 };
+            for f in &args[2..] {
+                let t = std::time::Instant::now();
+                let img = match lumen_develop::load(Path::new(f), 1200) {
+                    Ok(i) => i,
+                    Err(e) => {
+                        println!("{f}: {e}");
+                        continue;
+                    }
+                };
+                img.prepare_ai_mask(kind);
+                let n = img.found(kind).map_or(0, |p| p.len());
+                let (w, h) = (img.width, img.height);
+                let mut rgba = vec![0u8; (w * h * 4) as usize];
+                lumen_develop::render(&img, &lumen_develop::Params::default(), &mut rgba);
+                const COLS: [[u8; 3]; 6] = [[255, 60, 60], [60, 200, 255], [255, 220, 40], [80, 255, 120], [220, 90, 255], [255, 150, 40]];
+                for y in 0..h {
+                    for x in 0..w {
+                        if let Some(i) = img.found_under(kind, [(x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32]) {
+                            let o = ((y * w + x) * 4) as usize;
+                            for c in 0..3 {
+                                rgba[o + c] = ((rgba[o + c] as u32 + COLS[i % 6][c] as u32 * 2) / 3) as u8;
+                            }
+                        }
+                    }
+                }
+                let name = Path::new(f).file_stem().unwrap_or_default().to_string_lossy().to_string();
+                let out = Path::new(&args[1]).join(format!("{name}.png"));
+                image::RgbaImage::from_raw(w, h, rgba).unwrap().save(&out).unwrap_or_else(|e| eprintln!("{e}"));
+                println!("{f}: {n} {cmd}  ({:.0} ms)", t.elapsed().as_secs_f64() * 1e3);
+            }
+            Ok(())
+        }
+        Some("edit") if args.len() >= 3 => edit_export(Path::new(&args[1]), Path::new(&args[2]), args.get(3).map(|s| s.as_str())),
+        _ => {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn info(path: &Path) -> Result<()> {
+    let raw = RawFile::open(path)?;
+    let i = raw.info();
+    println!("LibRaw     {}", lumen_raw::libraw_version());
+    println!("Camera     {} {}", i.make, i.model);
+    println!("Lens       {}", if i.lens.is_empty() { "-" } else { &i.lens });
+    println!("Exposure   ISO {}  {}  f/{:.1}  {:.0}mm", i.iso, fmt_shutter(i.shutter), i.aperture, i.focal_len);
+    println!("Timestamp  {}", i.timestamp);
+    println!("Image      {}x{} (raw {}x{}), flip {}", i.width, i.height, i.raw_width, i.raw_height, i.flip);
+    println!("Camera WB  {:?}", i.camera_wb);
+    for (n, t) in raw.thumbnails().iter().enumerate() {
+        println!("Preview {n}  format {} {}x{} {} KB", t.format, t.width, t.height, t.bytes / 1024);
+    }
+    Ok(())
+}
+
+fn fmt_shutter(s: f32) -> String {
+    if s > 0.0 && s < 1.0 {
+        format!("1/{:.0}s", 1.0 / s)
+    } else {
+        format!("{s}s")
+    }
+}
+
+fn ensure_parent(out: &Path) -> Result<()> {
+    if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
+        fs::create_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+fn preview(path: &Path, out: &Path) -> Result<()> {
+    let t = Instant::now();
+    let mut raw = RawFile::open(path)?;
+    let p = raw.preview()?;
+    let elapsed = t.elapsed();
+    ensure_parent(out)?;
+    match p {
+        Preview::Jpeg(bytes) => {
+            fs::write(out, &bytes)?;
+            println!("JPEG preview, {} KB, extracted in {:.1} ms", bytes.len() / 1024, ms(elapsed));
+        }
+        Preview::Rgb8 { width, height, data } => {
+            write_png8(out, width, height, &data)?;
+            println!("Bitmap preview {width}x{height}, extracted in {:.1} ms", ms(elapsed));
+        }
+    }
+    Ok(())
+}
+
+fn decode(path: &Path, out: &Path, half: bool) -> Result<()> {
+    let t = Instant::now();
+    let mut raw = RawFile::open(path)?;
+    let img = raw.develop(&DevelopOptions { half_size: half, ..Default::default() })?;
+    let elapsed = t.elapsed();
+    ensure_parent(out)?;
+    write_png16(out, img.width, img.height, &img.data)?;
+    println!("Decoded {}x{} in {:.0} ms -> {}", img.width, img.height, ms(elapsed), out.display());
+    Ok(())
+}
+
+fn bench(dir: &Path, full_decode: bool) -> Result<()> {
+    let mut files: Vec<PathBuf> = fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|e| e.to_str()).is_some_and(is_raw_extension))
+        .collect();
+    files.sort();
+    if files.is_empty() {
+        return Err(format!("no RAW files in {}", dir.display()).into());
+    }
+
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let next = AtomicUsize::new(0);
+    let failures = Mutex::new(Vec::new());
+    let start = Instant::now();
+
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(path) = files.get(i) else { break };
+                let res = RawFile::open(path).and_then(|mut raw| {
+                    if full_decode {
+                        raw.develop(&DevelopOptions { half_size: true, ..Default::default() }).map(|_| ())
+                    } else {
+                        raw.preview().map(|_| ())
+                    }
+                });
+                if let Err(e) = res {
+                    failures.lock().unwrap().push(format!("{}: {e}", path.display()));
+                }
+            });
+        }
+    });
+
+    let total = start.elapsed();
+    let failures = failures.into_inner().unwrap();
+    let what = if full_decode { "half-size RAW decodes" } else { "preview extractions" };
+    println!(
+        "{} {what} on {threads} threads in {:.2} s ({:.1} ms/file, {:.0} files/s)",
+        files.len(),
+        total.as_secs_f64(),
+        ms(total) / files.len() as f64,
+        files.len() as f64 / total.as_secs_f64()
+    );
+    for f in &failures {
+        println!("FAILED {f}");
+    }
+    if failures.is_empty() { Ok(()) } else { Err(format!("{} file(s) failed", failures.len()).into()) }
+}
+
+/// Simulates opening a folder in the app: catalog import, then every thumbnail.
+fn import(folder: &Path) -> Result<()> {
+    let data = std::env::var("LUMEN_DATA_DIR").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("out/data"));
+    let folder = fs::canonicalize(folder)?;
+    let start = Instant::now();
+    let mut catalog = lumen_catalog::Catalog::open(&data.join("catalog.sqlite"))?;
+    let report = catalog.import_folder(&folder, &|_, _| {})?;
+    let t_import = start.elapsed();
+    let images = catalog.images_in_folder(&folder)?;
+    println!(
+        "Catalog: {} photos ({} new, {} changed, {} unchanged, {} removed, {} failed) in {:.0} ms",
+        images.len(), report.added, report.updated, report.unchanged, report.removed, report.failed.len(), ms(t_import)
+    );
+    for (p, e) in &report.failed {
+        println!("  FAILED {}: {e}", p.display());
+    }
+
+    let cache = lumen_preview::ThumbCache::new(data.join("thumbs"));
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let next = AtomicUsize::new(0);
+    let from_cache = AtomicUsize::new(0);
+    let failures = Mutex::new(Vec::new());
+    let t0 = Instant::now();
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(r) = images.get(i) else { break };
+                let src = lumen_preview::Source {
+                    path: r.path.clone(),
+                    file_size: r.file_size,
+                    mtime: r.mtime,
+                    flip: r.flip,
+                };
+                match cache.get(&src) {
+                    Ok((_, true)) => {
+                        from_cache.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(_) => {}
+                    Err(e) => failures.lock().unwrap().push(format!("{}: {e}", r.path.display())),
+                }
+            });
+        }
+    });
+    let t_thumbs = t0.elapsed();
+    let cached = from_cache.load(Ordering::Relaxed);
+    println!(
+        "Thumbnails: {} ({} from cache, {} generated) in {:.0} ms on {threads} threads",
+        images.len(), cached, images.len() - cached, ms(t_thumbs)
+    );
+    for f in failures.into_inner().unwrap() {
+        println!("  FAILED {f}");
+    }
+    println!("Total: {:.2} s", start.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// Analyses every photo, groups bursts and prints the suggested pick of each.
+fn cull(dir: &Path) -> Result<()> {
+    let files = lumen_catalog::list_raw_files(dir)?;
+    let models = if std::env::var_os("LUMEN_NO_AI").is_some() {
+        None
+    } else {
+        lumen_ai::find_models(None).map(|d| lumen_ai::Models::load(&d)).transpose()?
+    };
+    println!("AI models: {}", if models.is_some() { "on" } else { "off" });
+    let models = models.as_ref();
+    let start = Instant::now();
+    let next = AtomicUsize::new(0);
+    let results = Mutex::new(Vec::new());
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(p) = files.get(i) else { break };
+                let time = RawFile::open(p).map(|r| r.info().timestamp).unwrap_or(0);
+                let a = lumen_cull::analyze_file(p, models);
+                results.lock().unwrap().push((time, p.clone(), a));
+            });
+        }
+    });
+    let mut results = results.into_inner().unwrap();
+    results.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    let ok: Vec<(i64, PathBuf, lumen_cull::Analysis)> = results
+        .into_iter()
+        .filter_map(|(t, p, a)| match a {
+            Ok(a) => Some((t, p, a)),
+            Err(e) => {
+                println!("FAILED {}: {e}", p.display());
+                None
+            }
+        })
+        .collect();
+    println!("Analysed {} photos in {:.0} ms", ok.len(), ms(start.elapsed()));
+    let items: Vec<(i64, &[u8; lumen_cull::LOOK_LEN])> = ok.iter().map(|(t, _, a)| (*t, &a.look)).collect();
+    if std::env::var_os("LUMEN_PAIRS").is_some() {
+        for w in ok.windows(2) {
+            let (a, b) = (&w[0], &w[1]);
+            println!("PAIR {} -> {}  gap {:>3}s  look {:>5.1}  faces {}->{}", a.1.file_name().unwrap().to_string_lossy(), b.1.file_name().unwrap().to_string_lossy(), b.0 - a.0, lumen_cull::look_distance(&a.2.look, &b.2.look), a.2.faces, b.2.faces);
+        }
+    }
+    let mut params = lumen_cull::GroupParams::default();
+    if let Some(v) = std::env::var("LUMEN_MAX_LOOK").ok().and_then(|v| v.parse().ok()) {
+        params.max_look_distance = v;
+    }
+    if let Some(v) = std::env::var("LUMEN_MAX_GAP").ok().and_then(|v| v.parse().ok()) {
+        params.max_gap_secs = v;
+    }
+    for range in lumen_cull::group(&items, params) {
+        let prev_look = range.start.checked_sub(1).map(|i| ok[i].2.look);
+        let members = &ok[range];
+        let analyses: Vec<_> = members.iter().map(|m| m.2).collect();
+        let split = prev_look.map(|l| lumen_cull::look_distance(&l, &members[0].2.look)).unwrap_or(0.0);
+        println!("\n{} ({} photos)  [look change from previous: {split:.1}]", if members.len() > 1 { "Burst" } else { "Single" }, members.len());
+        for ((_, p, a), v) in members.iter().zip(lumen_cull::rank(&analyses)) {
+            println!(
+                "  {} {:<14} detail {:>8.0}  subj {:<7} {:>7.0}  faces {} closed {} smile {}  score {:.2}  {}",
+                if v.best { "BEST" } else { "    " },
+                p.file_name().unwrap_or_default().to_string_lossy(),
+                a.detail,
+                a.subject.label(),
+                a.subject_sharp,
+                a.faces,
+                a.eyes_closed,
+                a.smiling,
+                v.score,
+                v.reasons.join("; ")
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Debug: contact sheet of every face judged to have closed eyes (or all faces with
+/// LUMEN_ALL_FACES), 8 per row, in file order. Prints what each tile is.
+fn eyes_sheet(out: &Path, files: &[String]) -> Result<()> {
+    let models = lumen_ai::Models::load(&lumen_ai::find_models(None).ok_or("models not found")?)?;
+    let all = std::env::var_os("LUMEN_ALL_FACES").is_some();
+    let mut tiles = Vec::new();
+    for f in files {
+        let img = lumen_cull::load_analysis_image(Path::new(f))?.to_rgb8();
+        let gray = image::DynamicImage::ImageRgb8(img.clone()).to_luma8();
+        let found = models.faces(&img)?;
+        let found = if all { found } else { lumen_cull::key_faces(found, &gray) };
+        for (i, face) in found.iter().enumerate() {
+            if !all && (!face.eyes_closed() || face.turn() > 0.5) {
+                continue;
+            }
+            let b = face.bbox;
+            let crop = image::imageops::crop_imm(&img, b.x.max(0.0) as u32, b.y.max(0.0) as u32, b.w as u32, b.h as u32).to_image();
+            println!("tile {:>3}: {} face {i}  open {:.2}/{:.2}  smile {:.2}  turn {:.2}  w {:.0}  score {:.3}", tiles.len(), Path::new(f).file_name().unwrap().to_string_lossy(), face.eyes_open[0], face.eyes_open[1], face.smile, face.turn(), face.bbox.w, face.score);
+            tiles.push(image::imageops::resize(&crop, 160, 160, image::imageops::FilterType::Triangle));
+        }
+    }
+    let cols = 8u32;
+    let rows = (tiles.len() as u32).div_ceil(cols).max(1);
+    let mut sheet = image::RgbImage::new(cols * 160, rows * 160);
+    for (k, t) in tiles.iter().enumerate() {
+        image::imageops::replace(&mut sheet, t, (k as u32 % cols * 160) as i64, (k as u32 / cols * 160) as i64);
+    }
+    sheet.save(out)?;
+    Ok(())
+}
+
+fn ms(d: std::time::Duration) -> f64 {
+    d.as_secs_f64() * 1000.0
+}
+
+fn write_png8(out: &Path, w: u32, h: u32, rgb: &[u8]) -> Result<()> {
+    let mut enc = png::Encoder::new(BufWriter::new(fs::File::create(out)?), w, h);
+    enc.set_color(png::ColorType::Rgb);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header()?.write_image_data(rgb)?;
+    Ok(())
+}
+
+fn write_png16(out: &Path, w: u32, h: u32, rgb: &[u16]) -> Result<()> {
+    let mut enc = png::Encoder::new(BufWriter::new(fs::File::create(out)?), w, h);
+    enc.set_color(png::ColorType::Rgb);
+    enc.set_depth(png::BitDepth::Sixteen);
+    enc.set_compression(png::Compression::Fast);
+    let be: Vec<u8> = rgb.iter().flat_map(|v| v.to_be_bytes()).collect();
+    enc.write_header()?.write_image_data(&be)?;
+    Ok(())
+}
+
+/// Debug: a contact sheet of whole photos (upright previews), 6 per row, 240 px wide.
+fn photo_sheet(out: &Path, files: &[String]) -> Result<()> {
+    const W: u32 = 240;
+    const H: u32 = 160;
+    let cols = 6u32;
+    let rows = (files.len() as u32).div_ceil(cols).max(1);
+    let mut sheet = image::RgbImage::new(cols * W, rows * H);
+    for (k, f) in files.iter().enumerate() {
+        let img = lumen_cull::load_analysis_image(Path::new(f))?;
+        let t = img.thumbnail(W, H).to_rgb8();
+        let (x, y) = (k as u32 % cols * W + (W - t.width()) / 2, k as u32 / cols * H + (H - t.height()) / 2);
+        image::imageops::replace(&mut sheet, &t, x as i64, y as i64);
+    }
+    sheet.save(out)?;
+    Ok(())
+}
+
+/// Debug: per photo, a row of camera JPEG | Lumen default | Lumen auto (WB + tone), 480 px each.
+/// Prints timings and the mean brightness of each version.
+/// Contact sheet: camera JPEG | default | Auto, one row per file. With $LUMEN_FX set to ("#" between sets)
+/// settings separated by `|` (e.g. `clarity=50|dehaze=40`), those replace the Auto column.
+fn compare_sheet(out: &Path, files: &[String]) -> Result<()> {
+    const W: u32 = 480;
+    const H: u32 = 320;
+    let fx: Option<Vec<lumen_develop::Params>> = std::env::var("LUMEN_FX").ok().map(|v| v.split('#').map(lumen_develop::Params::from_text).collect());
+    let cols = 2 + fx.as_ref().map_or(1, |v| v.len()) as u32;
+    let mut sheet = image::RgbImage::new(cols * W, H * files.len() as u32);
+    let mean = |im: &image::RgbImage| im.pixels().map(|p| p.0.iter().map(|&v| v as f64).sum::<f64>() / 3.0).sum::<f64>() / (im.width() * im.height()) as f64;
+    for (row, f) in files.iter().enumerate() {
+        let cam = lumen_cull::load_analysis_image(Path::new(f))?.thumbnail(W, H).to_rgb8();
+        let t0 = std::time::Instant::now();
+        let lin = lumen_develop::load(Path::new(f), 2400)?;
+        let t_load = t0.elapsed();
+        let mut set = vec![lumen_develop::Params::default()];
+        match &fx {
+            Some(v) => set.extend(v.iter().cloned()),
+            None => {
+                let t = std::time::Instant::now();
+                let (temp, tint) = lumen_develop::auto_wb(&lin);
+                let wb = lumen_develop::Params { temp, tint, ..Default::default() };
+                let mut a = lumen_develop::auto_tone(&lin, &wb);
+                println!("  auto took {:?}", t.elapsed());
+                a.temp = temp;
+                a.tint = tint;
+                set.push(a);
+            }
+        }
+        let mut imgs = vec![cam];
+        let mut times = Vec::new();
+        for p in &set {
+            let (ow, oh) = lumen_develop::output_size(&lin, p);
+            let mut rgba = vec![0u8; (ow * oh * 4) as usize];
+            let t1 = std::time::Instant::now();
+            lumen_develop::render(&lin, p, &mut rgba);
+            let first = t1.elapsed();
+            let t2 = std::time::Instant::now();
+            lumen_develop::render(&lin, p, &mut rgba);
+            times.push(format!("{:.0}/{:.0}ms", first.as_secs_f32() * 1e3, t2.elapsed().as_secs_f32() * 1e3));
+            let im = image::RgbaImage::from_raw(ow, oh, rgba).unwrap();
+            imgs.push(image::DynamicImage::ImageRgba8(im).thumbnail(W, H).to_rgb8());
+        }
+        println!(
+            "{}  {}x{}  load {:?}  as shot {:.0} K  render (first/again) {}  brightness {}  {}",
+            Path::new(f).file_name().unwrap().to_string_lossy(), lin.width, lin.height, t_load,
+            lumen_develop::kelvin(&lin, 0.0).unwrap_or(0.0), times.join(" "),
+            imgs.iter().map(|i| format!("{:.0}", mean(i))).collect::<Vec<_>>().join("/"),
+            set[1..].iter().map(|p| p.to_text()).collect::<Vec<_>>().join(" | ")
+        );
+        for (k, im) in imgs.iter().enumerate() {
+            let (x, y) = (k as u32 * W + (W - im.width()) / 2, row as u32 * H + (H - im.height()) / 2);
+            image::imageops::replace(&mut sheet, im, x as i64, y as i64);
+        }
+    }
+    sheet.save(out)?;
+    Ok(())
+}
+
+/// 100% crops from the middle of each photo, one column per settings set in $LUMEN_FX
+/// ('#'-separated; "auto" = Auto noise reduction for the photo's ISO). Prints noise and times.
+fn crops_sheet(out: &Path, files: &[String]) -> Result<()> {
+    const S: u32 = 360;
+    let sets: Vec<String> = std::env::var("LUMEN_FX").unwrap_or_else(|_| "#auto".into()).split('#').map(String::from).collect();
+    let mut sheet = image::RgbImage::new(S * sets.len() as u32, S * files.len() as u32);
+    for (row, f) in files.iter().enumerate() {
+        let t0 = std::time::Instant::now();
+        let lin = lumen_develop::load(Path::new(f), 0)?;
+        let t_load = t0.elapsed();
+        let iso = lumen_raw::RawFile::open(Path::new(f)).map(|r| r.info().iso).unwrap_or(100.0);
+        let t1 = std::time::Instant::now();
+        let noise = lin.noise_level();
+        let t_measure = t1.elapsed();
+        let mut times = Vec::new();
+        for (k, s) in sets.iter().enumerate() {
+            let p = if s == "auto" {
+                let mut p = lumen_develop::Params::default();
+                lumen_develop::auto_noise(&mut p.look, iso, 1.0);
+                p
+            } else {
+                lumen_develop::Params::from_text(s)
+            };
+            let own = (p.look.get("nr.ai") > 0.0).then(|| lumen_develop::load_edit(Path::new(f), 0, &p)).transpose()?;
+            let lin = own.as_ref().unwrap_or(&lin);
+            let (w, h) = lumen_develop::output_size(lin, &p);
+            let mut rgba = vec![0u8; (S * S * 4) as usize];
+            let t = std::time::Instant::now();
+            lumen_develop::render_region(lin, &p, (w - S) / 2, (h - S) / 2, S, S, &mut rgba);
+            times.push(format!("{:.0}ms", t.elapsed().as_secs_f32() * 1e3));
+            let im = image::RgbaImage::from_raw(S, S, rgba).unwrap();
+            let im = image::DynamicImage::ImageRgba8(im).to_rgb8();
+            image::imageops::replace(&mut sheet, &im, (k as u32 * S) as i64, (row as u32 * S) as i64);
+            if s == "auto" {
+                times.push(format!("[{}]", p.to_text()));
+            }
+        }
+        println!("{}  ISO {iso}  noise {noise:.4} (measured in {t_measure:?})  load {t_load:?}  {}", Path::new(f).file_name().unwrap().to_string_lossy(), times.join(" "));
+    }
+    sheet.save(out)?;
+    Ok(())
+}
+
+/// AI Denoise on the graphics card vs the ONNX model run by tract on the CPU, on a crop.
+fn ai_check(raw: &Path, model: Option<&Path>) -> Result<()> {
+    use lumen_ai::tract::*;
+    let model = model.ok_or("AI Denoise model not found")?;
+    const T: usize = 128;
+    let lin = lumen_develop::load(raw, 0)?;
+    let (w, h) = (lin.width as usize, lin.height as usize);
+    let (x0, y0) = (w / 2, h / 2);
+    let mut planar = vec![0f32; 3 * T * T];
+    for y in 0..T {
+        for x in 0..T {
+            let i = ((y0 + y) * w + x0 + x) * 3;
+            for c in 0..3 {
+                planar[c * T * T + y * T + x] = (lin.data[i + c] * 4.0).clamp(0.0, 1.0).powf(1.0 / 2.2);
+            }
+        }
+    }
+    let t = std::time::Instant::now();
+    let gpu = lumen_develop::denoise_planar(&planar, T, T).ok_or("GPU run failed")?;
+    println!("GPU: {:?}", t.elapsed());
+    let t = std::time::Instant::now();
+    // Fix the model's symbolic height and width to the crop's (tract can't solve them here).
+    let mut proto = onnx().proto_model_for_path(model)?;
+    let g = proto.graph.as_mut().ok_or("no graph")?;
+    g.value_info.clear();
+    for io in g.input.iter_mut().chain(g.output.iter_mut()) {
+        if let Some(lumen_ai::tract::pb::type_proto::Value::TensorType(tt)) = io.r#type.as_mut().and_then(|t| t.value.as_mut()) {
+            if let Some(shape) = tt.shape.as_mut() {
+                for (k, d) in shape.dim.iter_mut().enumerate() {
+                    d.value = Some(lumen_ai::tract::pb::tensor_shape_proto::dimension::Value::DimValue([1, 3, T as i64, T as i64][k]));
+                }
+            }
+        }
+    }
+    let plan = onnx().model_for_proto_model(&proto).map_err(|e| format!("{e:?}"))?.into_optimized().map_err(|e| format!("{e:?}"))?.into_runnable()?;
+    let input: Tensor = tract_ndarray::Array4::from_shape_vec((1, 3, T, T), planar.clone())?.into();
+    let out = plan.run(tvec!(input.into()))?;
+    let cpu: Vec<f32> = out[0].to_plain_array_view::<f32>()?.iter().copied().collect();
+    println!("tract (CPU): {:?}", t.elapsed());
+    let max = gpu.iter().zip(&cpu).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+    let mean = gpu.iter().zip(&cpu).map(|(a, b)| (a - b).abs()).sum::<f32>() / cpu.len() as f32;
+    let change = planar.iter().zip(&cpu).map(|(a, b)| (a - b).abs()).sum::<f32>() / cpu.len() as f32;
+    println!("GPU vs reference: max {max:.5}, mean {mean:.6} (the network changes pixels by {change:.4} on average)");
+    Ok(())
+}
+
+/// Full-size export, with Auto settings when the third argument is "auto". Timed.
+fn edit_export(raw: &Path, out: &Path, mode: Option<&str>) -> Result<()> {
+    let t0 = std::time::Instant::now();
+    let p = if mode == Some("auto") {
+        let lin = lumen_develop::load(raw, 2400)?;
+        lumen_develop::auto_tone(&lin, &lumen_develop::Params::default())
+    } else {
+        lumen_develop::Params::default()
+    };
+    lumen_develop::export_jpeg(raw, &p, out, 92, std::env::var("LUMEN_EDGE").ok().and_then(|v| v.parse().ok()).unwrap_or(0))?;
+    let (w, h) = image::image_dimensions(out)?;
+    println!("{} -> {}x{} in {:?}  [{}]", raw.display(), w, h, t0.elapsed(), p.to_text());
+    Ok(())
+}

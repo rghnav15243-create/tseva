@@ -1,0 +1,56 @@
+# Downloads the small local AI models used for assisted culling into models/.
+# All run on this computer; nothing is sent anywhere. Every file is checked against
+# the checksum published by its source.
+#
+#   face_detection_yunet_2023mar.onnx      230 KB  MIT         OpenCV model zoo   faces + eye/mouth points
+#   open_closed_eye.onnx                    46 KB  Apache-2.0  Intel OpenVINO zoo eye open / closed
+#   facial_expression_mobilefacenet.onnx   4.8 MB  Apache-2.0  OpenCV model zoo   expression (smile = "happy")
+#   object_detection_nanodet_2022nov.onnx  3.8 MB  Apache-2.0  OpenCV model zoo   people, birds, animals (80 kinds)
+#   face_mesh_v2.onnx                      5.0 MB  Apache-2.0  Google MediaPipe (ONNX by PINTO model zoo)  478 face points
+#   face_blendshapes.onnx                  1.9 MB  Apache-2.0  Google MediaPipe (ONNX by PINTO model zoo)  blink + smile scores
+#   person_segmentation_pphumanseg.onnx    6.0 MB  Apache-2.0  OpenCV model zoo   Person mask (PP-HumanSeg)
+#   subject_u2netp.onnx                    4.4 MB  Apache-2.0  U-2-Net (ONNX by rembg, MD5 from its code)  Subject mask
+
+$ErrorActionPreference = 'Stop'
+$dir = Join-Path $PSScriptRoot '..\models'
+New-Item -ItemType Directory -Force $dir | Out-Null
+$zoo = 'https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models'
+$models = @(
+    @{ name = 'face_detection_yunet_2023mar.onnx'; url = "$zoo/face_detection_yunet/face_detection_yunet_2023mar.onnx"; algo = 'SHA256'; hash = '8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4' },
+    @{ name = 'object_detection_nanodet_2022nov.onnx'; url = "$zoo/object_detection_nanodet/object_detection_nanodet_2022nov.onnx"; algo = 'SHA256'; hash = '4b82da9944b88577175ee23a459dce2e26e6e4be573def65b1055dc2d9720186' },
+    @{ name = 'facial_expression_mobilefacenet.onnx'; url = "$zoo/facial_expression_recognition/facial_expression_recognition_mobilefacenet_2022july.onnx"; algo = 'SHA256'; hash = '4f61307602fc089ce20488a31d4e4614e3c9753a7d6c41578c854858b183e1a9' },
+    @{ name = 'person_segmentation_pphumanseg.onnx'; url = "$zoo/human_segmentation_pphumanseg/human_segmentation_pphumanseg_2023mar.onnx"; algo = 'SHA256'; hash = '552d8a984054e59b5d773d24b9b12022b22046ceb2bbc4c9aaeaceb36a9ddf24' },
+    @{ name = 'subject_u2netp.onnx'; url = 'https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx'; algo = 'MD5'; hash = '8e83ca70e441ab06c318d82300c84806' },
+    @{ name = 'open_closed_eye.onnx'; url = 'https://storage.openvinotoolkit.org/repositories/open_model_zoo/public/2022.1/open-closed-eye-0001/open_closed_eye.onnx'; algo = 'SHA384'; hash = '2615bce53b55620c629db21b043057600ccc53466f053c0a8277c43577c2db21e48f330cf9b15213016d17cddb8cba27' }
+)
+foreach ($m in $models) {
+    $out = Join-Path $dir $m.name
+    if ((Test-Path $out) -and (Get-FileHash $out -Algorithm $m.algo).Hash -eq $m.hash) { Write-Host "ok    $($m.name)"; continue }
+    Write-Host "get   $($m.name)"
+    Invoke-WebRequest -Uri $m.url -OutFile "$out.part" -UseBasicParsing
+    $h = (Get-FileHash "$out.part" -Algorithm $m.algo).Hash
+    if ($h -ne $m.hash) { Remove-Item "$out.part"; throw "Checksum mismatch for $($m.name)" }
+    Move-Item -Force "$out.part" $out
+    Write-Host "ok    $($m.name)  ($([math]::Round((Get-Item $out).Length / 1KB)) KB)"
+}
+
+# MediaPipe face mesh + blendshapes come inside archives; only one .onnx is taken from each.
+$pinto = 'https://s3.ap-northeast-2.wasabisys.com/pinto-model-zoo'
+$archives = @(
+    @{ name = 'face_mesh_v2.onnx'; url = "$pinto/410_FaceMeshV2/resources.tar.gz"; member = 'face_landmarks_detector_1x3x256x256.onnx'; hash = '70fe4e14169ca084b03b8103077a4051296e07939a19c1fdfd1f18b3792b4048' },
+    @{ name = 'face_blendshapes.onnx'; url = "$pinto/390_BlendShapeV2/resources.tar.gz"; member = 'face_blendshapes.onnx'; hash = '82b330e63efe085bc8351db5391a1708df5b2b4aaa0a7c2653795500d1575b75' }
+)
+foreach ($m in $archives) {
+    $out = Join-Path $dir $m.name
+    if ((Test-Path $out) -and (Get-FileHash $out -Algorithm SHA256).Hash -eq $m.hash) { Write-Host "ok    $($m.name)"; continue }
+    Write-Host "get   $($m.name)"
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ("lumen-" + [guid]::NewGuid())
+    New-Item -ItemType Directory $tmp | Out-Null
+    try {
+        Invoke-WebRequest -Uri $m.url -OutFile "$tmp\a.tar.gz" -UseBasicParsing
+        tar -xzf "$tmp\a.tar.gz" -C $tmp $m.member
+        if ((Get-FileHash "$tmp\$($m.member)" -Algorithm SHA256).Hash -ne $m.hash) { throw "Checksum mismatch for $($m.name)" }
+        Move-Item -Force "$tmp\$($m.member)" $out
+        Write-Host "ok    $($m.name)"
+    } finally { Remove-Item -Recurse -Force $tmp }
+}

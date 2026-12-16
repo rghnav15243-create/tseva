@@ -21,6 +21,8 @@ mod masks;
 mod look;
 mod spots;
 mod denoise;
+mod export;
+pub use export::{export, ColorSpace, ExportOptions, Format, Resize, SharpenFor, TiffCompression, Watermark, WatermarkPos, find_watermark_font};
 mod nafnet;
 pub use nafnet::{ai_denoise_available, denoise_planar, set_denoise_model};
 mod gpu;
@@ -654,10 +656,16 @@ pub fn ai_denoise_file(raw: &Path, progress: &dyn Fn(usize, usize)) -> Result<()
 
 /// Like [`load`] but without the final shrink (half size only when that's still ≥ `max_edge`).
 fn decode(path: &Path, max_edge: u32) -> Result<Linear, Error> {
+    decode_with(path, |info| max_edge != 0 && max_edge * 2 <= info.width.max(info.height)).map(|d| d.0)
+}
+
+/// Decodes at half size when `half(info)` says so; also returns the file's metadata.
+fn decode_with(path: &Path, half: impl FnOnce(&lumen_raw::RawInfo) -> bool) -> Result<(Linear, lumen_raw::RawInfo, lumen_raw::RawMeta), Error> {
     let mut raw = lumen_raw::RawFile::open(path)?;
     let info = raw.info();
+    let meta = raw.meta();
     let jpeg = embedded_rgb(&mut raw);
-    let half = max_edge != 0 && max_edge * 2 <= info.width.max(info.height);
+    let half = half(&info);
     let img = raw.develop(&lumen_raw::DevelopOptions {
         half_size: half,
         linear: true,
@@ -673,7 +681,7 @@ fn decode(path: &Path, max_edge: u32) -> Result<Linear, Error> {
     if c[0] > 0.0 && c[2] > 0.0 && d[0] > 0.0 && d[2] > 0.0 {
         lin.wb_delta = Some(((c[0] / c[2]) / (d[0] / d[2])).log2());
     }
-    Ok(lin)
+    Ok((lin, info, meta))
 }
 
 /// Extra brightness per camera brand, on top of [`BASELINE_EV`], so the default rendering
@@ -1337,7 +1345,7 @@ impl<'a> Prepared<'a> {
     /// nearest source pixel's index.
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    fn shade(&self, px: &[f32], fx: f32, fy: f32, idx: usize, ox: f32, oy: f32, o: &mut [u8]) {
+    fn shade(&self, px: &[f32], fx: f32, fy: f32, idx: usize, ox: f32, oy: f32) -> [f32; 3] {
         let px = &match &self.spots {
             Some(s) => {
                 let (w, h) = (self.img.width as f32, self.img.height as f32);
@@ -1389,7 +1397,7 @@ impl<'a> Prepared<'a> {
             let col = self.overlay_each.and_then(|k| self.img.individual_colour(k, fx, fy)).unwrap_or(*col);
             (m.weight(fx, fy, self.aw, self.ah, c), col)
         });
-        self.finish(c, sat_local, overlay_w, ox, oy, o);
+        self.finish(c, sat_local, overlay_w, ox, oy)
     }
 
     /// Dehaze, Texture and Clarity with the given amounts (linear light).
@@ -1463,10 +1471,11 @@ impl<'a> Prepared<'a> {
         l
     }
 
-    /// Curves, colour mixer, B&W / saturation, and output.
+    /// Curves, colour mixer, B&W / saturation. Returns display values (sRGB encoding, sRGB
+    /// primaries), not clamped: very saturated colours can fall outside 0..1.
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    fn finish(&self, mut c: [f32; 3], sat_local: f32, overlay: Option<(f32, [f32; 3])>, ox: f32, oy: f32, o: &mut [u8]) {
+    fn finish(&self, mut c: [f32; 3], sat_local: f32, overlay: Option<(f32, [f32; 3])>, ox: f32, oy: f32) -> [f32; 3] {
         if let Some(cur) = &self.rgb_curves {
             for k in 0..3 {
                 c[k] = cur[k].at(c[k]);
@@ -1521,10 +1530,7 @@ impl<'a> Prepared<'a> {
                 }
             };
         }
-        o[0] = (c[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-        o[1] = (c[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-        o[2] = (c[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-        o[3] = 255;
+        c
     }
 }
 
@@ -1571,7 +1577,23 @@ pub fn render(img: &Linear, p: &Params, out: &mut [u8]) {
 /// Renders a w×h region of the output starting at (x0, y0) (`out.len() == w * h * 4`).
 /// Used when zoomed in: only what's on screen is rendered at full resolution.
 pub fn render_region(img: &Linear, p: &Params, x0: u32, y0: u32, w: u32, h: u32, out: &mut [u8]) {
-    render_with(img, p, &Geometry::new(img.width, img.height, p), x0, y0, w, h, out);
+    render_with(img, p, &Geometry::new(img.width, img.height, p), x0, y0, w, h, out, 4, put_rgba8, &[34, 34, 36, 255]);
+}
+
+#[inline]
+fn put_rgba8(c: [f32; 3], o: &mut [u8]) {
+    o[0] = (c[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    o[1] = (c[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    o[2] = (c[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    o[3] = 255;
+}
+
+/// Renders to float RGB display values (sRGB encoding, not clamped; see `finish`), for
+/// export at full precision. `out.len()` must be `output_size` w × h × 3.
+pub fn render_f32(img: &Linear, p: &Params, out: &mut [f32]) {
+    let g = Geometry::new(img.width, img.height, p);
+    let bg = 34.0 / 255.0;
+    render_with(img, p, &g, 0, 0, g.out_w, g.out_h, out, 3, |c, o: &mut [f32]| o.copy_from_slice(&c), &[bg, bg, bg]);
 }
 
 /// The whole turned and straightened photo without the crop (for the crop tool), and its
@@ -1579,40 +1601,40 @@ pub fn render_region(img: &Linear, p: &Params, x0: u32, y0: u32, w: u32, h: u32,
 pub fn render_canvas(img: &Linear, p: &Params, out: &mut Vec<u8>) -> (Geometry, Geometry) {
     let canvas = Geometry::canvas(img.width, img.height, p);
     out.resize((canvas.out_w * canvas.out_h * 4) as usize, 0);
-    render_with(img, p, &canvas, 0, 0, canvas.out_w, canvas.out_h, out);
+    render_with(img, p, &canvas, 0, 0, canvas.out_w, canvas.out_h, out, 4, put_rgba8, &[34, 34, 36, 255]);
     (canvas, Geometry::new(img.width, img.height, p))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_with(img: &Linear, p: &Params, g: &Geometry, x0: u32, y0: u32, w: u32, h: u32, out: &mut [u8]) {
-    debug_assert_eq!(out.len(), (w * h * 4) as usize);
+fn render_with<T: Copy + Send + Sync>(img: &Linear, p: &Params, g: &Geometry, x0: u32, y0: u32, w: u32, h: u32, out: &mut [T], n: usize, put: impl Fn([f32; 3], &mut [T]) + Sync, bg: &[T]) {
+    debug_assert_eq!(out.len(), (w * h) as usize * n);
     let mut prep = Prepared::new(img, p);
     (prep.fx.out_w, prep.fx.out_h) = (g.out_w as f32, g.out_h as f32);
     let (ow, oh) = (1.0 / g.out_w as f32, 1.0 / g.out_h as f32);
     let (iw, ih, w, x0) = (img.width as usize, img.height as usize, w as usize, x0 as usize);
     let (inv_w, inv_h) = (1.0 / iw as f32, 1.0 / ih as f32);
     if g.identity {
-        out.par_chunks_mut(w * 4).enumerate().for_each(|(row, o)| {
+        out.par_chunks_mut(w * n).enumerate().for_each(|(row, o)| {
             let y = (y0 as usize + row).min(ih - 1);
             let start = (y * iw + x0) * 3;
             let src = &img.data[start..start + w * 3];
             let fy = (y as f32 + 0.5) * inv_h;
-            for (i, (o, px)) in o.chunks_exact_mut(4).zip(src.chunks_exact(3)).enumerate() {
+            for (i, (o, px)) in o.chunks_exact_mut(n).zip(src.chunks_exact(3)).enumerate() {
                 let x = x0 + i;
-                prep.shade(px, (x as f32 + 0.5) * inv_w, fy, y * iw + x, (x as f32 + 0.5) * ow, (y as f32 + 0.5) * oh, o);
+                put(prep.shade(px, (x as f32 + 0.5) * inv_w, fy, y * iw + x, (x as f32 + 0.5) * ow, (y as f32 + 0.5) * oh), o);
             }
         });
         return;
     }
-    out.par_chunks_mut(w * 4).enumerate().for_each(|(row, o)| {
+    out.par_chunks_mut(w * n).enumerate().for_each(|(row, o)| {
         let oy = y0 as usize + row;
-        for (i, o) in o.chunks_exact_mut(4).enumerate() {
+        for (i, o) in o.chunks_exact_mut(n).enumerate() {
             match g.sample(img, x0 + i, oy) {
                 Some((px, x, y)) => {
                     let (xi, yi) = (x.round().clamp(0.0, (iw - 1) as f32) as usize, y.round().clamp(0.0, (ih - 1) as f32) as usize);
-                    prep.shade(&px, (x + 0.5) * inv_w, (y + 0.5) * inv_h, yi * iw + xi, ((x0 + i) as f32 + 0.5) * ow, (oy as f32 + 0.5) * oh, o);
+                    put(prep.shade(&px, (x + 0.5) * inv_w, (y + 0.5) * inv_h, yi * iw + xi, ((x0 + i) as f32 + 0.5) * ow, (oy as f32 + 0.5) * oh), o);
                 }
-                None => o.copy_from_slice(&[34, 34, 36, 255]),
+                None => o.copy_from_slice(bg),
             }
         }
     });
@@ -1915,30 +1937,11 @@ pub fn auto_straighten(img: &Linear, p: &Params) -> Option<f32> {
     Some(((d * sign) * 100.0).round() / 100.0)
 }
 
-/// Renders a RAW to a JPEG file. `long_edge` = 0 for full size, else the exact long side
-/// in pixels (decoded at half size when that's enough, then resized with a sharp filter).
-/// Returns the output size.
+/// Renders a RAW to an sRGB JPEG file. `long_edge` = 0 for full size, else the long side
+/// in pixels (never enlarged). Returns the output size. See [`export`] for all the options.
 pub fn export_jpeg(raw: &Path, p: &Params, out: &Path, quality: u8, long_edge: u32) -> Result<(u32, u32), Error> {
-    let img = if p.look.get("nr.ai") > 0.0 && has_ai_denoise(raw) { load_edit(raw, 0, p)? } else { decode(raw, long_edge)? };
-    let (ow, oh) = output_size(&img, p);
-    let mut rgba = vec![0u8; (ow * oh * 4) as usize];
-    render(&img, p, &mut rgba);
-    let long = ow.max(oh);
-    if let Some(dir) = out.parent() {
-        std::fs::create_dir_all(dir).map_err(Error::Io)?;
-    }
-    if long_edge > 0 && long > long_edge {
-        let rgb: Vec<u8> = rgba.chunks_exact(4).flat_map(|c| [c[0], c[1], c[2]]).collect();
-        let im = image::RgbImage::from_raw(ow, oh, rgb).expect("size");
-        let k = long_edge as f32 / long as f32;
-        let (w, h) = (((ow as f32 * k).round() as u32).max(1), ((oh as f32 * k).round() as u32).max(1));
-        let im = image::imageops::resize(&im, w, h, image::imageops::FilterType::CatmullRom);
-        write_jpeg(out, im.as_raw(), w, h, false, quality)?;
-        Ok((w, h))
-    } else {
-        write_jpeg(out, &rgba, ow, oh, true, quality)?;
-        Ok((ow, oh))
-    }
+    let resize = if long_edge > 0 { Resize::LongEdge(long_edge) } else { Resize::Full };
+    export(raw, p, out, &ExportOptions { quality, resize, ..Default::default() })
 }
 
 /// Writes an 8-bit RGB (or RGBA, alpha ignored) JPEG. Uses a SIMD encoder (several times

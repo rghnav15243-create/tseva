@@ -3,6 +3,7 @@
 #include "libraw/libraw.h"
 
 #include <cstring>
+#include <ctime>
 #include <new>
 
 extern "C" {
@@ -113,6 +114,48 @@ int lumen_raw_info(void *h, LumenRawInfo *out) {
     out->flip = d.sizes.flip;
     for (int i = 0; i < 4; i++) out->cam_mul[i] = d.color.cam_mul[i];
     for (int i = 0; i < 4; i++) out->pre_mul[i] = d.color.pre_mul[i];
+    return LIBRAW_SUCCESS;
+}
+
+// Extra metadata for export: artist, capture time as the camera wrote it ("YYYY:MM:DD
+// HH:MM:SS", local time, empty if unknown) and GPS position (lat/lon in signed degrees, altitude
+// in metres; has_gps = 0 when the file has none).
+struct LumenRawMeta {
+    char artist[64];
+    char datetime[20];
+    int has_gps;
+    double lat;
+    double lon;
+    double alt;
+};
+
+int lumen_raw_meta(void *h, LumenRawMeta *out) {
+    LibRaw *lr = static_cast<LibRaw *>(h);
+    const libraw_data_t &d = lr->imgdata;
+    std::memset(out, 0, sizeof(*out));
+    copy_str(out->artist, sizeof(out->artist), d.other.artist);
+    // LibRaw turned the EXIF date into a timestamp with mktime (local time); undo that.
+    if (d.other.timestamp > 0) {
+        time_t t = d.other.timestamp;
+        struct tm lt;
+#ifdef _WIN32
+        bool ok = localtime_s(&lt, &t) == 0;
+#else
+        bool ok = localtime_r(&t, &lt) != nullptr;
+#endif
+        if (ok) std::strftime(out->datetime, sizeof(out->datetime), "%Y:%m:%d %H:%M:%S", &lt);
+    }
+    const libraw_gps_info_t &g = d.other.parsed_gps;
+    if (g.gpsparsed) {
+        double lat = g.latitude[0] + g.latitude[1] / 60.0 + g.latitude[2] / 3600.0;
+        double lon = g.longitude[0] + g.longitude[1] / 60.0 + g.longitude[2] / 3600.0;
+        if (lat != 0.0 || lon != 0.0) {
+            out->has_gps = 1;
+            out->lat = g.latref == 'S' ? -lat : lat;
+            out->lon = g.longref == 'W' ? -lon : lon;
+            out->alt = g.altref == 1 ? -g.altitude : g.altitude;
+        }
+    }
     return LIBRAW_SUCCESS;
 }
 

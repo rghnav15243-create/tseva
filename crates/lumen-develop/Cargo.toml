@@ -14,3 +14,8 @@ jpeg-encoder = { version = "0.7", features = ["simd"] }
 wgpu = "30"
 pollster = "1"
 bytemuck = "1"
+# Export formats and the text watermark (all already in the lock file).
+png = "0.18"
+flate2 = "1"
+weezl = "0.1"
+ab_glyph = "0.2"

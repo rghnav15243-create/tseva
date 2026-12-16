@@ -24,6 +24,16 @@ struct FfiInfo {
 }
 
 #[repr(C)]
+struct FfiMeta {
+    artist: [c_char; 64],
+    datetime: [c_char; 20],
+    has_gps: c_int,
+    lat: f64,
+    lon: f64,
+    alt: f64,
+}
+
+#[repr(C)]
 struct FfiImage {
     kind: c_int,
     width: c_int,
@@ -52,6 +62,7 @@ extern "C" {
     fn lumen_raw_preview_index(h: *mut c_void, index: c_int, out: *mut FfiImage) -> c_int;
     fn lumen_raw_close(h: *mut c_void);
     fn lumen_raw_info(h: *mut c_void, out: *mut FfiInfo) -> c_int;
+    fn lumen_raw_meta(h: *mut c_void, out: *mut FfiMeta) -> c_int;
     fn lumen_raw_af(h: *mut c_void, sony: *mut u16, data: *mut *const u8, tag: *mut u32, order: *mut i16) -> u32;
     fn lumen_raw_preview(h: *mut c_void, out: *mut FfiImage) -> c_int;
     fn lumen_raw_develop(h: *mut c_void, opts: *const FfiDevelopOpts, out: *mut FfiImage) -> c_int;
@@ -139,6 +150,16 @@ pub struct RawInfo {
     pub camera_wb: [f32; 4],
     /// Daylight (D65) multipliers, for converting the camera's white balance to Kelvin.
     pub daylight_wb: [f32; 4],
+}
+
+/// Extra metadata, for export.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RawMeta {
+    pub artist: String,
+    /// Capture time as the camera wrote it ("YYYY:MM:DD HH:MM:SS"), empty if unknown.
+    pub datetime: String,
+    /// Latitude, longitude (signed degrees) and altitude (metres), when the file has them.
+    pub gps: Option<(f64, f64, f64)>,
 }
 
 /// Embedded preview, as stored in the file.
@@ -278,6 +299,13 @@ impl RawFile {
             camera_wb: i.cam_mul,
             daylight_wb: i.pre_mul,
         }
+    }
+
+    /// Artist and GPS position.
+    pub fn meta(&self) -> RawMeta {
+        let mut m: FfiMeta = unsafe { std::mem::zeroed() };
+        unsafe { lumen_raw_meta(self.handle, &mut m) };
+        RawMeta { artist: cstr_field(&m.artist), datetime: cstr_field(&m.datetime), gps: (m.has_gps != 0).then_some((m.lat, m.lon, m.alt)) }
     }
 
     /// Where the camera focused: boxes as fractions of the image as stored (before the flip

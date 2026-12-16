@@ -20,7 +20,12 @@ USAGE:
   lumen-cli bench <folder> [--decode]
   lumen-cli import <folder>     (catalog import + all thumbnails, timed;
                                  data in $LUMEN_DATA_DIR, default ./out/data)
-  lumen-cli cull <folder>       (group bursts, rank shots, print suggestions)";
+  lumen-cli cull <folder>       (group bursts, rank shots, print suggestions)
+  lumen-cli export <raw> <out> [key=value…]
+      format=jpeg|tiff|png|original  q=92  kb=500  bits=16  comp=none|deflate|lzw
+      color=srgb|p3|adobe|prophoto  long=N  short=N  fit=WxH  mp=N  pct=N  enlarge=1  ppi=N
+      sharpen=screen|matte|glossy  amount=0|1|2  meta=all|copyright  nogps=1
+      copyright=TEXT  rating=N  wm=TEXT  wmsize=%  wmopacity=0..1  wmpos=0..8  auto=1";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -108,6 +113,7 @@ fn main() -> ExitCode {
             }
             Ok(())
         }
+        Some("export") if args.len() >= 3 => export_cmd(Path::new(&args[1]), Path::new(&args[2]), &args[3..]),
         Some("edit") if args.len() >= 3 => edit_export(Path::new(&args[1]), Path::new(&args[2]), args.get(3).map(|s| s.as_str())),
         _ => {
             eprintln!("{USAGE}");
@@ -584,6 +590,64 @@ fn ai_check(raw: &Path, model: Option<&Path>) -> Result<()> {
     let mean = gpu.iter().zip(&cpu).map(|(a, b)| (a - b).abs()).sum::<f32>() / cpu.len() as f32;
     let change = planar.iter().zip(&cpu).map(|(a, b)| (a - b).abs()).sum::<f32>() / cpu.len() as f32;
     println!("GPU vs reference: max {max:.5}, mean {mean:.6} (the network changes pixels by {change:.4} on average)");
+    Ok(())
+}
+
+/// Export with all the options, as key=value arguments (see USAGE). Timed.
+fn export_cmd(raw: &Path, out: &Path, kv: &[String]) -> Result<()> {
+    use lumen_develop::{ColorSpace, ExportOptions, Format, Resize, SharpenFor, TiffCompression, Watermark, WatermarkPos};
+    // The format follows the output's extension unless format= says otherwise.
+    let ext = out.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let format = match ext.as_str() {
+        "tif" | "tiff" => Format::Tiff,
+        "png" => Format::Png,
+        _ => Format::Jpeg,
+    };
+    let mut o = ExportOptions { format, ..Default::default() };
+    let mut wm = Watermark { text: String::new(), size: 4.0, opacity: 0.6, pos: WatermarkPos::BottomRight, padding: 3.0 };
+    let mut auto = false;
+    for a in kv {
+        let (k, v) = a.split_once('=').ok_or_else(|| format!("expected key=value, got {a}"))?;
+        let num = |v: &str| v.parse::<f32>().map_err(|_| format!("bad number for {k}: {v}"));
+        match k {
+            "format" => o.format = match v { "jpeg" | "jpg" => Format::Jpeg, "tiff" | "tif" => Format::Tiff, "png" => Format::Png, "original" => Format::Original, _ => return Err(format!("unknown format {v}").into()) },
+            "q" => o.quality = num(v)? as u8,
+            "kb" => o.max_kb = num(v)? as u32,
+            "bits" => o.bits16 = v == "16",
+            "comp" => o.tiff_compression = match v { "none" => TiffCompression::None, "lzw" => TiffCompression::Lzw, _ => TiffCompression::Deflate },
+            "color" => o.color = match v { "p3" => ColorSpace::DisplayP3, "adobe" => ColorSpace::AdobeRgb, "prophoto" => ColorSpace::ProPhoto, _ => ColorSpace::Srgb },
+            "long" => o.resize = Resize::LongEdge(num(v)? as u32),
+            "short" => o.resize = Resize::ShortEdge(num(v)? as u32),
+            "fit" => {
+                let (w, h) = v.split_once('x').ok_or("fit=WxH")?;
+                o.resize = Resize::Fit(num(w)? as u32, num(h)? as u32);
+            }
+            "mp" => o.resize = Resize::Megapixels(num(v)?),
+            "pct" => o.resize = Resize::Percent(num(v)?),
+            "enlarge" => o.dont_enlarge = v != "1",
+            "ppi" => o.ppi = num(v)? as u32,
+            "sharpen" => o.sharpen = match v { "screen" => SharpenFor::Screen, "matte" => SharpenFor::Matte, "glossy" => SharpenFor::Glossy, _ => SharpenFor::Off },
+            "amount" => o.sharpen_amount = num(v)? as u8,
+            "meta" => o.all_metadata = v != "copyright",
+            "nogps" => o.remove_location = v == "1",
+            "copyright" => o.copyright = v.to_string(),
+            "rating" => o.rating = num(v)? as u8,
+            "wm" => wm.text = v.to_string(),
+            "wmsize" => wm.size = num(v)?,
+            "wmopacity" => wm.opacity = num(v)?,
+            "wmpos" => wm.pos = WatermarkPos::ALL[(num(v)? as usize).min(8)],
+            "auto" => auto = v == "1",
+            _ => return Err(format!("unknown option {k}").into()),
+        }
+    }
+    if !wm.text.is_empty() {
+        o.watermark = Some(wm);
+    }
+    let t0 = std::time::Instant::now();
+    let p = if auto { lumen_develop::auto_tone(&lumen_develop::load(raw, 2400)?, &lumen_develop::Params::default()) } else { lumen_develop::Params::default() };
+    let (w, h) = lumen_develop::export(raw, &p, out, &o)?;
+    let size = std::fs::metadata(out)?.len();
+    println!("{} -> {} {}x{} {} KB in {:?}", raw.display(), out.display(), w, h, size / 1024, t0.elapsed());
     Ok(())
 }
 

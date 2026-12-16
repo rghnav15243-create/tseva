@@ -222,7 +222,7 @@ Status: **done** = in Lumen now · **next** = being built · **planned** = queue
 | Feature | Lumen |
 |---|---|
 | Export dialog: location, subfolder, naming, JPEG quality, size, overwrite rules; Export with Previous (Ctrl+Alt+Shift+E) | done |
-| File formats: JPEG done; TIFF, PNG, DNG, AVIF, JPEG XL, original; colour space (sRGB/Display P3/Adobe RGB); output sharpening; metadata options; watermark; export presets; post-processing action | planned |
+| File formats: JPEG (quality, limit file size), TIFF 8/16-bit (none/ZIP/LZW), PNG 8/16-bit, Original (copy the RAW); colour space sRGB / Display P3 / Adobe RGB (1998) / ProPhoto RGB with a generated ICC profile embedded; resize by long edge / short edge / width & height / megapixels / percentage, don't enlarge, ppi; output sharpening (Screen / Matte / Glossy, Low / Standard / High); metadata (copyright only / all, remove location, rating, XMP); text watermark; naming templates ({name} {text} {seq} {date}); if the file exists: ask / new name / overwrite / skip; export presets; after export: show in Explorer | done (float render to the file, so 16-bit output is true 16-bit; DNG, AVIF, JPEG XL: later) |
 | Publish services, Print, Book, Slideshow, Web, Map modules, cloud sync, Edit in Photoshop | later (not core) |
 
 

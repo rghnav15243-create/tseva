@@ -2060,12 +2060,16 @@ dependencies = [
 name = "lumen-develop"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "bytemuck",
+ "flate2",
  "image",
  "jpeg-encoder",
  "lumen-raw",
+ "png 0.18.1",
  "pollster",
  "rayon",
+ "weezl",
  "wgpu",
 ]
 

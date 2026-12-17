@@ -1131,7 +1131,7 @@ impl LumenApp {
         use super::Action;
         let mut out = Vec::new();
         let has_sel = self.selected.is_some();
-        ui.menu_button(RichText::new("Library  ▾").color(theme::TEXT), |ui| {
+        ui.menu_button(RichText::new("Library  ▾").color(theme::text()), |ui| {
             ui.set_min_width(250.0);
             let mut item = |ui: &mut egui::Ui, on: bool, label: &str, key: &str, a: Action| {
                 if ui.add_enabled(on, egui::Button::new(label).shortcut_text(key)).clicked() {
@@ -1201,7 +1201,7 @@ impl LumenApp {
             });
             for n in 1..=5u8 {
                 let on = n <= f.min_rating;
-                let col = if on { Color32::from_rgb(255, 204, 0) } else { Color32::from_rgb(90, 90, 95) };
+                let col = if on { Color32::from_rgb(255, 204, 0) } else { theme::ui(Color32::from_rgb(90, 90, 95)) };
                 let r = ui.add(egui::Button::new(RichText::new(if on { "★" } else { "☆" }).color(col).size(15.0)).frame(false).min_size(vec2(16.0, 22.0)));
                 if r.on_hover_text(format!("{n} stars and up (click again for any rating)")).clicked() {
                     f.min_rating = if f.min_rating == n { 0 } else { n };
@@ -1218,11 +1218,11 @@ impl LumenApp {
                         p.circle_filled(r.center(), if on || resp.hovered() { 6.5 } else { 5.5 }, if on || f.labels == 0 { c } else { c.gamma_multiply(0.4) });
                     }
                     None => {
-                        p.circle_stroke(r.center(), 5.5, egui::Stroke::new(1.5, if on { theme::TEXT } else { theme::TEXT_DIM }));
+                        p.circle_stroke(r.center(), 5.5, egui::Stroke::new(1.5, if on { theme::text() } else { theme::text_dim() }));
                     }
                 }
                 if on {
-                    p.circle_stroke(r.center(), 8.5, egui::Stroke::new(1.5, theme::TEXT));
+                    p.circle_stroke(r.center(), 8.5, egui::Stroke::new(1.5, theme::text()));
                 }
                 let name = if l == ColorLabel::None { "No label".to_string() } else { format!("{l:?} label") };
                 if resp.on_hover_text(format!("{name}: click to show only these (click more to add)")).clicked() {
@@ -1259,13 +1259,13 @@ impl LumenApp {
             });
             let num = |v: f64, _: std::ops::RangeInclusive<usize>| if v <= 0.0 { "any".to_string() } else { format!("{v:.0}") };
             let parse = |s: &str| if s.trim().eq_ignore_ascii_case("any") || s.trim().is_empty() { Some(0.0) } else { s.trim().parse::<f64>().ok() };
-            ui.label(RichText::new("ISO").size(12.0).color(theme::TEXT_DIM));
+            ui.label(RichText::new("ISO").size(12.0).color(theme::text_dim()));
             ui.add(egui::DragValue::new(&mut f.iso.0).range(0.0..=409_600.0).speed(25.0).custom_formatter(num).custom_parser(parse)).on_hover_text("Lowest ISO (drag or type; 0 = any)");
-            ui.label(RichText::new("–").color(theme::TEXT_DIM));
+            ui.label(RichText::new("–").color(theme::text_dim()));
             ui.add(egui::DragValue::new(&mut f.iso.1).range(0.0..=409_600.0).speed(25.0).custom_formatter(num).custom_parser(parse)).on_hover_text("Highest ISO");
-            ui.label(RichText::new("mm").size(12.0).color(theme::TEXT_DIM));
+            ui.label(RichText::new("mm").size(12.0).color(theme::text_dim()));
             ui.add(egui::DragValue::new(&mut f.focal.0).range(0.0..=2000.0).speed(1.0).custom_formatter(num).custom_parser(parse)).on_hover_text("Shortest focal length");
-            ui.label(RichText::new("–").color(theme::TEXT_DIM));
+            ui.label(RichText::new("–").color(theme::text_dim()));
             ui.add(egui::DragValue::new(&mut f.focal.1).range(0.0..=2000.0).speed(1.0).custom_formatter(num).custom_parser(parse)).on_hover_text("Longest focal length");
             widgets::vline(ui);
 
@@ -1342,15 +1342,15 @@ impl LumenApp {
         let mut kw_cmd: Option<(u8, String)> = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.add_space(4.0);
-            ui.label(RichText::new(&r.file_name).size(14.0).strong().color(theme::TEXT));
+            ui.label(RichText::new(&r.file_name).size(14.0).strong().color(theme::text()));
             if sel.len() > 1 {
                 widgets::dim_text(ui, format!("{} photos selected: title, caption and keywords go to all of them", sel.len()));
             }
             ui.add_space(4.0);
             egui::Grid::new("meta_info").num_columns(2).spacing(vec2(10.0, 3.0)).show(ui, |ui| {
                 let row = |ui: &mut egui::Ui, k: &str, v: String| {
-                    ui.label(RichText::new(k).size(12.0).color(theme::TEXT_DIM));
-                    ui.label(RichText::new(v).size(12.0).color(theme::TEXT));
+                    ui.label(RichText::new(k).size(12.0).color(theme::text_dim()));
+                    ui.label(RichText::new(v).size(12.0).color(theme::text()));
                     ui.end_row();
                 };
                 row(ui, "Captured", fmt_time(r.capture_time));

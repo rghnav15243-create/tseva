@@ -365,14 +365,14 @@ fn tile(ui: &mut egui::Ui, label: &str, w: f32, on: bool) -> egui::Response {
     let fill = if on {
         theme::ACCENT
     } else if resp.is_pointer_button_down_on() {
-        Color32::from_rgb(70, 70, 74)
+        theme::ui(Color32::from_rgb(70, 70, 74))
     } else if resp.hovered() {
-        Color32::from_rgb(60, 60, 64)
+        theme::ui(Color32::from_rgb(60, 60, 64))
     } else {
-        Color32::from_rgb(50, 50, 53)
+        theme::ui(Color32::from_rgb(50, 50, 53))
     };
     ui.painter().rect_filled(r, 7.0, fill);
-    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(13.0), theme::TEXT);
+    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(13.0), theme::text());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -397,7 +397,7 @@ fn tile_row(ui: &mut egui::Ui, items: &[(usize, &str, &str)], armed: Option<usiz
 
 fn group_title(ui: &mut egui::Ui, t: &str) {
     ui.add_space(6.0);
-    ui.label(egui::RichText::new(t).size(12.0).color(theme::TEXT_DIM));
+    ui.label(egui::RichText::new(t).size(12.0).color(theme::text_dim()));
 }
 
 /// An eye drawn with strokes (open, or struck through when hidden).
@@ -423,18 +423,18 @@ fn mask_row(ui: &mut egui::Ui, m: &Mask, id: usize) -> (egui::Response, bool) {
     let eye_r = Rect::from_center_size(r.right_center() - vec2(20.0, 0.0), vec2(30.0, 30.0));
     let eye_resp = ui.interact(eye_r, ui.scope_id().with(("mask_eye", id)), Sense::click());
     let p = ui.painter();
-    let fill = if resp.hovered() || eye_resp.hovered() { Color32::from_rgb(56, 56, 60) } else { Color32::from_rgb(46, 46, 49) };
+    let fill = if resp.hovered() || eye_resp.hovered() { theme::ui(Color32::from_rgb(56, 56, 60)) } else { theme::ui(Color32::from_rgb(46, 46, 49)) };
     p.rect_filled(r, 9.0, fill);
-    let name_col = if m.hidden { theme::TEXT_DIM } else { theme::TEXT };
+    let name_col = if m.hidden { theme::text_dim() } else { theme::text() };
     let text_w = r.width() - 60.0;
     let name = p.layout(m.name.clone(), egui::FontId::proportional(14.0), name_col, text_w);
     p.galley(r.left_top() + vec2(12.0, 7.0), name, name_col);
-    let sub = p.layout(summary(m), egui::FontId::proportional(11.5), theme::TEXT_DIM, text_w);
-    p.galley(r.left_top() + vec2(12.0, 26.0), sub, theme::TEXT_DIM);
+    let sub = p.layout(summary(m), egui::FontId::proportional(11.5), theme::text_dim(), text_w);
+    p.galley(r.left_top() + vec2(12.0, 26.0), sub, theme::text_dim());
     if eye_resp.hovered() {
-        p.rect_filled(eye_r, 6.0, Color32::from_rgb(70, 70, 74));
+        p.rect_filled(eye_r, 6.0, theme::ui(Color32::from_rgb(70, 70, 74)));
     }
-    eye(p, eye_r.center(), m.hidden, if m.hidden { theme::TEXT_DIM } else { theme::TEXT });
+    eye(p, eye_r.center(), m.hidden, if m.hidden { theme::text_dim() } else { theme::text() });
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -458,7 +458,7 @@ fn armed_banner(ui: &mut egui::Ui, d: &mut DevState) {
                 if ui.button("Cancel").on_hover_text("Esc").clicked() {
                     d.mask.armed = None;
                 }
-                ui.add(egui::Label::new(egui::RichText::new(text).size(12.5).color(theme::TEXT)).wrap());
+                ui.add(egui::Label::new(egui::RichText::new(text).size(12.5).color(theme::text())).wrap());
             });
         });
     });
@@ -481,8 +481,8 @@ fn mask_list(ui: &mut egui::Ui, d: &mut DevState, lib: &mut MaskLibrary) {
     armed_banner(ui, d);
     let mut hover = None;
     if d.params.masks.is_empty() {
-        ui.label(egui::RichText::new("Adjust part of the photo").size(15.0).color(theme::TEXT));
-        ui.label(egui::RichText::new("Pick what to select. You can refine it and change its look afterwards.").size(12.5).color(theme::TEXT_DIM));
+        ui.label(egui::RichText::new("Adjust part of the photo").size(15.0).color(theme::text()));
+        ui.label(egui::RichText::new("Pick what to select. You can refine it and change its look afterwards.").size(12.5).color(theme::text_dim()));
     } else {
         let mut open = None;
         for i in 0..d.params.masks.len() {
@@ -502,7 +502,7 @@ fn mask_list(ui: &mut egui::Ui, d: &mut DevState, lib: &mut MaskLibrary) {
             d.mask.armed = None;
         }
         ui.add_space(4.0);
-        ui.label(egui::RichText::new("New mask").size(13.5).color(theme::TEXT));
+        ui.label(egui::RichText::new("New mask").size(13.5).color(theme::text()));
     }
     d.mask.hover_row = hover;
     let armed = d.mask.armed.filter(|a| a.target.is_none()).map(|a| a.tool);
@@ -631,7 +631,7 @@ fn mask_detail(ui: &mut egui::Ui, d: &mut DevState, lib: &mut MaskLibrary) {
             d.mask.renaming = None;
         }
     } else {
-        let r = ui.add(egui::Label::new(egui::RichText::new(&d.params.masks[sel].name).size(18.0).strong().color(theme::TEXT)).sense(Sense::click()).truncate());
+        let r = ui.add(egui::Label::new(egui::RichText::new(&d.params.masks[sel].name).size(18.0).strong().color(theme::text())).sense(Sense::click()).truncate());
         if r.on_hover_text("Double-click to rename").double_clicked() {
             action = Some("Rename…");
         }
@@ -738,7 +738,7 @@ fn mask_detail(ui: &mut egui::Ui, d: &mut DevState, lib: &mut MaskLibrary) {
                         let (r, resp) = ui.allocate_exact_size(vec2(tw, th), Sense::click());
                         let out = !gone.contains(&i);
                         let painter = ui.painter_at(r);
-                        painter.rect_filled(r, 8.0, Color32::from_rgb(46, 46, 49));
+                        painter.rect_filled(r, 8.0, theme::ui(Color32::from_rgb(46, 46, 49)));
                         if let Some(t) = &tex {
                             // The person's box, widened to the tile's shape.
                             let [tw_px, th_px] = { let s = t.resolution(); [s[0] as f32, s[1] as f32] };

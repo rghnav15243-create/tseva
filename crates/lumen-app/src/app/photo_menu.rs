@@ -124,7 +124,7 @@ impl LumenApp {
                 item(ui, "Unstack", "Ctrl+Shift+G", PhotoCmd::Unstack);
                 item(ui, "Expand / Collapse Stack", "S", PhotoCmd::ToggleStack);
             } else if n < 2 {
-                ui.label(RichText::new("Select two or more photos to stack them").size(12.0).color(theme::TEXT_DIM));
+                ui.label(RichText::new("Select two or more photos to stack them").size(12.0).color(theme::text_dim()));
             }
         });
         ui.menu_button("Metadata Files (XMP)", |ui| {

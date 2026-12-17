@@ -511,7 +511,7 @@ impl LumenApp {
             let redo: Vec<&Params> = d.redo.iter().rev().collect();
             for (k, p) in redo.iter().enumerate().rev() {
                 let prev = if k == 0 { &d.params } else { redo[k - 1] };
-                let r = ui.add_sized([ui.available_width(), 22.0], egui::Button::selectable(false, RichText::new(change_label(prev, p)).color(theme::TEXT_DIM)));
+                let r = ui.add_sized([ui.available_width(), 22.0], egui::Button::selectable(false, RichText::new(change_label(prev, p)).color(theme::text_dim())));
                 if r.clicked() {
                     go_to = Some((*p).clone());
                 }
@@ -652,14 +652,14 @@ impl LumenApp {
                 p.image(t.id(), r, UV, Color32::WHITE);
             }
             None if rf.rx.is_some() => {
-                p.text(area.center(), egui::Align2::CENTER_CENTER, "Loading…", FontId::proportional(13.0), theme::TEXT_DIM);
+                p.text(area.center(), egui::Align2::CENTER_CENTER, "Loading…", FontId::proportional(13.0), theme::text_dim());
             }
             None => {
-                p.text(area.center(), egui::Align2::CENTER_CENTER, "Can't open the reference photo", FontId::proportional(13.0), theme::TEXT_DIM);
+                p.text(area.center(), egui::Align2::CENTER_CENTER, "Can't open the reference photo", FontId::proportional(13.0), theme::text_dim());
             }
         }
         pill(&p, area.left_top() + vec2(14.0, 14.0), false, &format!("Reference  ·  {name}"), Color32::from_black_alpha(170));
-        p.line_segment([area.right_top(), area.right_bottom()], egui::Stroke::new(1.0, theme::SEPARATOR));
+        p.line_segment([area.right_top(), area.right_bottom()], egui::Stroke::new(1.0, theme::separator()));
     }
 }
 

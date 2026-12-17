@@ -606,7 +606,7 @@ impl LumenApp {
                 } else {
                     "No RAW photos in this folder."
                 };
-                ui.label(RichText::new(t).size(15.0).color(theme::TEXT_DIM));
+                ui.label(RichText::new(t).size(15.0).color(theme::text_dim()));
             });
         } else {
             let pad = 6.0;
@@ -629,7 +629,7 @@ impl LumenApp {
                             drawn.push(id);
                             let img_area = Rect::from_min_size(rect.min + vec2(pad, pad), vec2(side, side * 0.75));
                             if resp.hovered() {
-                                p.rect_filled(rect.shrink(1.0), 6.0, Color32::from_rgb(40, 40, 43));
+                                p.rect_filled(rect.shrink(1.0), 6.0, theme::ui(Color32::from_rgb(40, 40, 43)));
                             }
                             match self.thumbs.get(&id) {
                                 Some(t) => {
@@ -637,7 +637,7 @@ impl LumenApp {
                                     p.image(t.id(), r, UV, if f.checked { Color32::WHITE } else { Color32::from_gray(90) });
                                 }
                                 None => {
-                                    p.rect_filled(img_area.shrink(8.0), 4.0, Color32::from_rgb(44, 44, 47));
+                                    p.rect_filled(img_area.shrink(8.0), 4.0, theme::ui(Color32::from_rgb(44, 44, 47)));
                                     want.push((id, Source { path: f.path.clone(), file_size: f.size, mtime: f.mtime, flip: f.flip }));
                                 }
                             }
@@ -651,7 +651,7 @@ impl LumenApp {
                             }
                             let mut badge = None;
                             if f.in_catalog {
-                                badge = Some(("In catalog", Color32::from_rgb(90, 90, 96)));
+                                badge = Some(("In catalog", theme::ui(Color32::from_rgb(90, 90, 96))));
                             }
                             if let Some((best, n, _)) = imp.verdicts.get(&i) {
                                 if *best && *n > 1 {
@@ -665,7 +665,7 @@ impl LumenApp {
                                 Some((false, n, why)) if *n > 1 && !why.is_empty() => why.clone(),
                                 _ => f.name.clone(),
                             };
-                            p.text(rect.center_bottom() + vec2(0.0, -12.0), Align2::CENTER_CENTER, caption, FontId::proportional(11.5), theme::TEXT_DIM);
+                            p.text(rect.center_bottom() + vec2(0.0, -12.0), Align2::CENTER_CENTER, caption, FontId::proportional(11.5), theme::text_dim());
                             if resp.clicked() {
                                 toggle = Some(i);
                             }

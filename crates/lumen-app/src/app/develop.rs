@@ -872,23 +872,44 @@ impl LumenApp {
         let shown_rect = cur_rect(self.zoomed, self.zoom_scale, self.pan);
         super::masks::mask_view(ui, d, &resp, shown_rect);
         super::retouch::spots_view(ui, d, &resp, shown_rect);
+        // Right-click: the Edit menu.
+        let state = super::view_menus::EditState {
+            before: d.before,
+            split: d.split.pos.map(|_| d.split.vertical),
+            clipping: d.clipping,
+            info: self.show_info,
+            bw: d.params.bw >= 0.5,
+            tab: d.tab,
+            has_previous: self.last_edit.as_ref().is_some_and(|(id, _)| *id != d.id),
+        };
+        resp.context_menu(|ui| self.menu_actions.extend(super::view_menus::edit_menu(ui, &state)));
+        if self.test_click > 0 {
+            super::view_menus::test_show(ui.ctx(), area.min + vec2(450.0, 120.0), |ui| drop(super::view_menus::edit_menu(ui, &state)));
+        }
         if d.dirty {
             ctx.request_repaint();
         }
         // Photo info, top left (I hides it).
         if self.show_info {
             if let Some(r) = rec {
-                let mut y = area.top() + 14.0;
-                let mut line = |t: String, size: f32| {
-                    let pos = egui::pos2(area.left() + 16.0, y);
-                    p.text(pos + vec2(1.0, 1.0), Align2::LEFT_TOP, &t, FontId::proportional(size), Color32::from_black_alpha(160));
-                    p.text(pos, Align2::LEFT_TOP, &t, FontId::proportional(size), Color32::from_white_alpha(235));
-                    y += size + 6.0;
-                };
-                line(r.file_name.clone(), 20.0);
-                line(format!("{} at f/{:.1}, ISO {}", fmt_shutter(r.shutter), r.aperture, r.iso), 13.5);
+                // On a soft dark card, so it reads over any photo and over the light theme.
                 let lens = if r.lens.trim().is_empty() { String::new() } else { format!(" ({})", r.lens.trim()) };
-                line(format!("{:.0} mm{lens}", r.focal_len), 13.5);
+                let lines = [
+                    (r.file_name.clone(), 17.0),
+                    (format!("{} at f/{:.1}, ISO {}", fmt_shutter(r.shutter), r.aperture, r.iso), 12.5),
+                    (format!("{:.0} mm{lens}", r.focal_len), 12.5),
+                ];
+                let galleys: Vec<_> = lines.into_iter().map(|(t, size)| p.layout_no_wrap(t, FontId::proportional(size), Color32::from_white_alpha(240))).collect();
+                let w = galleys.iter().map(|g| g.size().x).fold(0.0, f32::max);
+                let h: f32 = galleys.iter().map(|g| g.size().y + 2.0).sum();
+                let at = egui::pos2(area.left() + 12.0, area.top() + 12.0);
+                p.rect_filled(Rect::from_min_size(at, vec2(w + 20.0, h + 14.0)), 8.0, Color32::from_black_alpha(130));
+                let mut y = at.y + 7.0;
+                for g in galleys {
+                    let gh = g.size().y;
+                    p.galley(egui::pos2(at.x + 10.0, y), g, Color32::WHITE);
+                    y += gh + 2.0;
+                }
             }
         }
         let label = if let Some(e) = &d.error {
@@ -1280,7 +1301,7 @@ impl LumenApp {
                             2 => (&mut p.curve_r, Color32::from_rgb(255, 90, 80)),
                             3 => (&mut p.curve_g, Color32::from_rgb(70, 210, 100)),
                             4 => (&mut p.curve_b, Color32::from_rgb(60, 150, 255)),
-                            _ => (&mut p.curve, theme::TEXT),
+                            _ => (&mut p.curve, theme::text()),
                         };
                         w::curve_editor(ui, curve, col, d.hist.as_ref());
                         w::dim_text(ui, "Click to add a point, drag to move, double-click to remove.");

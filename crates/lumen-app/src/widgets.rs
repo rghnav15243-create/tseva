@@ -121,11 +121,11 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, tip: &str, active: bool, color: Opti
     let enabled = ui.is_enabled();
     let p = ui.painter_at(rect);
     if active {
-        p.rect_filled(rect, 6.0, Color32::from_rgb(72, 72, 76));
+        p.rect_filled(rect, 6.0, theme::ui(Color32::from_rgb(72, 72, 76)));
     } else if resp.hovered() && enabled {
-        p.rect_filled(rect, 6.0, Color32::from_rgb(52, 52, 55));
+        p.rect_filled(rect, 6.0, theme::ui(Color32::from_rgb(52, 52, 55)));
     }
-    let base = color.unwrap_or(if active { theme::TEXT } else { theme::TEXT_DIM });
+    let base = color.unwrap_or(if active { theme::text() } else { theme::text_dim() });
     let c = if enabled { base } else { base.gamma_multiply(0.35) };
     paint_icon(&p, Rect::from_center_size(rect.center(), vec2(16.0, 16.0)), icon, c);
     resp.on_hover_text(tip)
@@ -141,7 +141,7 @@ pub fn segmented(ui: &mut Ui, selected: &mut usize, labels: &[&str]) -> bool {
     let total = widths.iter().sum::<f32>() + 4.0;
     let (rect, _) = ui.allocate_exact_size(vec2(total, 28.0), Sense::hover());
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, 7.0, Color32::from_rgb(46, 46, 49));
+    p.rect_filled(rect, 7.0, theme::ui(Color32::from_rgb(46, 46, 49)));
     let mut x = rect.min.x + 2.0;
     let mut changed = false;
     for (i, (l, w)) in labels.iter().zip(&widths).enumerate() {
@@ -149,11 +149,11 @@ pub fn segmented(ui: &mut Ui, selected: &mut usize, labels: &[&str]) -> bool {
         let resp = ui.interact(seg, ui.scope_id().with(("seg", i, *l)), Sense::click());
         if *selected == i {
             p.rect_filled(seg.translate(vec2(0.0, 1.0)), 6.0, Color32::from_black_alpha(60));
-            p.rect_filled(seg, 6.0, Color32::from_rgb(92, 92, 96));
+            p.rect_filled(seg, 6.0, theme::ui(Color32::from_rgb(92, 92, 96)));
         } else if resp.hovered() {
-            p.rect_filled(seg, 6.0, Color32::from_rgb(58, 58, 62));
+            p.rect_filled(seg, 6.0, theme::ui(Color32::from_rgb(58, 58, 62)));
         }
-        let col = if *selected == i { theme::TEXT } else { theme::TEXT_DIM };
+        let col = if *selected == i { theme::text() } else { theme::text_dim() };
         p.text(seg.center(), Align2::CENTER_CENTER, *l, font.clone(), col);
         if resp.clicked() && *selected != i {
             *selected = i;
@@ -168,7 +168,7 @@ pub fn segmented(ui: &mut Ui, selected: &mut usize, labels: &[&str]) -> bool {
 pub fn tabs(ui: &mut Ui, selected: &mut usize, labels: &[&str]) -> bool {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, 8.0, Color32::from_rgb(40, 40, 43));
+    p.rect_filled(rect, 8.0, theme::ui(Color32::from_rgb(40, 40, 43)));
     let w = (rect.width() - 4.0) / labels.len() as f32;
     let mut changed = false;
     for (i, l) in labels.iter().enumerate() {
@@ -176,11 +176,11 @@ pub fn tabs(ui: &mut Ui, selected: &mut usize, labels: &[&str]) -> bool {
         let resp = ui.interact(seg, ui.scope_id().with(("tab", i, *l)), Sense::click());
         if *selected == i {
             p.rect_filled(seg.translate(vec2(0.0, 1.0)), 7.0, Color32::from_black_alpha(70));
-            p.rect_filled(seg, 7.0, Color32::from_rgb(88, 88, 93));
+            p.rect_filled(seg, 7.0, theme::ui(Color32::from_rgb(88, 88, 93)));
         } else if resp.hovered() {
-            p.rect_filled(seg, 7.0, Color32::from_rgb(54, 54, 58));
+            p.rect_filled(seg, 7.0, theme::ui(Color32::from_rgb(54, 54, 58)));
         }
-        let col = if *selected == i { theme::TEXT } else { theme::TEXT_DIM };
+        let col = if *selected == i { theme::text() } else { theme::text_dim() };
         p.text(seg.center(), Align2::CENTER_CENTER, *l, FontId::proportional(14.0), col);
         if resp.clicked() && *selected != i {
             *selected = i;
@@ -268,23 +268,23 @@ pub fn slider_fmt(
     let p = ui.painter_at(row.expand(4.0));
     let cy = row.center().y;
     let edited = (*v - default).abs() > 1e-6;
-    p.text(pos2(row.min.x, cy), Align2::LEFT_CENTER, label, FontId::proportional(13.0), if edited { theme::TEXT } else { theme::TEXT_DIM });
+    p.text(pos2(row.min.x, cy), Align2::LEFT_CENTER, label, FontId::proportional(13.0), if edited { theme::text() } else { theme::text_dim() });
     let txt = if edited { fmt(*v) } else { fmt_default(default) };
-    p.text(pos2(row.max.x, cy), Align2::RIGHT_CENTER, txt, FontId::proportional(13.0), if edited { theme::TEXT } else { theme::TEXT_DIM });
+    p.text(pos2(row.max.x, cy), Align2::RIGHT_CENTER, txt, FontId::proportional(13.0), if edited { theme::text() } else { theme::text_dim() });
 
     let bar = Rect::from_min_max(pos2(track_rect.min.x, cy - 1.5), pos2(track_rect.max.x, cy + 1.5));
     match track {
         Track::Plain => {
-            p.rect_filled(bar, 1.5, Color32::from_rgb(70, 70, 74));
+            p.rect_filled(bar, 1.5, theme::ui(Color32::from_rgb(70, 70, 74)));
             let (a, b) = (to_x(default), to_x(*v));
             if (a - b).abs() > 0.5 {
-                p.rect_filled(Rect::from_min_max(pos2(a.min(b), bar.min.y), pos2(a.max(b), bar.max.y)), 1.5, Color32::from_rgb(170, 170, 176));
+                p.rect_filled(Rect::from_min_max(pos2(a.min(b), bar.min.y), pos2(a.max(b), bar.max.y)), 1.5, theme::ui(Color32::from_rgb(170, 170, 176)));
             }
         }
         Track::Gradient(cols) => gradient_bar(&p, bar, cols),
     }
     // Tick at the default value, then the knob.
-    p.line_segment([pos2(to_x(default), cy - 4.0), pos2(to_x(default), cy + 4.0)], Stroke::new(1.0, Color32::from_rgb(90, 90, 95)));
+    p.line_segment([pos2(to_x(default), cy - 4.0), pos2(to_x(default), cy + 4.0)], Stroke::new(1.0, theme::ui(Color32::from_rgb(90, 90, 95))));
     let k = pos2(to_x(*v), cy);
     let r = if resp.hovered() || resp.dragged() { 7.0 } else { 6.0 };
     p.circle_filled(k + vec2(0.0, 1.0), r + 1.0, Color32::from_black_alpha(80));
@@ -328,15 +328,15 @@ pub fn section_with(ui: &mut Ui, title: &str, open_at_first: bool, right: impl F
         ui.data_mut(|d| d.insert_persisted(id, open));
     }
     let p = ui.painter_at(row);
-    p.line_segment([pos2(row.min.x, row.min.y), pos2(row.max.x, row.min.y)], Stroke::new(1.0, theme::SEPARATOR));
+    p.line_segment([pos2(row.min.x, row.min.y), pos2(row.max.x, row.min.y)], Stroke::new(1.0, theme::separator()));
     let c = row.left_center() + vec2(5.0, 1.0);
     let pts = if open {
         vec![c + vec2(-3.5, -1.5), c + vec2(0.0, 2.0), c + vec2(3.5, -1.5)]
     } else {
         vec![c + vec2(-1.5, -3.5), c + vec2(2.0, 0.0), c + vec2(-1.5, 3.5)]
     };
-    p.add(Shape::line(pts, Stroke::new(1.5, theme::TEXT_DIM)));
-    p.text(row.left_center() + vec2(16.0, 1.0), Align2::LEFT_CENTER, title, FontId::proportional(13.5), theme::TEXT);
+    p.add(Shape::line(pts, Stroke::new(1.5, theme::text_dim())));
+    p.text(row.left_center() + vec2(16.0, 1.0), Align2::LEFT_CENTER, title, FontId::proportional(13.5), theme::text());
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(row.max.x - 120.0, row.min.y + 3.0), row.max - vec2(0.0, 3.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
     right(&mut child);
     open
@@ -386,7 +386,7 @@ impl Histogram {
         for (i, v) in luma.iter().enumerate() {
             let h = (v / peak).min(1.0).sqrt() * r.height() * 0.8;
             let x = r.min.x + i as f32 * bw;
-            mesh.add_colored_rect(Rect::from_min_max(pos2(x, r.max.y - h), pos2(x + bw + 0.3, r.max.y)), Color32::from_rgb(38, 38, 42));
+            mesh.add_colored_rect(Rect::from_min_max(pos2(x, r.max.y - h), pos2(x + bw + 0.3, r.max.y)), theme::ui(Color32::from_rgb(38, 38, 42)));
         }
         p.add(Shape::mesh(mesh));
     }
@@ -396,14 +396,14 @@ impl Histogram {
     pub fn show_scope(&self, ui: &mut Ui, height: f32) -> Response {
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
         let p = ui.painter_at(rect);
-        p.rect_filled(rect, 6.0, Color32::from_rgb(24, 24, 26));
+        p.rect_filled(rect, 6.0, theme::ui(Color32::from_rgb(24, 24, 26)));
         let c = rect.center();
         let r = height * 0.5 - 6.0;
-        p.circle_stroke(c, r, Stroke::new(1.0, Color32::from_gray(55)));
-        p.circle_stroke(c, r * 0.5, Stroke::new(1.0, Color32::from_gray(40)));
+        p.circle_stroke(c, r, Stroke::new(1.0, theme::ui(Color32::from_gray(55))));
+        p.circle_stroke(c, r * 0.5, Stroke::new(1.0, theme::ui(Color32::from_gray(40))));
         // Skin tones fall along this line, whatever the skin colour.
         let skin = 123f32.to_radians();
-        p.line_segment([c, c + vec2(skin.cos(), -skin.sin()) * r], Stroke::new(1.0, Color32::from_gray(70)));
+        p.line_segment([c, c + vec2(skin.cos(), -skin.sin()) * r], Stroke::new(1.0, theme::ui(Color32::from_gray(70))));
         for (rgb, col) in [
             ([191.0, 0.0, 0.0], Color32::from_rgb(255, 80, 70)),
             ([191.0, 191.0, 0.0], Color32::from_rgb(230, 220, 60)),
@@ -440,7 +440,7 @@ impl Histogram {
     pub fn show(&self, ui: &mut Ui, height: f32) -> Response {
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
         let p = ui.painter_at(rect);
-        p.rect_filled(rect, 6.0, Color32::from_rgb(24, 24, 26));
+        p.rect_filled(rect, 6.0, theme::ui(Color32::from_rgb(24, 24, 26)));
         // Scale to the tallest bin away from the very ends, so clipped pixels don't flatten the rest.
         let peak = self.bins.iter().flat_map(|c| c[3..253].iter()).copied().max().unwrap_or(1).max(1) as f32;
         let inner = rect.shrink2(vec2(6.0, 6.0));
@@ -466,7 +466,7 @@ impl Histogram {
         let total: u32 = self.bins[1].iter().sum::<u32>().max(1);
         let clip = |i: usize| self.bins.iter().map(|c| c[i]).max().unwrap_or(0) as f32 / total as f32 > 0.005;
         for (i, x, dir) in [(0usize, rect.min.x + 8.0, 1.0f32), (255, rect.max.x - 8.0, -1.0)] {
-            let c = if clip(i) { theme::TEXT } else { Color32::from_rgb(70, 70, 74) };
+            let c = if clip(i) { theme::text() } else { theme::ui(Color32::from_rgb(70, 70, 74)) };
             let y = rect.min.y + 8.0;
             p.add(Shape::convex_polygon(vec![pos2(x, y), pos2(x + 6.0 * dir, y), pos2(x, y + 6.0)], c, Stroke::NONE));
         }
@@ -475,12 +475,12 @@ impl Histogram {
 }
 
 pub fn dim_text(ui: &mut Ui, text: impl Into<String>) {
-    ui.label(egui::RichText::new(text.into()).size(12.0).color(theme::TEXT_DIM));
+    ui.label(egui::RichText::new(text.into()).size(12.0).color(theme::text_dim()));
 }
 
 pub fn vline(ui: &mut Ui) {
     let (r, _) = ui.allocate_exact_size(vec2(9.0, 18.0), Sense::hover());
-    ui.painter().line_segment([pos2(r.center().x, r.min.y), pos2(r.center().x, r.max.y)], Stroke::new(1.0, theme::SEPARATOR));
+    ui.painter().line_segment([pos2(r.center().x, r.min.y), pos2(r.center().x, r.max.y)], Stroke::new(1.0, theme::separator()));
 }
 
 /// The point-curve editor: a square graph. Drag a point to move it, click to add one,
@@ -544,17 +544,17 @@ pub fn curve_editor(ui: &mut Ui, curve: &mut lumen_develop::Curve, color: Color3
     }
 
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, 6.0, Color32::from_rgb(24, 24, 26));
+    p.rect_filled(rect, 6.0, theme::ui(Color32::from_rgb(24, 24, 26)));
     if let Some(h) = hist {
         h.paint_luma(&p, plot);
     }
-    let grid = Stroke::new(1.0, Color32::from_rgb(48, 48, 52));
+    let grid = Stroke::new(1.0, theme::ui(Color32::from_rgb(48, 48, 52)));
     for k in 1..4 {
         let t = k as f32 / 4.0;
         p.line_segment([to_screen(t, 0.0), to_screen(t, 1.0)], grid);
         p.line_segment([to_screen(0.0, t), to_screen(1.0, t)], grid);
     }
-    p.line_segment([to_screen(0.0, 0.0), to_screen(1.0, 1.0)], Stroke::new(1.0, Color32::from_rgb(64, 64, 68)));
+    p.line_segment([to_screen(0.0, 0.0), to_screen(1.0, 1.0)], Stroke::new(1.0, theme::ui(Color32::from_rgb(64, 64, 68))));
     let line: Vec<Pos2> = (0..=160).map(|i| {
         let x = i as f32 / 160.0;
         to_screen(x, curve.eval(x))
@@ -563,7 +563,7 @@ pub fn curve_editor(ui: &mut Ui, curve: &mut lumen_develop::Curve, color: Color3
     for (i, q) in curve.points().iter().enumerate() {
         let c = to_screen(q[0], q[1]);
         let hot = Some(i) == nearest || Some(i) == dragging;
-        p.circle_filled(c, if hot { 5.5 } else { 4.5 }, Color32::from_rgb(24, 24, 26));
+        p.circle_filled(c, if hot { 5.5 } else { 4.5 }, theme::ui(Color32::from_rgb(24, 24, 26)));
         p.circle_stroke(c, if hot { 5.5 } else { 4.5 }, Stroke::new(1.5, if hot { Color32::WHITE } else { color }));
     }
     resp

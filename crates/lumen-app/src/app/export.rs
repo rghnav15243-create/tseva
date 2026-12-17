@@ -981,16 +981,16 @@ fn position_picker(ui: &mut egui::Ui, pos: &mut WatermarkPos) {
     let cell = 18.0;
     let (rect, _) = ui.allocate_exact_size(vec2(cell * 3.0 + 4.0, cell * 3.0 + 4.0), Sense::hover());
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, 5.0, Color32::from_rgb(40, 40, 43));
+    p.rect_filled(rect, 5.0, theme::ui(Color32::from_rgb(40, 40, 43)));
     for (i, wp) in WatermarkPos::ALL.iter().enumerate() {
         let r = Rect::from_min_size(rect.min + vec2(2.0 + (i % 3) as f32 * cell, 2.0 + (i / 3) as f32 * cell), vec2(cell, cell)).shrink(3.0);
         let resp = ui.interact(r, ui.scope_id().with(("wm_pos", i)), Sense::click());
         let col = if *wp == *pos {
             theme::ACCENT
         } else if resp.hovered() {
-            Color32::from_rgb(96, 96, 100)
+            theme::ui(Color32::from_rgb(96, 96, 100))
         } else {
-            Color32::from_rgb(66, 66, 70)
+            theme::ui(Color32::from_rgb(66, 66, 70))
         };
         p.rect_filled(r, 3.0, col);
         if resp.clicked() {

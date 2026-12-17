@@ -55,7 +55,7 @@ impl LumenApp {
                     (None, Some(f)) => f.to_string_lossy().into_owned(),
                     _ => String::new(),
                 };
-                ui.menu_button(RichText::new(format!("{name}  ▾")).size(14.0).color(theme::TEXT), |ui| {
+                ui.menu_button(RichText::new(format!("{name}  ▾")).size(14.0).color(theme::text()), |ui| {
                     ui.set_min_width(250.0);
                     widgets::dim_text(ui, "Folders");
                     for (p, n) in &folders {
@@ -133,7 +133,7 @@ impl LumenApp {
                 let on = self.filter.is_active();
                 let label = if on { "Filter  ●" } else { "Filter  ▾" };
                 let presets = self.lib.presets.clone();
-                ui.menu_button(RichText::new(label).color(if on { theme::ACCENT } else { theme::TEXT }), |ui| {
+                ui.menu_button(RichText::new(label).color(if on { theme::ACCENT } else { theme::text() }), |ui| {
                     ui.set_min_width(190.0);
                     widgets::dim_text(ui, "Flags");
                     for f in [FlagFilter::All, FlagFilter::HideRejected, FlagFilter::Picks, FlagFilter::Unflagged, FlagFilter::Rejected] {
@@ -245,11 +245,11 @@ impl LumenApp {
 
             ui.add_enabled_ui(has_sel, |ui| {
                 let pick = flag == Flag::Pick;
-                if icon_button(ui, Icon::Flag, "Pick (P)", pick, Some(if pick { Color32::WHITE } else { theme::TEXT_DIM })).clicked() {
+                if icon_button(ui, Icon::Flag, "Pick (P)", pick, Some(if pick { Color32::WHITE } else { theme::text_dim() })).clicked() {
                     actions.push(Action::SetFlag(if pick { Flag::None } else { Flag::Pick }));
                 }
                 let rej = flag == Flag::Rejected;
-                if icon_button(ui, Icon::FlagReject, "Reject (X)", rej, Some(if rej { theme::RED } else { theme::TEXT_DIM })).clicked() {
+                if icon_button(ui, Icon::FlagReject, "Reject (X)", rej, Some(if rej { theme::RED } else { theme::text_dim() })).clicked() {
                     actions.push(Action::SetFlag(if rej { Flag::None } else { Flag::Rejected }));
                 }
                 widgets::vline(ui);
@@ -258,7 +258,7 @@ impl LumenApp {
                 for n in 1..=5u8 {
                     let (r, resp) = ui.allocate_exact_size(vec2(20.0, 26.0), Sense::click());
                     let on = n <= rating;
-                    let col = if on { STAR_ON } else if resp.hovered() { theme::TEXT } else { Color32::from_rgb(90, 90, 95) };
+                    let col = if on { STAR_ON } else if resp.hovered() { theme::text() } else { theme::ui(Color32::from_rgb(90, 90, 95)) };
                     ui.painter().text(r.center(), Align2::CENTER_CENTER, if on { "★" } else { "☆" }, FontId::proportional(16.0), col);
                     if resp.on_hover_text(format!("{n} star{} ({n})", if n > 1 { "s" } else { "" })).clicked() {
                         actions.push(Action::Rate(if rating == n { 0 } else { n }));
@@ -272,7 +272,7 @@ impl LumenApp {
                     let p = ui.painter();
                     p.circle_filled(r.center(), if resp.hovered() { 7.0 } else { 6.0 }, c);
                     if label == l {
-                        p.circle_stroke(r.center(), 9.0, Stroke::new(1.5, theme::TEXT));
+                        p.circle_stroke(r.center(), 9.0, Stroke::new(1.5, theme::text()));
                     }
                     if resp.on_hover_text(format!("{l:?} label ({key})")).clicked() {
                         actions.push(Action::Color(l));
@@ -325,11 +325,11 @@ impl LumenApp {
                 } else if let Some(r) = &sel {
                     let info = format!("{}   ISO {}   {}   f/{:.1}   {:.0} mm", r.camera, r.iso, fmt_shutter(r.shutter), r.aperture, r.focal_len);
                     widgets::dim_text(ui, info);
-                    ui.label(RichText::new(&r.file_name).size(12.0).color(theme::TEXT));
+                    ui.label(RichText::new(&r.file_name).size(12.0).color(theme::text()));
                 }
                 if self.view != View::Develop {
                     ui.add_space(6.0);
-                    ui.checkbox(&mut self.auto_advance, RichText::new("Auto-advance").size(12.0).color(theme::TEXT_DIM))
+                    ui.checkbox(&mut self.auto_advance, RichText::new("Auto-advance").size(12.0).color(theme::text_dim()))
                         .on_hover_text("Move to the next photo after rating or flagging");
                 }
             });
@@ -383,18 +383,18 @@ impl LumenApp {
                 if let Some(t) = self.edited_thumbs.get(&r.id).or_else(|| self.thumbs.get(&r.id)) {
                     let img = super::fit(t.resolution_vec2(), rect.shrink(2.0));
                     let tint = if r.flag == Flag::Rejected {
-                        Color32::from_gray(80)
+                        theme::ui(Color32::from_gray(80))
                     } else if sel || resp.hovered() {
                         Color32::WHITE
                     } else {
-                        Color32::from_gray(190)
+                        theme::ui(Color32::from_gray(190))
                     };
                     p.image(t.id(), img, super::UV, tint);
                     if sel {
                         p.rect_stroke(img.expand(1.5), 3.0, Stroke::new(2.0, theme::ACCENT), egui::StrokeKind::Outside);
                     }
                 } else {
-                    p.rect_filled(rect.shrink(6.0), 3.0, Color32::from_rgb(44, 44, 47));
+                    p.rect_filled(rect.shrink(6.0), 3.0, theme::ui(Color32::from_rgb(44, 44, 47)));
                 }
                 if resp.clicked() {
                     clicked = Some((pos, ui.input(|i| i.modifiers)));

@@ -228,7 +228,7 @@ impl LumenApp {
                 ui.horizontal(|ui| {
                     let shown = d.dir.to_string_lossy().into_owned();
                     if d.editing.is_some() {
-                        ui.add(egui::Label::new(RichText::new(shown).color(theme::TEXT_DIM)).truncate());
+                        ui.add(egui::Label::new(RichText::new(shown).color(theme::text_dim())).truncate());
                     } else if ui.add_sized([300.0, 24.0], egui::Button::new(shown).truncate()).on_hover_text("Where the catalog file goes").clicked() {
                         if let Some(p) = rfd::FileDialog::new().set_title("Keep the catalog in").set_directory(&d.dir).pick_folder() {
                             d.dir = p;
@@ -446,7 +446,7 @@ impl LumenApp {
         let mut act: Option<&str> = None;
         let mut open: Option<PathBuf> = None;
         let mut folder: Option<PathBuf> = None;
-        ui.menu_button(egui::RichText::new(format!("{name}  ▾")).size(13.5).color(theme::TEXT), |ui| {
+        ui.menu_button(egui::RichText::new(format!("{name}  ▾")).size(13.5).color(theme::text()), |ui| {
             ui.set_min_width(240.0);
             if ui.add(egui::Button::new("Save").shortcut_text("Ctrl+S")).clicked() {
                 act = Some("save");
@@ -470,6 +470,7 @@ impl LumenApp {
             if !all.contains(&self.catalog_path) {
                 all.insert(0, self.catalog_path.clone());
             }
+            self.appearance_menu(ui);
             ui.separator();
             widgets::dim_text(ui, "Your Catalogs");
             for p in all {

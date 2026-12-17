@@ -27,6 +27,7 @@ mod import;
 mod photo_menu;
 mod workflow;
 mod retouch;
+mod view_menus;
 mod library;
 
 /// GPU memory guard: ~384x256 RGBA thumbnails, about 400 KB each.
@@ -145,6 +146,14 @@ enum Action {
     RateBy(i8),
     /// Shift + P/X/U/0-9: do it, then go to the next photo.
     Next(Box<Action>),
+    /// Edit: Auto, Previous and Reset (from the right-click menu).
+    DevAuto,
+    DevPrevious,
+    DevReset,
+    /// Edit: open a tool tab (2 Masks, 3 History).
+    DevTab(usize),
+    /// Show the selected photo in Explorer.
+    Reveal,
 }
 
 struct ImportJob {
@@ -231,6 +240,12 @@ pub struct LumenApp {
     /// The last export's settings (also saved to disk), for Export with Previous.
     export_settings: Option<export::ExportSettings>,
     data_dir: PathBuf,
+    /// Appearance: "dark", "light" or "system".
+    theme_choice: String,
+    /// Actions picked in a right-click menu, run next frame like shortcuts.
+    menu_actions: Vec<Action>,
+    /// Screenshot test of the right-click menus: > 0 = draw the menu open, counting frames.
+    test_click: u32,
     /// Mask effect presets and saved masks.
     mask_lib: masks::MaskLibrary,
     /// The last edited photo and its settings, for Previous.
@@ -327,7 +342,9 @@ fn fmt_shutter(s: f32) -> String {
 impl LumenApp {
     pub fn new(cc: &eframe::CreationContext<'_>, data_dir: PathBuf, start_folder: Option<PathBuf>) -> Self {
         crate::theme::apply(&cc.egui_ctx);
-        dark_title_bar(cc);
+        let light = crate::theme::wants_light(&crate::theme::saved(&data_dir), &cc.egui_ctx);
+        crate::theme::set_light(&cc.egui_ctx, light);
+        title_bar(cc, !light);
         // Which graphics card draws the window (the fast one is asked for), for diagnosis.
         if let Some(rs) = &cc.wgpu_render_state {
             let info = rs.adapter.get_info();
@@ -426,6 +443,9 @@ impl LumenApp {
             export: None,
             export_dialog: None,
             export_settings: export::ExportSettings::load(&data_dir),
+            theme_choice: crate::theme::saved(&data_dir),
+            menu_actions: Vec::new(),
+            test_click: 0,
             data_dir: data_dir.clone(),
             mask_lib: masks::MaskLibrary::load(Some(data_dir.clone())),
             last_edit: None,
@@ -673,6 +693,15 @@ impl LumenApp {
         let culling = mode == "cull" && (self.analyzer.is_some() || !self.best_only);
         let limit = if mode == "cull" { 60_000 } else { 600 };
         let loaded = loaded || develop_ready;
+        // "view-menu" / "develop-menu": right-click the middle of the window once loaded.
+        let wants_menu = mode.ends_with("-menu");
+        if wants_menu && loaded && self.test_click == 0 {
+            self.test_click = 1;
+        }
+        if self.test_click >= 1 {
+            self.test_click += 1;
+        }
+        let loaded = loaded && (!wants_menu || self.test_click >= 10);
         if !*requested && *frames > 10 && ((loaded && !culling) || *frames > limit) {
             *requested = true;
             let (path, ctx2) = (path.clone(), ctx.clone());
@@ -1052,6 +1081,49 @@ impl LumenApp {
             }
             Action::Develop => self.enter_develop(),
             Action::Import => self.open_import(),
+            Action::DevAuto | Action::DevPrevious | Action::DevReset => {
+                let previous = self.last_edit.clone().filter(|(id, _)| Some(*id) != self.dev.as_ref().map(|d| d.id)).map(|(_, p)| p);
+                let (iso, crop) = self.selected_pos().and_then(|p| self.record_at(p)).map_or((100.0, 1.0), |r| {
+                    let m = r.camera.to_ascii_uppercase();
+                    (r.iso, if m.contains("R10") || m.contains("R50") || m.contains("R7") || m.contains("90D") || m.contains("ILCE-6") { 1.6 } else { 1.0 })
+                });
+                if let (View::Develop, Some(d)) = (self.view, &mut self.dev) {
+                    let before = d.params.clone();
+                    match a {
+                        Action::DevAuto => {
+                            if let Some(img) = &d.img {
+                                d.params = lumen_develop::auto_tone(img, &d.params);
+                                lumen_develop::auto_noise(&mut d.params.look, iso, crop);
+                            }
+                        }
+                        Action::DevPrevious => {
+                            if let Some(p) = previous {
+                                d.params = p;
+                            }
+                        }
+                        _ => d.params = lumen_develop::Params::default(),
+                    }
+                    if d.params != before {
+                        d.undo.push(before);
+                        d.redo.clear();
+                        d.dirty = true;
+                        d.before = false;
+                    }
+                }
+            }
+            Action::DevTab(t) => {
+                if self.view != View::Develop {
+                    self.enter_develop();
+                }
+                if let Some(d) = &mut self.dev {
+                    d.tab = t;
+                }
+            }
+            Action::Reveal => {
+                if let Some(r) = self.selected_pos().and_then(|p| self.record_at(p)) {
+                    let _ = std::process::Command::new("explorer").arg(format!("/select,{}", r.path.to_string_lossy())).spawn();
+                }
+            }
             Action::ToggleFocus => {
                 self.focus.on = !self.focus.on;
                 self.status = if self.focus.on { "Showing focus points (Shift+F)".into() } else { "Focus points hidden".into() };
@@ -1225,8 +1297,8 @@ impl LumenApp {
         } else {
             ("No photos match", "Change the filters (Filter menu or the filter bar, \\), or turn off Best Only.")
         };
-        p.text(c - vec2(0.0, 40.0), Align2::CENTER_CENTER, title, FontId::proportional(28.0), theme::TEXT);
-        p.text(c - vec2(0.0, 8.0), Align2::CENTER_CENTER, sub, FontId::proportional(14.0), theme::TEXT_DIM);
+        p.text(c - vec2(0.0, 40.0), Align2::CENTER_CENTER, title, FontId::proportional(28.0), theme::text());
+        p.text(c - vec2(0.0, 8.0), Align2::CENTER_CENTER, sub, FontId::proportional(14.0), theme::text_dim());
         if self.folder.is_none() || self.records.is_empty() {
             let b = Rect::from_center_size(c + vec2(-84.0, 34.0), vec2(160.0, 32.0));
             if ui.put(b, egui::Button::new(RichText::new("Import Photos…").color(Color32::WHITE)).fill(theme::ACCENT)).on_hover_text("From a memory card or a folder, culled first if you like (Ctrl+Shift+I)").clicked() {
@@ -1347,9 +1419,9 @@ impl LumenApp {
         let p = ui.painter_at(rect);
         // Photos sit on the background like in Photos.app: no card, a soft hover, a blue ring when selected.
         if is_sel || self.also.contains(&r.id) {
-            p.rect_filled(rect, 8.0, Color32::from_rgb(44, 44, 47));
+            p.rect_filled(rect, 8.0, theme::ui(Color32::from_rgb(44, 44, 47)));
         } else if resp.hovered() {
-            p.rect_filled(rect, 8.0, Color32::from_rgb(38, 38, 40));
+            p.rect_filled(rect, 8.0, theme::ui(Color32::from_rgb(38, 38, 40)));
         }
 
         let img_area = Rect::from_min_size(rect.min + vec2(pad, pad), vec2(cell.x - 2.0 * pad, cell.y - 2.0 * pad - 18.0));
@@ -1362,7 +1434,7 @@ impl LumenApp {
         } else if self.failed.contains_key(&r.id) {
             p.text(img_area.center(), Align2::CENTER_CENTER, "Unreadable", FontId::proportional(13.0), Color32::LIGHT_RED);
         } else {
-            p.rect_filled(fit(vec2(3.0, 2.0), img_area), 2.0, Color32::from_gray(45));
+            p.rect_filled(fit(vec2(3.0, 2.0), img_area), 2.0, theme::ui(Color32::from_gray(45)));
         }
 
         let text_y = rect.max.y - pad - 8.0;
@@ -1386,7 +1458,7 @@ impl LumenApp {
         }
         // Quick Collection: a small dot by the flag.
         if self.lib.quick.contains(&r.id) {
-            p.circle_filled(pos2(rect.max.x - pad - 24.0, text_y), 3.5, theme::TEXT_DIM);
+            p.circle_filled(pos2(rect.max.x - pad - 24.0, text_y), 3.5, theme::text_dim());
         }
         // Stacks: a collapsed stack shows its count, an open one each photo's place.
         if let Some(st) = self.lib.stack_of.get(&r.id).and_then(|s| self.lib.stacks.get(s)) {
@@ -1544,11 +1616,11 @@ impl LumenApp {
 
         let shown = cur_rect(self);
         self.focus_overlay(ui, &r, shown, area);
-        let mut cmd = None;
-        resp.context_menu(|ui| cmd = self.photo_menu(ui, r.id));
-        if let Some(c) = cmd {
-            let ctx = ui.ctx().clone();
-            self.run_photo_cmd(&ctx, r.id, c);
+        // Right-click: the View menu (thumbnails have their own).
+        let state = view_menus::ViewState { rating: r.rating, flag: r.flag, info: self.show_info, focus: self.focus.on };
+        resp.context_menu(|ui| self.menu_actions.extend(view_menus::view_menu(ui, &state)));
+        if self.test_click > 0 {
+            view_menus::test_show(ui.ctx(), area.min + vec2(450.0, 200.0), |ui| drop(view_menus::view_menu(ui, &state)));
         }
 
         // Overlay: name, stars, flag.
@@ -1566,9 +1638,15 @@ impl LumenApp {
 }
 
 impl eframe::App for LumenApp {
-    fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, root: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = root.ctx().clone();
         let ctx = &ctx;
+        // Appearance: follows Windows when set to "system"; cheap check every frame.
+        let light = crate::theme::wants_light(&self.theme_choice, ctx);
+        if light != crate::theme::is_light() {
+            crate::theme::set_light(ctx, light);
+            title_bar(frame, !light);
+        }
         self.poll_import();
         self.receive_images(ctx);
         self.poll_analysis();
@@ -1579,25 +1657,28 @@ impl eframe::App for LumenApp {
         for a in Self::collect_actions(ctx) {
             self.apply(ctx, a);
         }
+        for a in std::mem::take(&mut self.menu_actions) {
+            self.apply(ctx, a);
+        }
 
         if self.status != self.status_seen {
             self.status_seen = self.status.clone();
             self.status_at = Some(std::time::Instant::now());
         }
-        let bar = |m: i8| egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(10, m));
+        let bar = |m: i8| egui::Frame::new().fill(theme::panel()).inner_margin(egui::Margin::symmetric(10, m));
         egui::Panel::top("header").frame(bar(5)).show(root, |ui| self.header(ctx, ui));
         if self.view == View::Grid && self.show_filter_bar {
             egui::Panel::top("filterbar")
-                .frame(egui::Frame::new().fill(Color32::from_rgb(34, 34, 36)).inner_margin(egui::Margin::symmetric(10, 5)))
+                .frame(egui::Frame::new().fill(theme::ui(Color32::from_rgb(34, 34, 36))).inner_margin(egui::Margin::symmetric(10, 5)))
                 .show(root, |ui| self.filter_bar(ui));
         }
         if self.view == View::Import {
             egui::Panel::right("import")
                 .resizable(false)
                 .exact_size(300.0)
-                .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin { left: 18, right: 16, top: 6, bottom: 8 }))
+                .frame(egui::Frame::new().fill(theme::panel()).inner_margin(egui::Margin { left: 18, right: 16, top: 6, bottom: 8 }))
                 .show(root, |ui| self.import_panel(ui));
-            egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::BG).inner_margin(8.0)).show(root, |ui| self.import_view(ui));
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::bg()).inner_margin(8.0)).show(root, |ui| self.import_view(ui));
             self.export_dialog_ui(ctx);
             self.screenshot_hook(ctx);
             return;
@@ -1608,7 +1689,7 @@ impl eframe::App for LumenApp {
                 egui::Panel::bottom("filmstrip")
                     .resizable(false)
                     .exact_size(84.0)
-                    .frame(egui::Frame::new().fill(Color32::from_rgb(26, 26, 27)).inner_margin(egui::Margin::symmetric(8, 0)))
+                    .frame(egui::Frame::new().fill(theme::ui(Color32::from_rgb(26, 26, 27))).inner_margin(egui::Margin::symmetric(8, 0)))
                     .show(root, |ui| self.filmstrip(ui));
             }
         }
@@ -1616,18 +1697,18 @@ impl eframe::App for LumenApp {
             egui::Panel::right("metadata")
                 .resizable(false)
                 .exact_size(290.0)
-                .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin { left: 14, right: 12, top: 8, bottom: 4 }))
+                .frame(egui::Frame::new().fill(theme::panel()).inner_margin(egui::Margin { left: 14, right: 12, top: 8, bottom: 4 }))
                 .show(root, |ui| self.meta_panel(ui));
         }
         if self.view == View::Develop && !self.visible.is_empty() {
             egui::Panel::right("develop")
                 .resizable(false)
                 .exact_size(340.0)
-                .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin { left: 18, right: 16, top: 6, bottom: 0 }))
+                .frame(egui::Frame::new().fill(theme::panel()).inner_margin(egui::Margin { left: 18, right: 16, top: 6, bottom: 0 }))
                 .show(root, |ui| self.develop_panel(ui));
         }
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::BG).inner_margin(8.0))
+            .frame(egui::Frame::new().fill(theme::bg()).inner_margin(8.0))
             .show(root, |ui| {
                 if self.visible.is_empty() {
                     self.empty_state(ctx, ui);
@@ -1667,15 +1748,16 @@ fn pill(p: &egui::Painter, at: egui::Pos2, right: bool, text: &str, fill: Color3
 
 /// A dark window title bar on Windows (it otherwise follows the system's light theme).
 #[cfg(windows)]
-fn dark_title_bar(cc: &eframe::CreationContext<'_>) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+/// Dark or light window title bar (Windows draws it; egui can't).
+fn title_bar(win: &impl raw_window_handle::HasWindowHandle, dark: bool) {
+    use raw_window_handle::RawWindowHandle;
     #[link(name = "dwmapi")]
     unsafe extern "system" {
         fn DwmSetWindowAttribute(hwnd: isize, attr: u32, value: *const core::ffi::c_void, size: u32) -> i32;
     }
-    if let Ok(h) = cc.window_handle() {
+    if let Ok(h) = win.window_handle() {
         if let RawWindowHandle::Win32(w) = h.as_raw() {
-            let on: i32 = 1;
+            let on: i32 = i32::from(dark);
             // DWMWA_USE_IMMERSIVE_DARK_MODE (20), and 19 on older Windows 10 builds.
             for attr in [20u32, 19] {
                 // SAFETY: a valid window handle and a 4-byte BOOL.
@@ -1688,4 +1770,19 @@ fn dark_title_bar(cc: &eframe::CreationContext<'_>) {
 }
 
 #[cfg(not(windows))]
-fn dark_title_bar(_: &eframe::CreationContext<'_>) {}
+fn title_bar(_: &impl raw_window_handle::HasWindowHandle, _: bool) {}
+
+impl LumenApp {
+    /// Appearance submenu (in the catalog menu): Dark, Light or Match Windows.
+    pub(super) fn appearance_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("Appearance", |ui| {
+            for (key, label) in [("dark", "Dark"), ("light", "Light"), ("system", "Match Windows")] {
+                if ui.add(egui::Button::selectable(self.theme_choice == key, label)).clicked() {
+                    self.theme_choice = key.to_string();
+                    crate::theme::save(&self.data_dir, key);
+                    ui.close();
+                }
+            }
+        });
+    }
+}

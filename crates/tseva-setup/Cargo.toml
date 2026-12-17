@@ -1,0 +1,21 @@
+[package]
+name = "tseva-setup"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Tseva installer and uninstaller"
+
+[[bin]]
+name = "tseva-setup"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+rfd = "0.18"
+dirs = "7"
+winreg = "0.55"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+embed-resource = "3"

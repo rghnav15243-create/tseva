@@ -11,7 +11,7 @@ use crate::{blur, hsv_to_rgb, rgb_to_hsv, Linear, HSL_CENTRES};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Every setting: (name in the text format, default). Defaults are Lightroom's.
-pub const LOOK_NAMES: [(&str, f32); 59] = [
+pub const LOOK_NAMES: [(&str, f32); 66] = [
     ("pc.highlights", 0.0),
     ("pc.lights", 0.0),
     ("pc.darks", 0.0),
@@ -73,11 +73,20 @@ pub const LOOK_NAMES: [(&str, f32); 59] = [
     ("bw.blue", 0.0),
     ("bw.purple", 0.0),
     ("bw.magenta", 0.0),
+    // Point Color: the picked colour (hue 0..360, saturation and brightness 0..100), its
+    // hue / saturation / luminance shifts (-100..100) and how wide a range it affects.
+    ("pt.hue", 0.0),
+    ("pt.sat", 0.0),
+    ("pt.val", 0.0),
+    ("pt.dhue", 0.0),
+    ("pt.dsat", 0.0),
+    ("pt.dlum", 0.0),
+    ("pt.range", 50.0),
 ];
 
 /// The values of [`LOOK_NAMES`], in the same order.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Look(pub [f32; 59]);
+pub struct Look(pub [f32; 66]);
 
 impl Default for Look {
     fn default() -> Self {
@@ -106,6 +115,69 @@ impl Look {
                 self.0[i] = *d;
             }
         }
+    }
+}
+
+/// Point Color: shifts one picked colour and its neighbours (in hue, saturation and
+/// brightness), fading smoothly to nothing at the edge of the range.
+pub(crate) struct PointColor {
+    h: f32,
+    s: f32,
+    v: f32,
+    dh: f32,
+    ds: f32,
+    dl: f32,
+    hw: f32,
+    sw: f32,
+    vw: f32,
+}
+
+impl PointColor {
+    pub(crate) fn new(l: &Look) -> Option<Self> {
+        let (dh, ds, dl) = (l.get("pt.dhue"), l.get("pt.dsat"), l.get("pt.dlum"));
+        if (dh == 0.0 && ds == 0.0 && dl == 0.0) || l.get("pt.sat") <= 0.0 {
+            return None;
+        }
+        let r = l.get("pt.range") / 100.0;
+        Some(Self {
+            h: l.get("pt.hue"),
+            s: l.get("pt.sat") / 100.0,
+            v: l.get("pt.val") / 100.0,
+            dh: dh / 100.0 * 60.0,
+            ds: ds / 100.0,
+            dl: dl / 100.0,
+            hw: 6.0 + 54.0 * r,
+            sw: 0.3 + 0.9 * r,
+            vw: 0.6 + 1.4 * r,
+        })
+    }
+
+    /// How much a colour (hue in degrees, saturation and brightness 0..1) is affected, 0..1.
+    #[inline]
+    pub(crate) fn weight(&self, h: f32, s: f32, v: f32) -> f32 {
+        let mut dh = (h - self.h).abs();
+        if dh > 180.0 {
+            dh = 360.0 - dh;
+        }
+        let d2 = (dh / self.hw).powi(2) + ((s - self.s) / self.sw).powi(2) + ((v - self.v) / self.vw).powi(2);
+        if d2 >= 1.0 {
+            return 0.0;
+        }
+        let t = 1.0 - d2.sqrt();
+        // Greys have no hue to match: fade out below a little colour.
+        t * t * (3.0 - 2.0 * t) * (s / 0.06).min(1.0)
+    }
+
+    #[inline]
+    pub(crate) fn apply(&self, c: [f32; 3]) -> [f32; 3] {
+        let (h, s, v) = rgb_to_hsv(c);
+        let w = self.weight(h, s, v);
+        if w <= 0.0 {
+            return c;
+        }
+        let s2 = (s * (1.0 + self.ds * w)).clamp(0.0, 1.0);
+        let v2 = (v * (1.0 + self.dl * 0.5 * w)).max(0.0);
+        hsv_to_rgb(h + self.dh * w, s2, v2)
     }
 }
 
@@ -672,5 +744,28 @@ pub fn auto_noise(look: &mut Look, iso: f32, crop_factor: f32) {
     }
     if let Some(v) = look.get_mut("sharp.masking") {
         *v = (lum * 0.5).round().min(30.0);
+    }
+}
+
+#[cfg(test)]
+mod point_tests {
+    use super::*;
+
+    #[test]
+    fn point_color_moves_only_the_picked_colour() {
+        let mut l = Look::default();
+        for (n, v) in [("pt.hue", 120.0), ("pt.sat", 80.0), ("pt.val", 60.0), ("pt.dhue", 100.0), ("pt.range", 30.0)] {
+            *l.get_mut(n).unwrap() = v;
+        }
+        let pt = PointColor::new(&l).unwrap();
+        let green = hsv_to_rgb(120.0, 0.8, 0.6);
+        let (h, _, _) = rgb_to_hsv(pt.apply(green));
+        assert!((h - 180.0).abs() < 1.0, "picked colour shifted by 60 degrees: {h}");
+        let red = hsv_to_rgb(0.0, 0.8, 0.6);
+        assert_eq!(pt.apply(red), red);
+        let grey = [0.4, 0.4, 0.4];
+        assert_eq!(pt.apply(grey), grey);
+        *l.get_mut("pt.dhue").unwrap() = 0.0;
+        assert!(PointColor::new(&l).is_none());
     }
 }

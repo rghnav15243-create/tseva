@@ -49,7 +49,10 @@ pub(super) fn copy_group(g: usize, from: &Params, to: &mut Params) {
             (to.curve, to.curve_r, to.curve_g, to.curve_b) = (from.curve, from.curve_r, from.curve_g, from.curve_b);
             copy_look(&["pc."], from, to);
         }
-        15 => to.hsl = from.hsl,
+        15 => {
+            to.hsl = from.hsl;
+            copy_look(&["pt."], from, to);
+        }
         16 => {
             (to.crop_l, to.crop_t, to.crop_r, to.crop_b, to.angle, to.rot90, to.flip_h, to.no_constrain) =
                 (from.crop_l, from.crop_t, from.crop_r, from.crop_b, from.angle, from.rot90, from.flip_h, from.no_constrain);

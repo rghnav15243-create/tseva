@@ -25,7 +25,7 @@ USAGE:
       format=jpeg|tiff|png|original  q=92  kb=500  bits=16  comp=none|deflate|lzw
       color=srgb|p3|adobe|prophoto  long=N  short=N  fit=WxH  mp=N  pct=N  enlarge=1  ppi=N
       sharpen=screen|matte|glossy  amount=0|1|2  meta=all|copyright  nogps=1
-      copyright=TEXT  rating=N  wm=TEXT  wmsize=%  wmopacity=0..1  wmpos=0..8  auto=1";
+      copyright=TEXT  rating=N  wm=TEXT  wmsize=%  wmopacity=0..1  wmpos=0..8  auto=1  edit=name=v;name=v";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -40,6 +40,7 @@ fn main() -> ExitCode {
     }
     lumen_develop::set_ai_denoise_dir(std::env::var_os("LUMEN_AI_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("lumen-denoise")));
     let result = match args.first().map(String::as_str) {
+        Some("renderbench") if args.len() == 2 => render_bench(Path::new(&args[1])),
         Some("info") if args.len() == 2 => info(Path::new(&args[1])),
         Some("preview") if args.len() == 3 => preview(Path::new(&args[1]), Path::new(&args[2])),
         Some("decode") if args.len() >= 3 => {
@@ -606,6 +607,7 @@ fn export_cmd(raw: &Path, out: &Path, kv: &[String]) -> Result<()> {
     let mut o = ExportOptions { format, ..Default::default() };
     let mut wm = Watermark { text: String::new(), size: 4.0, opacity: 0.6, pos: WatermarkPos::BottomRight, padding: 3.0 };
     let mut auto = false;
+    let mut edit = None;
     for a in kv {
         let (k, v) = a.split_once('=').ok_or_else(|| format!("expected key=value, got {a}"))?;
         let num = |v: &str| v.parse::<f32>().map_err(|_| format!("bad number for {k}: {v}"));
@@ -637,6 +639,8 @@ fn export_cmd(raw: &Path, out: &Path, kv: &[String]) -> Result<()> {
             "wmopacity" => wm.opacity = num(v)?,
             "wmpos" => wm.pos = WatermarkPos::ALL[(num(v)? as usize).min(8)],
             "auto" => auto = v == "1",
+            // Edit settings in the text format, e.g. edit="exposure=0.5;pt.hue=50".
+            "edit" => edit = Some(lumen_develop::Params::from_text(v)),
             _ => return Err(format!("unknown option {k}").into()),
         }
     }
@@ -644,7 +648,8 @@ fn export_cmd(raw: &Path, out: &Path, kv: &[String]) -> Result<()> {
         o.watermark = Some(wm);
     }
     let t0 = std::time::Instant::now();
-    let p = if auto { lumen_develop::auto_tone(&lumen_develop::load(raw, 2400)?, &lumen_develop::Params::default()) } else { lumen_develop::Params::default() };
+    let base = edit.unwrap_or_default();
+    let p = if auto { lumen_develop::auto_tone(&lumen_develop::load(raw, 2400)?, &base) } else { base };
     let (w, h) = lumen_develop::export(raw, &p, out, &o)?;
     let size = std::fs::metadata(out)?.len();
     println!("{} -> {} {}x{} {} KB in {:?}", raw.display(), out.display(), w, h, size / 1024, t0.elapsed());
@@ -666,5 +671,38 @@ fn edit_export(raw: &Path, out: &Path, mode: Option<&str>) -> Result<()> {
     lumen_develop::export_jpeg(raw, &p, out, 92, std::env::var("LUMEN_EDGE").ok().and_then(|v| v.parse().ok()).unwrap_or(0))?;
     let (w, h) = image::image_dimensions(out)?;
     println!("{} -> {}x{} in {:?}  [{}]", raw.display(), w, h, t0.elapsed(), p.to_text());
+    Ok(())
+}
+
+/// Times the editing preview render (3000 px) with different settings on: median of 7.
+fn render_bench(raw: &Path) -> Result<()> {
+    use lumen_develop::Params;
+    let t0 = Instant::now();
+    let edge = std::env::var("LUMEN_EDGE").ok().and_then(|v| v.parse().ok()).unwrap_or(3000);
+    let img = lumen_develop::load(raw, edge)?;
+    println!("load {}x{} in {:?}", img.width, img.height, t0.elapsed());
+    let mut tone = Params { exposure: 0.3, contrast: 20.0, highlights: -40.0, shadows: 30.0, vibrance: 15.0, ..Default::default() };
+    tone.hsl[4] = [10.0, -20.0, 0.0];
+    let local = Params { texture: 20.0, clarity: 25.0, dehaze: 15.0, ..tone.clone() };
+    let lens = Params { lens_profile: 1.0, ..tone.clone() };
+    let turned = Params { angle: 2.0, ..tone.clone() };
+    let mut point = tone.clone();
+    for (n, v) in [("pt.hue", 50.0), ("pt.sat", 70.0), ("pt.val", 80.0), ("pt.dhue", 20.0)] {
+        *point.look.get_mut(n).unwrap() = v;
+    }
+    for (name, p) in [("default", Params::default()), ("tone+hsl", tone), ("texture/clarity/dehaze", local), ("lens profile", lens), ("straighten 2deg", turned), ("point color", point)] {
+        let (w, h) = lumen_develop::output_size(&img, &p);
+        let mut out = vec![0u8; (w * h * 4) as usize];
+        lumen_develop::render(&img, &p, &mut out); // warm caches
+        let mut t: Vec<f64> = (0..7)
+            .map(|_| {
+                let s = Instant::now();
+                lumen_develop::render(&img, &p, &mut out);
+                s.elapsed().as_secs_f64() * 1000.0
+            })
+            .collect();
+        t.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!("{name:>24}: {:6.1} ms", t[3]);
+    }
     Ok(())
 }

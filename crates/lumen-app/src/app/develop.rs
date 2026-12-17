@@ -167,6 +167,8 @@ pub(super) struct DevState {
     pub(super) picking: bool,
     /// Defringe eyedropper: the next click picks a fringe colour.
     pub(super) fringe_pick: bool,
+    /// Point Color eyedropper.
+    pub(super) point_pick: bool,
     /// Rendered colour under the mouse (for the readout under the histogram).
     pub(super) hover_rgb: Option<[u8; 3]>,
     /// Crop tool (R): showing the whole photo with the crop box.
@@ -300,6 +302,7 @@ impl LumenApp {
             zkey: None,
             picking: false,
             fringe_pick: false,
+            point_pick: false,
             hover_rgb: None,
             straighten: false,
             crop_aspect: -1.0,
@@ -595,6 +598,18 @@ impl LumenApp {
                     }
                 }
                 d.fringe_pick = false;
+            } else if d.point_pick {
+                if let Some(c) = d.hover_rgb {
+                    let before = d.params.clone();
+                    pick_point(&mut d.params.look, c);
+                    if d.params != before {
+                        d.undo.push(before);
+                        d.redo.clear();
+                        d.dirty = true;
+                        d.before = false;
+                    }
+                }
+                d.point_pick = false;
             } else if d.picking {
                 if let (Some(f), Some(img)) = (frac(at), &d.img) {
                     let c = lumen_develop::sample_output(img, &d.params, f.x, f.y, 2);
@@ -612,12 +627,13 @@ impl LumenApp {
                 zoom_to = Some((if self.zoomed { 0.0 } else { 1.0 }, at));
             }
         }
-        if (d.picking || d.fringe_pick) && resp.hovered() {
+        if (d.picking || d.fringe_pick || d.point_pick) && resp.hovered() {
             ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
         }
         if ui.input(|i| i.key_pressed(Key::Escape)) {
             d.picking = false;
             d.fringe_pick = false;
+            d.point_pick = false;
         }
         // Colour readout: the rendered pixel under the mouse.
         d.hover_rgb = resp.hover_pos().and_then(frac).and_then(|f| {
@@ -1151,6 +1167,7 @@ impl LumenApp {
                 }
                 let picking = &mut d.picking;
                 let fringe_pick = &mut d.fringe_pick;
+                let point_pick = &mut d.point_pick;
                 if w::section(ui, "White Balance", |ui| {
                     if w::icon_button(ui, w::Icon::Eyedropper, "Click something white or grey in the photo (W)", *picking, None).clicked() {
                         *picking = !*picking;
@@ -1284,6 +1301,7 @@ impl LumenApp {
                 if !bw && w::section(ui, "Color Mixer", |ui| {
                     if ui.small_button("Reset").clicked() {
                         p.hsl = [[0.0; 3]; 8];
+                        p.look.reset("pt.");
                     }
                 }) {
                     w::segmented(ui, &mut d.mixer_mode, &["Hue", "Saturation", "Luminance"]);
@@ -1293,6 +1311,8 @@ impl LumenApp {
                         let cols = band_track(b, k);
                         w::slider(ui, name, &mut p.hsl[b][k], -100.0..=100.0, 0.0, 0, Track::Gradient(&cols));
                     }
+                    ui.add_space(8.0);
+                    point_color_ui(ui, &mut p.look, point_pick);
                 }
                 if w::section(ui, "Color Grading", |ui| {
                     if ui.small_button("Reset").clicked() {
@@ -1739,6 +1759,69 @@ fn hue_rgb(deg: f32) -> [f32; 3] {
 
 /// The Defringe eyedropper: a picked colour sets the purple or green range around its hue
 /// (and an amount, if none yet).
+/// Point Color: sets the picked colour from a rendered pixel and clears the old shifts.
+fn pick_point(l: &mut lumen_develop::Look, c: [u8; 3]) {
+    let c = c.map(|v| v as f32 / 255.0);
+    let mx = c[0].max(c[1]).max(c[2]);
+    let d = mx - c[0].min(c[1]).min(c[2]);
+    if d <= 1e-5 || mx <= 0.0 {
+        return; // grey: no colour to pick
+    }
+    let h = if mx == c[0] {
+        ((c[1] - c[2]) / d).rem_euclid(6.0)
+    } else if mx == c[1] {
+        (c[2] - c[0]) / d + 2.0
+    } else {
+        (c[0] - c[1]) / d + 4.0
+    } * 60.0;
+    for (n, v) in [("pt.hue", h), ("pt.sat", d / mx * 100.0), ("pt.val", mx * 100.0), ("pt.dhue", 0.0), ("pt.dsat", 0.0), ("pt.dlum", 0.0)] {
+        if let Some(x) = l.get_mut(n) {
+            *x = v.round();
+        }
+    }
+}
+
+/// The Point Color part of the Color Mixer: eyedropper, swatch and the shift sliders.
+fn point_color_ui(ui: &mut egui::Ui, l: &mut lumen_develop::Look, pick: &mut bool) {
+    use crate::widgets::{self as w, Track};
+    let has = l.get("pt.sat") > 0.0;
+    ui.horizontal(|ui| {
+        w::dim_text(ui, "Point Color");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if w::icon_button(ui, w::Icon::Eyedropper, "Click a colour in the photo to change just that colour", *pick, None).clicked() {
+                *pick = !*pick;
+            }
+            if has {
+                let c = hue_rgb(l.get("pt.hue"));
+                let (s, v) = (l.get("pt.sat") / 100.0, l.get("pt.val") / 100.0);
+                let col = c.map(|x| ((v * (1.0 - s + s * x)).clamp(0.0, 1.0) * 255.0) as u8);
+                let (r, _) = ui.allocate_exact_size(egui::vec2(22.0, 16.0), egui::Sense::hover());
+                ui.painter().rect_filled(r, 3.0, Color32::from_rgb(col[0], col[1], col[2]));
+            }
+        });
+    });
+    if *pick {
+        w::dim_text(ui, "Click the colour to change. Esc cancels.");
+    }
+    if !has {
+        if !*pick {
+            w::dim_text(ui, "Pick a colour with the eyedropper to shift only that colour.");
+        }
+        return;
+    }
+    let base = l.get("pt.hue");
+    let hue_cols: Vec<Color32> = (0..=6)
+        .map(|i| {
+            let c = hue_rgb(base - 60.0 + 20.0 * i as f32);
+            Color32::from_rgb((c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8)
+        })
+        .collect();
+    look_slider(ui, "Hue Shift", l, "pt.dhue", -100.0..=100.0, true, Track::Gradient(&hue_cols));
+    look_slider(ui, "Sat Shift", l, "pt.dsat", -100.0..=100.0, true, Track::Gradient(w::SAT_TRACK));
+    look_slider(ui, "Lum Shift", l, "pt.dlum", -100.0..=100.0, true, Track::Plain);
+    look_slider(ui, "Range", l, "pt.range", 0.0..=100.0, false, Track::Plain).on_hover_text("How far from the picked colour the change reaches");
+}
+
 fn pick_fringe(l: &mut lumen_develop::Look, c: [f32; 3]) {
     let mx = c[0].max(c[1]).max(c[2]);
     let d = mx - c[0].min(c[1]).min(c[2]);

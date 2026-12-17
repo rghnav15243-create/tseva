@@ -1179,6 +1179,7 @@ struct Prepared<'a> {
     bw: bool,
     rgb_curves: Option<[SmallLut; 3]>,
     hsl: Option<Vec<[f32; 3]>>,
+    point: Option<look::PointColor>,
     texture: f32,
     clarity: f32,
     dehaze: f32,
@@ -1341,6 +1342,7 @@ impl<'a> Prepared<'a> {
             rgb_curves: (!(p.curve_r.is_identity() && p.curve_g.is_identity() && p.curve_b.is_identity()))
                 .then(|| [SmallLut::new(&p.curve_r), SmallLut::new(&p.curve_g), SmallLut::new(&p.curve_b)]),
             hsl: p.has_hsl().then(|| hsl_shift(p)),
+            point: look::PointColor::new(&p.look),
             texture,
             clarity,
             dehaze,
@@ -1502,6 +1504,9 @@ impl<'a> Prepared<'a> {
                 let v2 = (v * (1.0 + a[2] * 0.5 * s.sqrt())).clamp(0.0, 1.0);
                 c = hsv_to_rgb(h2, s2, v2);
             }
+        }
+        if let Some(pt) = &self.point {
+            c = pt.apply(c);
         }
         c = self.fx.grade(c);
         if self.bw {

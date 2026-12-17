@@ -6,8 +6,34 @@
 use crate::{render, Grid, Linear, Params};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Subject, People, Sky, Animals (birds and other animals).
-pub const AI_KINDS: [&str; 4] = ["Subject", "People", "Sky", "Animals"];
+/// Subject, People, Sky, Animals (birds and other animals), then the Landscape kinds (from a
+/// panoptic segmentation model; its Sky is separate from Lumen's own Sky detector).
+pub const AI_KINDS: [&str; N_KINDS] = ["Subject", "People", "Sky", "Animals", "Sky", "Water", "Vegetation", "Mountains", "Natural Ground", "Artificial Ground", "Architecture"];
+pub(crate) const N_KINDS: usize = 11;
+/// The first Landscape kind; the seven kinds follow in `lumen_ai::LANDSCAPE_KINDS` order.
+pub const LANDSCAPE_FIRST: u8 = 4;
+
+/// (RGB8 image, width, height) → one map (width, height, 0..1) per Landscape kind.
+pub type LandscapeModel = Box<dyn Fn(&[u8], u32, u32) -> Option<Vec<(usize, usize, Vec<f32>)>> + Send + Sync>;
+/// (RGB8 image, width, height, box x0 y0 x1 y1 in its pixels) → a w×h map of the object.
+pub type ObjectSegmenter = Box<dyn Fn(&[u8], u32, u32, [f32; 4]) -> Option<Vec<f32>> + Send + Sync>;
+
+static LANDSCAPE: OnceLock<LandscapeModel> = OnceLock::new();
+static OBJECTS: OnceLock<ObjectSegmenter> = OnceLock::new();
+
+/// Registers the Landscape model runner (once, at startup).
+pub fn set_landscape_model(f: LandscapeModel) {
+    let _ = LANDSCAPE.set(f);
+}
+
+/// Registers the Objects runner (SAM; once, at startup).
+pub fn set_object_segmenter(f: ObjectSegmenter) {
+    let _ = OBJECTS.set(f);
+}
+
+type ObjectCache = Mutex<std::collections::HashMap<String, Option<Arc<Grid>>>>;
+/// Objects masks made so far, by photo and box (shared by every size of a photo).
+static OBJECT_CACHE: OnceLock<ObjectCache> = OnceLock::new();
 
 /// (RGB8 image, width, height, kind 0 subject / 1 people) → maps (width, height, 0..1):
 /// one for the subject, one per person for people.
@@ -69,13 +95,90 @@ thread_local! {
     static NO_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+pub(crate) fn no_wait() -> bool {
+    NO_WAIT.with(|c| c.get())
+}
+
 /// Interactive renders on this thread skip AI masks that aren't ready yet instead of waiting
 /// (the app computes them in the background and re-renders).
 pub fn set_ai_no_wait(on: bool) {
     NO_WAIT.with(|c| c.set(on));
 }
 
+impl Person {
+    /// Brush dabs covering this one (a little bigger than its outline), for Generative
+    /// Remove. `aw`, `ah`: the photo's width and height as fractions of its long side.
+    pub fn dabs(&self, aw: f32, ah: f32) -> Vec<crate::Dab> {
+        let (w, h) = (self.map.w, self.map.h);
+        // About 40 dabs across the person.
+        let bw = ((self.bbox[2] - self.bbox[0]) * w as f32).max((self.bbox[3] - self.bbox[1]) * h as f32);
+        let step = ((bw / 40.0).round() as usize).max(1);
+        let r = step as f32 * 1.6 / w as f32 * aw;
+        let mut out = Vec::new();
+        for y in (0..h).step_by(step) {
+            for x in (0..w).step_by(step) {
+                // Anything of the person near this cell (the outline, grown a little).
+                let mut v = 0f32;
+                for yy in y.saturating_sub(step)..(y + step + 1).min(h) {
+                    for xx in x.saturating_sub(step)..(x + step + 1).min(w) {
+                        v = v.max(self.map.data[yy * w + xx]);
+                    }
+                }
+                if v > 0.3 {
+                    out.push(crate::Dab { x: (x as f32 + 0.5) / w as f32, y: (y as f32 + 0.5) / h as f32, r: r.max(0.002 * aw.max(ah)), flow: 1.0, density: 1.0, erase: false, auto: false });
+                }
+            }
+        }
+        out
+    }
+}
+
 impl Linear {
+    /// The Objects mask for a box (or click) in photo fractions: None while it's being made.
+    pub(crate) fn object_mask(&self, a: [f32; 2], b: [f32; 2]) -> Option<Arc<Grid>> {
+        let key = object_key(self, a, b);
+        let cache = OBJECT_CACHE.get_or_init(Default::default);
+        if let Some(g) = cache.lock().ok()?.get(&key) {
+            return g.clone();
+        }
+        if NO_WAIT.with(|c| c.get()) {
+            return None;
+        }
+        self.prepare_object(a, b);
+        cache.lock().ok()?.get(&key).cloned().flatten()
+    }
+
+    /// True once the Objects mask for this box is made (or can't be).
+    pub fn object_ready(&self, a: [f32; 2], b: [f32; 2]) -> bool {
+        OBJECT_CACHE.get_or_init(Default::default).lock().is_ok_and(|c| c.contains_key(&object_key(self, a, b)))
+    }
+
+    /// Makes the Objects mask for this box now (for a background thread), or reads it from disk.
+    pub fn prepare_object(&self, a: [f32; 2], b: [f32; 2]) {
+        let key = object_key(self, a, b);
+        let cache = OBJECT_CACHE.get_or_init(Default::default);
+        if cache.lock().is_ok_and(|c| c.contains_key(&key)) {
+            return;
+        }
+        let path = crate::ai_file(self, &format!("obj-{key}"));
+        let g = match path.as_ref().and_then(|p| read_maps(p)) {
+            Some((g, _)) => Some(g),
+            None => {
+                let (rgb, w, h) = display(self, 1024);
+                let bx = [a[0] * w as f32, a[1] * h as f32, b[0] * w as f32, b[1] * h as f32];
+                let g = OBJECTS.get().and_then(|f| f(&rgb, w as u32, h as u32, bx)).map(|v| Grid { w, h, data: v });
+                let g = g.map(|g| if g.data.iter().any(|v| *v > 0.05) { self.refined(&g) } else { g });
+                if let (Some(g), Some(p)) = (&g, &path) {
+                    write_maps(p, g, &[]);
+                }
+                g
+            }
+        };
+        if let Ok(mut c) = cache.lock() {
+            c.insert(key, g.map(Arc::new));
+        }
+    }
+
     /// The AI mask `kind` for this image (computed on first use; None if it can't be made).
     pub(crate) fn ai_mask(&self, kind: u8) -> Option<&Grid> {
         let cell = self.ai.get(kind as usize)?;
@@ -99,6 +202,9 @@ impl Linear {
 
     /// Reuses AI masks made on another size of the same photo (masks are 0..1 maps).
     pub fn copy_ai_masks(&self, from: &Linear) {
+        if let (None, Some(g)) = (self.depth.get(), from.depth.get()) {
+            let _ = self.depth.set(g.clone());
+        }
         for (mine, theirs) in self.extra.found.iter().zip(&from.extra.found) {
             if let (None, Some(p)) = (mine.get(), theirs.get()) {
                 let _ = mine.set(p.clone());
@@ -200,7 +306,7 @@ impl Linear {
     }
 
     /// A coarse mask with its edges snapped to the photo.
-    fn refined(&self, coarse: &Grid) -> Grid {
+    pub(crate) fn refined(&self, coarse: &Grid) -> Grid {
         let (guide, gw, gh) = self.extra.guide.get_or_init(|| display(self, 1024));
         refine(coarse, guide, *gw, *gh)
     }
@@ -217,7 +323,7 @@ fn make_saved(img: &Linear, kind: u8) -> Option<Grid> {
     }
     let g = make(img, kind)?;
     if let Some(p) = path {
-        let extra: Vec<&Grid> = img.extra.found[kind as usize].get().map(|v| v.iter().map(|q| &q.map).collect()).unwrap_or_default();
+        let extra: Vec<&Grid> = img.extra.found.get(kind as usize).and_then(|f| f.get()).map(|v| v.iter().map(|q| &q.map).collect()).unwrap_or_default();
         write_maps(&p, &g, &extra);
     }
     Some(g)
@@ -225,7 +331,7 @@ fn make_saved(img: &Linear, kind: u8) -> Option<Grid> {
 
 /// File: "LUMAI1", then maps (the mask, then one per person) as width, height (u32) and
 /// 8-bit values.
-fn write_maps(path: &std::path::Path, g: &Grid, extra: &[&Grid]) {
+pub(crate) fn write_maps(path: &std::path::Path, g: &Grid, extra: &[&Grid]) {
     let mut b = b"LUMAI1".to_vec();
     for m in std::iter::once(g).chain(extra.iter().copied()) {
         b.extend_from_slice(&(m.w as u32).to_le_bytes());
@@ -241,7 +347,7 @@ fn write_maps(path: &std::path::Path, g: &Grid, extra: &[&Grid]) {
     }
 }
 
-fn read_maps(path: &std::path::Path) -> Option<(Grid, Vec<Grid>)> {
+pub(crate) fn read_maps(path: &std::path::Path) -> Option<(Grid, Vec<Grid>)> {
     let b = std::fs::read(path).ok()?;
     let mut rest = b.strip_prefix(b"LUMAI1")?;
     let mut maps = Vec::new();
@@ -257,7 +363,34 @@ fn read_maps(path: &std::path::Path) -> Option<(Grid, Vec<Grid>)> {
     Some((first, it.collect()))
 }
 
+/// The Landscape kinds: one model run finds them all; each is refined and saved, and the one
+/// asked for returned.
+fn make_landscape(img: &Linear, kind: u8) -> Option<Grid> {
+    let (rgb, w, h) = display(img, 768);
+    let maps = LANDSCAPE.get()?(&rgb, w as u32, h as u32)?;
+    let mut mine = None;
+    for (i, (gw, gh, v)) in maps.into_iter().enumerate() {
+        let k = LANDSCAPE_FIRST as usize + i;
+        let coarse = Grid { w: gw, h: gh, data: v };
+        let g = if coarse.data.iter().all(|v| *v < 0.05) { coarse } else { img.refined(&coarse) };
+        if k == kind as usize {
+            mine = Some(g);
+            continue;
+        }
+        if let Some(p) = crate::ai_mask_path(img, k as u8) {
+            write_maps(&p, &g, &[]);
+        }
+        if let Some(cell) = img.ai.get(k) {
+            let _ = cell.set(Some(g));
+        }
+    }
+    mine
+}
+
 fn make(img: &Linear, kind: u8) -> Option<Grid> {
+    if kind >= LANDSCAPE_FIRST {
+        return make_landscape(img, kind);
+    }
     // Animals are outlined by SAM, which works on a bigger picture.
     let (rgb, w, h) = display(img, if kind == 3 { 768 } else { 512 });
     let coarse = match kind {
@@ -310,7 +443,7 @@ fn person(map: Grid) -> Person {
 }
 
 /// The photo as the camera shows it (default settings), long side at most `long`, RGB8.
-fn display(img: &Linear, long: usize) -> (Vec<u8>, usize, usize) {
+pub(crate) fn display(img: &Linear, long: usize) -> (Vec<u8>, usize, usize) {
     let (sw, sh) = (img.width as usize, img.height as usize);
     let k = sw.max(sh).div_ceil(long).max(1);
     let (w, h) = (sw / k, sh / k);
@@ -484,3 +617,12 @@ fn sky(rgb: &[u8], w: usize, h: usize) -> Option<Grid> {
     }
     Some(Grid { w, h, data })
 }
+
+/// Cache key for an Objects mask: the photo's file and the box.
+fn object_key(img: &Linear, a: [f32; 2], b: [f32; 2]) -> String {
+    let file = img.source.as_ref().and_then(|p| crate::file_key(p)).unwrap_or_else(|| format!("mem{:x}", img as *const _ as usize));
+    let q = |v: f32| (v * 10000.0).round() as i32;
+    format!("{file}-{}-{}-{}-{}", q(a[0]), q(a[1]), q(b[0]), q(b[1]))
+}
+
+pub(crate) use {read_maps as read_grid_file, write_maps as write_grid_file};

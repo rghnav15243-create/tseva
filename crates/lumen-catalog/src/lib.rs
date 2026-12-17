@@ -117,6 +117,8 @@ pub struct Catalog {
     /// Goes up whenever a photo's edit is stored, so the app knows when its cached
     /// "edited" set is stale (no query per frame).
     edit_gen: std::cell::Cell<u64>,
+    /// "Include Subfolders": a folder shows (and reads) the photos of its subfolders too.
+    subfolders: std::cell::Cell<bool>,
 }
 
 /// The catalog's layout version (PRAGMA user_version). Older catalogs are brought up to
@@ -276,16 +278,43 @@ pub fn file_stamp(path: &Path) -> std::io::Result<(u64, i64)> {
     Ok((md.len(), mtime))
 }
 
-/// RAW files directly inside `folder` (not recursive), sorted by name.
-pub fn list_raw_files(folder: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let mut files: Vec<PathBuf> = std::fs::read_dir(folder)?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_file())
-        .filter(|p| p.extension().and_then(|e| e.to_str()).is_some_and(lumen_raw::is_raw_extension))
-        .collect();
+/// Photos (RAW, JPEG, PNG, TIFF, HEIC) directly inside `folder` (not recursive), sorted by
+/// name. A JPEG/HEIC with a RAW of the same name beside it counts as part of that RAW.
+pub fn list_photo_files(folder: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let files = std::fs::read_dir(folder)?.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_file());
+    let mut files = lumen_raw::photo_files(files);
     files.sort();
     Ok(files)
 }
+
+/// Older name of [`list_photo_files`].
+pub fn list_raw_files(folder: &Path) -> std::io::Result<Vec<PathBuf>> {
+    list_photo_files(folder)
+}
+
+/// Photos in `folder` and its subfolders, up to `depth` levels down (hidden folders
+/// skipped), folder by folder in name order. Only `folder` itself must be readable.
+pub fn list_photo_files_deep(folder: &Path, depth: u32) -> std::io::Result<Vec<PathBuf>> {
+    let mut out = list_photo_files(folder)?;
+    if depth > 0 {
+        let mut subs: Vec<PathBuf> = std::fs::read_dir(folder)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir() && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')))
+            .collect();
+        subs.sort();
+        for d in subs {
+            if let Ok(mut v) = list_photo_files_deep(&d, depth - 1) {
+                out.append(&mut v);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// How deep "Include Subfolders" looks.
+pub const SUBFOLDER_DEPTH: u32 = 8;
+const SUBFOLDERS_KEY: &str = "include_subfolders";
 
 impl Catalog {
     pub fn open(path: &Path) -> Result<Self, DbError> {
@@ -325,13 +354,43 @@ impl Catalog {
         if v < SCHEMA_VERSION {
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
-        Ok(Self { conn, edit_gen: Default::default() })
+        let c = Self { conn, edit_gen: Default::default(), subfolders: Default::default() };
+        c.subfolders.set(c.setting(SUBFOLDERS_KEY)?.as_deref() == Some("1"));
+        Ok(c)
     }
 
     pub fn open_in_memory() -> Result<Self, DbError> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
-        Ok(Self { conn, edit_gen: Default::default() })
+        let c = Self { conn, edit_gen: Default::default(), subfolders: Default::default() };
+        c.subfolders.set(c.setting(SUBFOLDERS_KEY)?.as_deref() == Some("1"));
+        Ok(c)
+    }
+
+    /// Whether a folder includes its subfolders' photos (remembered in the catalog).
+    pub fn include_subfolders(&self) -> bool {
+        self.subfolders.get()
+    }
+
+    pub fn set_include_subfolders(&self, on: bool) -> Result<(), DbError> {
+        self.subfolders.set(on);
+        self.set_setting(SUBFOLDERS_KEY, if on { "1" } else { "0" })
+    }
+
+    /// SQL condition on column `col` for "in this folder" (with its subfolders when they are
+    /// included), using parameters ?1 and ?2, and those two values.
+    fn folder_scope(&self, folder: &Path, col: &str) -> (String, [String; 2]) {
+        let key = path_key(folder);
+        let mut prefix = key.clone();
+        if !prefix.ends_with(['\\', '/']) {
+            prefix.push(std::path::MAIN_SEPARATOR);
+        }
+        let cond = if self.subfolders.get() {
+            format!("({col} = ?1 OR substr({col}, 1, length(?2)) = ?2)")
+        } else {
+            format!("({col} = ?1 AND ?2 = ?2)")
+        };
+        (cond, [key, prefix])
     }
 
     /// Changes whenever any photo's edit is stored.
@@ -347,13 +406,25 @@ impl Catalog {
         folder: &Path,
         progress: &(dyn Fn(usize, usize) + Sync),
     ) -> Result<ImportReport, ImportError> {
-        let folder_key = path_key(folder);
-        let files = list_raw_files(folder).map_err(ImportError::Io)?;
+        self.import_folder_with(folder, self.subfolders.get(), progress)
+    }
+
+    /// [`Catalog::import_folder`], with or without the subfolders whatever the setting.
+    pub fn import_folder_with(
+        &mut self,
+        folder: &Path,
+        subfolders: bool,
+        progress: &(dyn Fn(usize, usize) + Sync),
+    ) -> Result<ImportReport, ImportError> {
+        let files = if subfolders { list_photo_files_deep(folder, SUBFOLDER_DEPTH) } else { list_photo_files(folder) }.map_err(ImportError::Io)?;
 
         let mut known: HashMap<String, (i64, u64, i64)> = HashMap::new();
         {
-            let mut st = self.conn.prepare("SELECT path, id, file_size, mtime FROM images WHERE folder = ?1")?;
-            let rows = st.query_map([&folder_key], |r| {
+            let saved = self.subfolders.replace(subfolders);
+            let (cond, args) = self.folder_scope(folder, "folder");
+            self.subfolders.set(saved);
+            let mut st = self.conn.prepare(&format!("SELECT path, id, file_size, mtime FROM images WHERE {cond}"))?;
+            let rows = st.query_map(args, |r| {
                 Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get::<_, i64>(2)? as u64, r.get(3)?)))
             })?;
             for row in rows {
@@ -421,6 +492,8 @@ impl Catalog {
                 match res {
                     Ok(info) => {
                         let key = path_key(path);
+                        // Each photo belongs to the folder it is in (a subfolder's own).
+                        let folder_key = path.parent().map_or_else(|| path_key(folder), path_key);
                         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                         let camera = format!("{} {}", info.make, info.model).trim().to_string();
                         upsert.execute(params![
@@ -519,7 +592,8 @@ impl Catalog {
 
     /// The folder's photos in capture order, each followed by its virtual copies.
     pub fn images_in_folder(&self, folder: &Path) -> Result<Vec<ImageRecord>, DbError> {
-        self.images_where("folder = ?1", [path_key(folder)])
+        let (cond, args) = self.folder_scope(folder, "folder");
+        self.images_where(&cond, args)
     }
 
     /// Photos matching `cond` (on `images`), in capture order, each followed by its
@@ -617,14 +691,15 @@ impl Catalog {
     /// Stored measurements for a folder's photos. With with_ai, only results that
     /// include the AI checks count; otherwise results with or without them do.
     pub fn analyses_in_folder(&self, folder: &Path, with_ai: bool) -> Result<HashMap<i64, Analysis>, DbError> {
-        let mut st = self.conn.prepare(
+        let (cond, [key, prefix]) = self.folder_scope(folder, "i.folder");
+        let mut st = self.conn.prepare(&format!(
             "SELECT a.image_id, a.sharpness, a.detail, a.mean_luma, a.clip_hi, a.clip_lo, a.dhash, a.look,
                     a.version, a.faces, a.eyes_closed, a.smiling, a.subject_sharp, a.subject
              FROM analysis a JOIN images i ON i.id = a.image_id
-             WHERE i.folder = ?1 AND a.version >= ?2 AND a.version <= ?3",
-        )?;
+             WHERE {cond} AND a.version >= ?3 AND a.version <= ?4"
+        ))?;
         let min = if with_ai { ANALYSIS_VERSION } else { ANALYSIS_VERSION_NO_AI };
-        let rows = st.query_map(params![path_key(folder), min, ANALYSIS_VERSION], |r| {
+        let rows = st.query_map(params![key, prefix, min, ANALYSIS_VERSION], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 Analysis {
@@ -698,15 +773,14 @@ impl Catalog {
 
     /// (image id, develop settings) for every edited photo in a folder.
     pub fn edits_in_folder(&self, folder: &Path) -> Result<Vec<(i64, String)>, DbError> {
-        let mut st = self.conn.prepare(
-            "SELECT e.image_id, e.params FROM edits e JOIN images i ON i.id = e.image_id WHERE i.folder = ?1",
-        )?;
-        let rows = st.query_map([path_key(folder)], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let (cond, args) = self.folder_scope(folder, "i.folder");
+        let mut st = self.conn.prepare(&format!("SELECT e.image_id, e.params FROM edits e JOIN images i ON i.id = e.image_id WHERE {cond}"))?;
+        let rows = st.query_map(args.clone(), |r| Ok((r.get(0)?, r.get(1)?)))?;
         let mut out: Vec<(i64, String)> = rows.collect::<Result<_, _>>()?;
-        let mut st = self.conn.prepare(
-            "SELECT -c.id, c.params FROM copies c JOIN images i ON i.id = c.master WHERE i.folder = ?1 AND c.params != ''",
-        )?;
-        for row in st.query_map([path_key(folder)], |r| Ok((r.get(0)?, r.get(1)?)))? {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT -c.id, c.params FROM copies c JOIN images i ON i.id = c.master WHERE {cond} AND c.params != ''"
+        ))?;
+        for row in st.query_map(args, |r| Ok((r.get(0)?, r.get(1)?)))? {
             out.push(row?);
         }
         Ok(out)
@@ -739,6 +813,38 @@ mod tests {
         c.set_setting("x", "1").unwrap();
         c.set_setting("x", "2").unwrap();
         assert_eq!(c.setting("x").unwrap().as_deref(), Some("2"));
+    }
+
+    /// JPEGs import like RAWs; with Include Subfolders a folder takes in its subfolders'
+    /// photos (each kept under its own folder), without it only its own.
+    #[test]
+    fn subfolders_and_jpegs() {
+        let root = std::env::temp_dir().join(format!("lumen-sub-{}", std::process::id()));
+        let sub = root.join("day2");
+        std::fs::create_dir_all(&sub).unwrap();
+        let px = image::RgbImage::from_pixel(8, 8, image::Rgb([200, 100, 50]));
+        for p in [root.join("a.jpg"), sub.join("b.jpg"), sub.join("c.png")] {
+            px.save(&p).unwrap();
+        }
+        std::fs::write(root.join("notes.txt"), "x").unwrap();
+        let mut c = Catalog::open_in_memory().unwrap();
+        let r = c.import_folder(&root, &|_, _| {}).unwrap();
+        assert_eq!((r.added, r.failed.len()), (1, 0));
+        c.set_include_subfolders(true).unwrap();
+        assert!(c.include_subfolders());
+        let r = c.import_folder(&root, &|_, _| {}).unwrap();
+        assert_eq!((r.added, r.unchanged), (2, 1));
+        assert_eq!(c.images_in_folder(&root).unwrap().len(), 3);
+        assert_eq!(c.images_in_folder(&sub).unwrap().len(), 2);
+        let folders: Vec<PathBuf> = c.folders().unwrap().into_iter().map(|f| f.0).collect();
+        assert!(folders.contains(&sub) && folders.contains(&root));
+        c.set_include_subfolders(false).unwrap();
+        assert_eq!(c.images_in_folder(&root).unwrap().len(), 1);
+        // Reading the folder alone again doesn't drop the subfolder's photos.
+        let r = c.import_folder(&root, &|_, _| {}).unwrap();
+        assert_eq!(r.removed, 0);
+        assert_eq!(c.images_in_folder(&sub).unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Imports $LUMEN_SAMPLES twice; ratings survive a re-import.

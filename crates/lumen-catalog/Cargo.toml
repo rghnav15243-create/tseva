@@ -9,3 +9,6 @@ description = "SQLite photo catalog for Lumen"
 lumen-raw = { path = "../lumen-raw" }
 lumen-cull = { path = "../lumen-cull" }
 rusqlite = { version = "0.44", features = ["bundled"] }
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }

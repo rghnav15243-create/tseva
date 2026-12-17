@@ -1,4 +1,9 @@
-//! Safe Rust API over LibRaw, through Lumen's own C shim.
+//! Safe Rust API over LibRaw, through Lumen's own C shim. JPEG, PNG, TIFF and HEIC files
+//! open through the same [`RawFile`] (see `bitmap`), so the rest of Lumen treats every
+//! photo alike.
+
+mod bitmap;
+pub use bitmap::HEIC_HELP;
 
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use std::fmt;
@@ -95,6 +100,10 @@ pub fn libraw_version() -> String {
 pub enum Error {
     Io(std::io::Error),
     LibRaw { code: i32, message: String },
+    /// A JPEG/PNG/TIFF/HEIC that could not be decoded.
+    Decode(String),
+    /// The system can't decode this kind of file (HEIC without the Windows extension).
+    Unsupported(String),
 }
 
 impl fmt::Display for Error {
@@ -102,6 +111,8 @@ impl fmt::Display for Error {
         match self {
             Error::Io(e) => write!(f, "I/O error: {e}"),
             Error::LibRaw { code, message } => write!(f, "LibRaw error {code}: {message}"),
+            Error::Decode(m) => write!(f, "cannot decode: {m}"),
+            Error::Unsupported(m) => f.write_str(m),
         }
     }
 }
@@ -242,6 +253,8 @@ pub struct RawFile {
     handle: *mut c_void,
     // When opened from memory, LibRaw reads from this buffer, so it must outlive the handle.
     _buf: Option<Box<[u8]>>,
+    /// Set for JPEG/PNG/TIFF/HEIC files (then `handle` is null).
+    bitmap: Option<Box<bitmap::Bitmap>>,
 }
 
 unsafe impl Send for RawFile {}
@@ -257,6 +270,10 @@ impl RawFile {
                 format!("{} not found", path.display()),
             )));
         }
+        if let Some(kind) = path.extension().and_then(|e| e.to_str()).and_then(bitmap::Kind::of) {
+            let b = bitmap::Bitmap::open(path, kind)?;
+            return Ok(Self { handle: std::ptr::null_mut(), _buf: None, bitmap: Some(Box::new(b)) });
+        }
         #[cfg(windows)]
         let encoded: Vec<u16> = {
             use std::os::windows::ffi::OsStrExt;
@@ -269,17 +286,34 @@ impl RawFile {
         };
         let mut handle = std::ptr::null_mut();
         check(unsafe { lumen_raw_open_path(encoded.as_ptr() as *const c_void, &mut handle) })?;
-        Ok(Self { handle, _buf: None })
+        Ok(Self { handle, _buf: None, bitmap: None })
     }
 
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, Error> {
         let buf = bytes.into_boxed_slice();
         let mut handle = std::ptr::null_mut();
         check(unsafe { lumen_raw_open_buffer(buf.as_ptr(), buf.len(), &mut handle) })?;
-        Ok(Self { handle, _buf: Some(buf) })
+        Ok(Self { handle, _buf: Some(buf), bitmap: None })
+    }
+
+    /// True for JPEG/PNG/TIFF/HEIC files (no RAW data, no camera white balance).
+    pub fn is_bitmap(&self) -> bool {
+        self.bitmap.is_some()
+    }
+
+    /// For JPEG/PNG/TIFF/HEIC files: the pixels in linear-light sRGB (0..1, interleaved RGB),
+    /// turned upright; `half` = half size. Errors for RAWs (use [`RawFile::develop`]).
+    pub fn bitmap_linear(&self, half: bool) -> Result<(u32, u32, Vec<f32>), Error> {
+        match &self.bitmap {
+            Some(b) => b.linear(half),
+            None => Err(Error::Decode("not a bitmap file".into())),
+        }
     }
 
     pub fn info(&self) -> RawInfo {
+        if let Some(b) = &self.bitmap {
+            return b.info.clone();
+        }
         let mut i: FfiInfo = unsafe { std::mem::zeroed() };
         unsafe { lumen_raw_info(self.handle, &mut i) };
         RawInfo {
@@ -303,6 +337,9 @@ impl RawFile {
 
     /// Artist and GPS position.
     pub fn meta(&self) -> RawMeta {
+        if let Some(b) = &self.bitmap {
+            return b.meta.clone();
+        }
         let mut m: FfiMeta = unsafe { std::mem::zeroed() };
         unsafe { lumen_raw_meta(self.handle, &mut m) };
         RawMeta { artist: cstr_field(&m.artist), datetime: cstr_field(&m.datetime), gps: (m.has_gps != 0).then_some((m.lat, m.lon, m.alt)) }
@@ -312,6 +349,9 @@ impl RawFile {
     /// in `info().flip` is applied). Sony gives one point; Canon gives its AF areas, those
     /// in focus marked. Empty when the file doesn't say.
     pub fn focus_areas(&self) -> Vec<FocusArea> {
+        if self.bitmap.is_some() {
+            return Vec::new();
+        }
         let mut sony = [0u16; 4];
         let mut data: *const u8 = std::ptr::null();
         let (mut tag, mut order) = (0u32, 0i16);
@@ -330,6 +370,10 @@ impl RawFile {
 
     /// All embedded previews LibRaw found in the file.
     pub fn thumbnails(&self) -> Vec<ThumbEntry> {
+        if let Some(b) = &self.bitmap {
+            let jpeg = b.kind == bitmap::Kind::Jpeg;
+            return vec![ThumbEntry { format: if jpeg { 4 } else { 0 }, width: b.info.width, height: b.info.height, bytes: 0 }];
+        }
         const CAP: usize = 8;
         let (mut f, mut w, mut h, mut l) = ([0; CAP], [0; CAP], [0; CAP], [0; CAP]);
         let n = unsafe {
@@ -342,6 +386,9 @@ impl RawFile {
 
     /// Largest embedded preview. Fast: no RAW decoding.
     pub fn preview(&mut self) -> Result<Preview, Error> {
+        if let Some(b) = &self.bitmap {
+            return b.preview();
+        }
         let mut img: FfiImage = unsafe { std::mem::zeroed() };
         check(unsafe { lumen_raw_preview(self.handle, &mut img) })?;
         Ok(to_preview(OwnedImage(img)))
@@ -349,6 +396,9 @@ impl RawFile {
 
     /// A specific embedded preview, by index in [`RawFile::thumbnails`].
     pub fn preview_at(&mut self, index: usize) -> Result<Preview, Error> {
+        if self.bitmap.is_some() {
+            return self.preview();
+        }
         let mut img: FfiImage = unsafe { std::mem::zeroed() };
         check(unsafe { lumen_raw_preview_index(self.handle, index as c_int, &mut img) })?;
         Ok(to_preview(OwnedImage(img)))
@@ -357,6 +407,9 @@ impl RawFile {
     /// Cheapest preview that is still at least `min_width` wide (falls back to the largest).
     /// Used for grid thumbnails: the ~1620x1080 preview decodes ~20x faster than full size.
     pub fn preview_for_width(&mut self, min_width: u32) -> Result<Preview, Error> {
+        if self.bitmap.is_some() {
+            return self.preview();
+        }
         let thumbs = self.thumbnails();
         let pick = thumbs
             .iter()
@@ -372,6 +425,13 @@ impl RawFile {
 
     /// Full RAW decode + demosaic to 16-bit RGB.
     pub fn develop(&mut self, opts: &DevelopOptions) -> Result<Image16, Error> {
+        if let Some(b) = &self.bitmap {
+            // Always sRGB primaries (the file's own colour profile is not read).
+            let (width, height, lin) = b.linear(opts.half_size)?;
+            let enc = |v: f32| if opts.linear { v.clamp(0.0, 1.0) } else { bitmap::linear_to_srgb(v) };
+            let data = lin.iter().map(|&v| (enc(v) * 65535.0 + 0.5) as u16).collect();
+            return Ok(Image16 { width, height, data });
+        }
         let ffi_opts = FfiDevelopOpts {
             half_size: opts.half_size as c_int,
             linear: opts.linear as c_int,
@@ -397,7 +457,9 @@ impl RawFile {
 
 impl Drop for RawFile {
     fn drop(&mut self) {
-        unsafe { lumen_raw_close(self.handle) };
+        if !self.handle.is_null() {
+            unsafe { lumen_raw_close(self.handle) };
+        }
     }
 }
 
@@ -432,6 +494,27 @@ pub fn is_raw_extension(ext: &str) -> bool {
     matches!(ext.to_ascii_lowercase().as_str(), "arw" | "cr3" | "cr2" | "dng" | "nef" | "raf")
 }
 
+/// Non-RAW photo formats Lumen opens: JPEG, PNG, TIFF, HEIC/HEIF.
+pub fn is_image_extension(ext: &str) -> bool {
+    bitmap::Kind::of(ext).is_some()
+}
+
+/// Every file extension Lumen lists as a photo (RAW or not).
+pub fn is_photo_extension(ext: &str) -> bool {
+    is_raw_extension(ext) || is_image_extension(ext)
+}
+
+/// The photos in `files`, leaving out a JPEG/HEIC that has a RAW of the same name next
+/// to it (a RAW+JPEG pair counts once, as the RAW, like Lightroom's default).
+pub fn photo_files(files: impl IntoIterator<Item = std::path::PathBuf>) -> Vec<std::path::PathBuf> {
+    let ext = |p: &Path| p.extension().and_then(|e| e.to_str()).map(str::to_string).unwrap_or_default();
+    let all: Vec<std::path::PathBuf> = files.into_iter().filter(|p| is_photo_extension(&ext(p))).collect();
+    let raws: std::collections::HashSet<std::path::PathBuf> =
+        all.iter().filter(|p| is_raw_extension(&ext(p))).map(|p| p.with_extension("").to_path_buf()).collect();
+    let sidecar = |p: &Path| matches!(bitmap::Kind::of(&ext(p)), Some(bitmap::Kind::Jpeg | bitmap::Kind::Heif));
+    all.into_iter().filter(|p| !(sidecar(p) && raws.contains(&p.with_extension("")))).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -439,6 +522,76 @@ mod tests {
     #[test]
     fn version_is_available() {
         assert!(libraw_version().starts_with("0."));
+    }
+
+    /// A big-endian EXIF block: Make, Orientation 6, ISO 800, a capture date.
+    fn test_exif() -> Vec<u8> {
+        let mut b: Vec<u8> = b"MM\0\x2a\0\0\0\x08".to_vec();
+        let ent = |b: &mut Vec<u8>, tag: u16, typ: u16, n: u32, val: u32| {
+            b.extend(tag.to_be_bytes());
+            b.extend(typ.to_be_bytes());
+            b.extend(n.to_be_bytes());
+            b.extend(val.to_be_bytes());
+        };
+        // IFD0 at 8: 3 entries (2 + 3*12 + 4 = 42 bytes) → data from 50.
+        let make_at = 50u32;
+        let exif_at = make_at + 8;
+        b.extend(3u16.to_be_bytes());
+        ent(&mut b, 0x010F, 2, 6, make_at);
+        ent(&mut b, 0x0112, 3, 1, 6 << 16);
+        ent(&mut b, 0x8769, 4, 1, exif_at);
+        b.extend(0u32.to_be_bytes());
+        b.extend(b"Canon\0\0\0");
+        // Exif IFD: 2 entries (2 + 24 + 4 = 30) → date at exif_at + 30.
+        b.extend(2u16.to_be_bytes());
+        ent(&mut b, 0x8827, 3, 1, 800 << 16);
+        ent(&mut b, 0x9003, 2, 20, exif_at + 30);
+        b.extend(0u32.to_be_bytes());
+        b.extend(b"2024:06:01 12:30:00\0");
+        b
+    }
+
+    /// JPEGs open like RAWs: EXIF metadata, the file as its preview, linear decode upright.
+    #[test]
+    fn jpeg_decode_path() {
+        use image::ImageEncoder;
+        let dir = std::env::temp_dir().join(format!("lumen-jpeg-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.jpg");
+        // 64x32, flat mid grey (sRGB 128).
+        let px = vec![128u8; 64 * 32 * 3];
+        let mut out = Vec::new();
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 100);
+        enc.set_exif_metadata(test_exif()).unwrap();
+        enc.write_image(&px, 64, 32, image::ExtendedColorType::Rgb8).unwrap();
+        std::fs::write(&path, &out).unwrap();
+
+        assert!(is_photo_extension("JPG") && !is_raw_extension("jpg") && is_image_extension("heic"));
+        let mut f = RawFile::open(&path).unwrap();
+        assert!(f.is_bitmap());
+        let i = f.info();
+        assert_eq!((i.width, i.height, i.flip), (64, 32, 6));
+        assert_eq!(i.make, "Canon");
+        assert_eq!(i.iso, 800.0);
+        assert!(i.timestamp > 1_700_000_000);
+        assert_eq!(f.meta().datetime, "2024:06:01 12:30:00");
+        assert!(matches!(f.preview().unwrap(), Preview::Jpeg(_)));
+        // Upright (turned 90°), linear: sRGB 128 ≈ 0.216.
+        let (w, h, lin) = f.bitmap_linear(false).unwrap();
+        assert_eq!((w, h), (32, 64));
+        assert_eq!(lin.len(), 32 * 64 * 3);
+        let mean = lin.iter().sum::<f32>() / lin.len() as f32;
+        assert!((mean - 0.216).abs() < 0.01, "{mean}");
+        let (w, h, _) = f.bitmap_linear(true).unwrap();
+        assert_eq!((w, h), (16, 32));
+        let img = f.develop(&DevelopOptions { half_size: true, linear: true, ..Default::default() }).unwrap();
+        assert_eq!(img.data.len(), (img.width * img.height * 3) as usize);
+
+        // A JPEG next to a RAW of the same name is its sidecar; a lone one is a photo.
+        let files = photo_files(["a.ARW", "a.JPG", "b.jpg", "c.png", "a.tif", "x.txt"].map(std::path::PathBuf::from));
+        let names: Vec<String> = files.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["a.ARW", "b.jpg", "c.png", "a.tif"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

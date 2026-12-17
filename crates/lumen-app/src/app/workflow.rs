@@ -17,19 +17,91 @@ pub(super) struct Preset {
     pub params: Params,
     /// Where a preset of yours is saved (None for Lumen's own).
     pub file: Option<PathBuf>,
+    /// The ISO of the photo the settings were saved from (0 = unknown).
+    pub iso: f32,
+    /// ISO-adaptive presets: the settings at two or more ISOs, blended for each photo by
+    /// its ISO on a log scale (Lightroom's ISO adaptive presets). Empty for plain presets.
+    pub versions: Vec<(f32, Params)>,
 }
 
 impl Preset {
-    /// `base` with this preset's settings on top.
-    pub fn apply(&self, base: &Params) -> Params {
+    pub fn adaptive(&self) -> bool {
+        self.versions.len() >= 2
+    }
+
+    /// The preset's settings for a photo shot at `iso` (0 = unknown).
+    pub fn settings_at(&self, iso: f32) -> Params {
+        match self.adaptive() && iso > 0.0 {
+            true => lumen_develop::params_for_iso(&self.versions, iso).unwrap_or_else(|| self.params.clone()),
+            false => self.params.clone(),
+        }
+    }
+
+    /// `base` with this preset's settings for a photo at `iso` on top.
+    pub fn apply_iso(&self, base: &Params, iso: f32) -> Params {
+        let from = self.settings_at(iso);
         let mut p = base.clone();
         for (g, on) in self.groups.iter().enumerate() {
             if *on {
-                copy_group(g, &self.params, &mut p);
+                copy_group(g, &from, &mut p);
             }
         }
         p
     }
+
+    /// The preset as the text of a .lumenpreset file: name, groups, settings, then the
+    /// source ISO and the ISO versions (older Lumen versions read the first three lines).
+    pub fn to_file_text(&self) -> String {
+        let gs: Vec<&str> = GROUPS.iter().zip(&self.groups).filter(|(_, on)| **on).map(|(n, _)| *n).collect();
+        let mut t = format!("{}\ngroups={}\n{}\n", self.name.replace('\n', " "), gs.join("|"), self.params.to_text());
+        if self.iso > 0.0 {
+            t += &format!("source_iso={}\n", self.iso);
+        }
+        for (iso, p) in &self.versions {
+            t += &format!("iso={iso}\t{}\n", p.to_text());
+        }
+        t
+    }
+
+    pub fn from_file_text(text: &str, file: Option<PathBuf>) -> Option<Preset> {
+        let mut lines = text.lines();
+        let name = lines.next()?.trim().trim_start_matches('\u{feff}').to_string();
+        let groups_line = lines.next()?.strip_prefix("groups=")?.to_string();
+        let params = Params::from_text(lines.next().unwrap_or(""));
+        let names: Vec<&str> = groups_line.split('|').collect();
+        let groups = std::array::from_fn(|g| names.contains(&GROUPS[g]));
+        let (mut iso, mut versions) = (0.0, Vec::new());
+        for l in lines {
+            if let Some(v) = l.strip_prefix("source_iso=") {
+                iso = v.trim().parse().unwrap_or(0.0);
+            } else if let Some((i, p)) = l.strip_prefix("iso=").and_then(|r| r.split_once('\t')) {
+                if let Ok(i) = i.trim().parse::<f32>() {
+                    versions.push((i, Params::from_text(p)));
+                }
+            }
+        }
+        versions.sort_by(|a: &(f32, Params), b| a.0.total_cmp(&b.0));
+        (!name.is_empty()).then_some(Preset { name, folder: "My Presets", groups, params, file, iso, versions })
+    }
+}
+
+/// The groups a list of setting names (as in `Params::to_text`) belong to.
+fn groups_of_keys(keys: &[String]) -> [bool; GROUPS.len()] {
+    let mut out = [false; GROUPS.len()];
+    for k in keys {
+        let text = if k.starts_with("curve") { format!("{k}=0:0.1,1:1") } else { format!("{k}={}", lumen_develop::Look::default_of(k) + 1.0) };
+        for (o, t) in out.iter_mut().zip(touched_groups(&Params::from_text(&text))) {
+            *o |= t;
+        }
+    }
+    out
+}
+
+/// A file name for a preset (no characters Windows refuses).
+fn safe_name(name: &str) -> String {
+    let s: String = name.chars().map(|c| if c.is_alphanumeric() || " -_&".contains(c) { c } else { '_' }).collect();
+    let s = s.trim().to_string();
+    if s.is_empty() { "Preset".into() } else { s }
 }
 
 /// Lumen's own presets. Each only touches the settings it sets.
@@ -54,7 +126,7 @@ fn builtin() -> Vec<Preset> {
     LIST.iter()
         .map(|(folder, name, text)| {
             let params = Params::from_text(text);
-            Preset { name: (*name).into(), folder, groups: touched_groups(&params), params, file: None }
+            Preset { name: (*name).into(), folder, groups: touched_groups(&params), params, file: None, iso: 0.0, versions: Vec::new() }
         })
         .collect()
 }
@@ -82,29 +154,63 @@ fn load_user(data_dir: &Path) -> Vec<Preset> {
         .flatten()
         .flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x == PRESET_EXT))
-        .filter_map(|e| {
-            let text = std::fs::read_to_string(e.path()).ok()?;
-            let mut lines = text.lines();
-            let name = lines.next()?.trim().to_string();
-            let groups_line = lines.next()?.strip_prefix("groups=")?.to_string();
-            let params = Params::from_text(lines.next().unwrap_or(""));
-            let names: Vec<&str> = groups_line.split('|').collect();
-            let groups = std::array::from_fn(|g| names.contains(&GROUPS[g]));
-            Some(Preset { name, folder: "My Presets", groups, params, file: Some(e.path()) })
-        })
+        .filter_map(|e| Preset::from_file_text(&std::fs::read_to_string(e.path()).ok()?, Some(e.path())))
         .collect();
     out.sort_by_key(|p| p.name.to_lowercase());
     out
 }
 
-fn save_user(data_dir: &Path, name: &str, groups: &[bool; GROUPS.len()], params: &Params) -> std::io::Result<PathBuf> {
+/// Saves a preset of yours (replacing one with the same name).
+fn save_user(data_dir: &Path, p: &Preset) -> std::io::Result<PathBuf> {
     let dir = preset_dir(data_dir);
     std::fs::create_dir_all(&dir)?;
-    let safe: String = name.chars().map(|c| if c.is_alphanumeric() || " -_&".contains(c) { c } else { '_' }).collect();
-    let path = dir.join(format!("{}.{PRESET_EXT}", safe.trim()));
-    let gs: Vec<&str> = GROUPS.iter().zip(groups).filter(|(_, on)| **on).map(|(n, _)| *n).collect();
-    std::fs::write(&path, format!("{name}\ngroups={}\n{}\n", gs.join("|"), params.to_text()))?;
+    let path = p.file.clone().unwrap_or_else(|| dir.join(format!("{}.{PRESET_EXT}", safe_name(&p.name))));
+    std::fs::write(&path, p.to_file_text())?;
     Ok(path)
+}
+
+/// A name not yet used by one of your presets ("Name", else "Name 2", "Name 3"…).
+fn free_name(data_dir: &Path, name: &str) -> String {
+    let dir = preset_dir(data_dir);
+    let taken = |n: &str| dir.join(format!("{}.{PRESET_EXT}", safe_name(n))).exists();
+    if !taken(name) {
+        return name.to_string();
+    }
+    (2..).map(|i| format!("{name} {i}")).find(|n| !taken(n)).unwrap()
+}
+
+/// Reads preset files: Lumen's own (.lumenpreset) and Lightroom/Camera Raw (.xmp).
+/// Returns the presets and how many Lightroom settings had no Lumen equivalent.
+fn read_preset_files(files: &[PathBuf]) -> (Vec<Preset>, usize, Vec<String>) {
+    let (mut out, mut skipped, mut bad) = (Vec::new(), 0, Vec::new());
+    for f in files {
+        let text = std::fs::read(f).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        let stem = f.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let is_xmp = f.extension().is_some_and(|e| e.eq_ignore_ascii_case("xmp"));
+        let p = if is_xmp {
+            lumen_develop::from_lightroom_xmp(&text).map(|lr| {
+                skipped += lr.skipped;
+                let name = if lr.name.is_empty() { stem.clone() } else { lr.name };
+                Preset { name, folder: "My Presets", groups: groups_of_keys(&lr.keys), params: lr.params, file: None, iso: 0.0, versions: Vec::new() }
+            })
+        } else {
+            Preset::from_file_text(&text, None)
+        };
+        match p {
+            Some(p) => out.push(p),
+            None => bad.push(stem),
+        }
+    }
+    (out, skipped, bad)
+}
+
+/// Preset menu commands that run once the menu has closed (some open a file dialog).
+enum PresetCmd {
+    Update(PathBuf),
+    AddIso(PathBuf),
+    Import,
+    Export(String, String),
+    ExportFolder(String),
 }
 
 // ------------------------------------------------------------------- the dialog
@@ -275,6 +381,8 @@ impl LumenApp {
         let mut chosen: Option<Params> = None;
         let mut save = false;
         let mut delete: Option<PathBuf> = None;
+        let mut cmd: Option<PresetCmd> = None;
+        let iso = self.selected.and_then(|id| self.records.iter().find(|r| r.id == id)).map_or(0.0, |r| r.iso);
         let text = RichText::new("Presets").size(13.0);
         let resp = ui.add_sized([ui.available_width(), 26.0], egui::Button::new(text)).on_hover_text("Lumen's looks and your own. Hover one to preview it on the photo");
         egui::Popup::menu(&resp).width(resp.rect.width()).show(|ui| {
@@ -286,11 +394,17 @@ impl LumenApp {
                 ui.menu_button(folder, |ui| {
                     for p in items {
                         let r = ui.button(&p.name);
+                        let r = if p.adaptive() {
+                            let isos: Vec<String> = p.versions.iter().map(|v| format!("{:.0}", v.0)).collect();
+                            r.on_hover_text(format!("ISO adaptive: settings for ISO {}, blended for this photo's ISO", isos.join(", ")))
+                        } else {
+                            r
+                        };
                         if r.hovered() {
-                            hovered = Some(p.apply(&base));
+                            hovered = Some(p.apply_iso(&base, iso));
                         }
                         if r.clicked() {
-                            chosen = Some(p.apply(&base));
+                            chosen = Some(p.apply_iso(&base, iso));
                             ui.close();
                         }
                     }
@@ -303,6 +417,60 @@ impl LumenApp {
             }
             let mine: Vec<&Preset> = all.iter().filter(|p| p.file.is_some()).collect();
             if !mine.is_empty() {
+                ui.menu_button("Update with Current Settings", |ui| {
+                    for p in &mine {
+                        let tip = if p.adaptive() { "Replaces the version nearest this photo's ISO" } else { "The preset's settings become this photo's" };
+                        if ui.button(&p.name).on_hover_text(tip).clicked() {
+                            cmd = Some(PresetCmd::Update(p.file.clone().unwrap()));
+                            ui.close();
+                        }
+                    }
+                });
+                let iso_label = if iso > 0.0 { format!("Add Version for ISO {iso:.0}") } else { "Add Version for This ISO".into() };
+                ui.add_enabled_ui(iso > 0.0, |ui| {
+                    ui.menu_button(iso_label, |ui| {
+                        for p in &mine {
+                            if ui.button(&p.name).on_hover_text("Makes the preset ISO adaptive: it blends between its versions by each photo's ISO").clicked() {
+                                cmd = Some(PresetCmd::AddIso(p.file.clone().unwrap()));
+                                ui.close();
+                            }
+                        }
+                    });
+                })
+                .response
+                .on_disabled_hover_text("This photo's ISO is unknown");
+            }
+            ui.separator();
+            if ui.button("Import…").on_hover_text("Lumen presets (.lumenpreset) and Lightroom presets (.xmp)").clicked() {
+                cmd = Some(PresetCmd::Import);
+                ui.close();
+            }
+            ui.menu_button("Export", |ui| {
+                for folder in ["Color", "B&W", "Effects", "Detail", "My Presets"] {
+                    let items: Vec<&Preset> = all.iter().filter(|p| p.folder == folder).collect();
+                    if items.is_empty() {
+                        continue;
+                    }
+                    ui.menu_button(folder, |ui| {
+                        for p in items {
+                            if ui.button(&p.name).clicked() {
+                                cmd = Some(PresetCmd::Export(p.folder.to_string(), p.name.clone()));
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+            });
+            ui.menu_button("Export Folder", |ui| {
+                for folder in ["Color", "B&W", "Effects", "Detail", "My Presets"] {
+                    if all.iter().any(|p| p.folder == folder) && ui.button(folder).clicked() {
+                        cmd = Some(PresetCmd::ExportFolder(folder.to_string()));
+                        ui.close();
+                    }
+                }
+            });
+            if !mine.is_empty() {
+                ui.separator();
                 ui.menu_button("Delete a Preset", |ui| {
                     for p in mine {
                         if ui.button(&p.name).clicked() {
@@ -313,6 +481,9 @@ impl LumenApp {
                 });
             }
         });
+        if let Some(c) = cmd {
+            self.preset_command(c, iso);
+        }
         let Some(d) = &mut self.dev else { return false };
         if hovered != d.preview {
             d.preview = hovered;
@@ -377,24 +548,126 @@ impl LumenApp {
 
     pub(super) fn save_preset(&mut self, name: &str, groups: [bool; GROUPS.len()]) {
         let Some(id) = self.selected else { return };
-        let p = self.params_of(id);
+        let params = self.params_of(id);
+        let iso = self.records.iter().find(|r| r.id == id).map_or(0.0, |r| r.iso);
         let name = if name.trim().is_empty() { "My Preset" } else { name.trim() };
-        match save_user(&self.data_dir, name, &groups, &p) {
+        let p = Preset { name: name.to_string(), folder: "My Presets", groups, params, file: None, iso, versions: Vec::new() };
+        match save_user(&self.data_dir, &p) {
             Ok(_) => self.status = format!("Saved preset \"{name}\""),
             Err(e) => self.status = format!("Couldn't save the preset: {e}"),
         }
     }
 
+    /// Update, ISO versions, import and export from the Presets menu.
+    fn preset_command(&mut self, cmd: PresetCmd, iso: f32) {
+        let current = self.selected.map(|id| self.params_of(id));
+        let find = |all: Vec<Preset>, f: &Path| all.into_iter().find(|p| p.file.as_deref() == Some(f));
+        match cmd {
+            PresetCmd::Update(f) => {
+                let (Some(mut p), Some(cur)) = (find(self.presets(), &f), current) else { return };
+                if p.adaptive() && iso > 0.0 {
+                    // The version nearest this ISO (log scale) takes the current settings.
+                    let i = (0..p.versions.len()).min_by(|a, b| (p.versions[*a].0.ln() - iso.ln()).abs().total_cmp(&(p.versions[*b].0.ln() - iso.ln()).abs())).unwrap();
+                    let old = p.versions[i].0;
+                    p.versions[i] = (iso, cur.clone());
+                    p.versions.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    p.params = p.versions[0].1.clone();
+                    self.status = format!("Updated \"{}\": its ISO {old:.0} version is now this photo's settings (ISO {iso:.0})", p.name);
+                } else {
+                    p.params = cur;
+                    p.iso = iso;
+                    p.versions.clear();
+                    self.status = format!("Updated \"{}\" with the current settings", p.name);
+                }
+                if let Err(e) = save_user(&self.data_dir, &p) {
+                    self.status = format!("Couldn't save the preset: {e}");
+                }
+            }
+            PresetCmd::AddIso(f) => {
+                let (Some(mut p), Some(cur)) = (find(self.presets(), &f), current) else { return };
+                if p.versions.is_empty() {
+                    // The preset's own settings are its first version, at the ISO they were
+                    // saved from (ISO 100 when that wasn't recorded).
+                    let base_iso = if p.iso > 0.0 { p.iso } else { 100.0 };
+                    p.versions.push((base_iso, p.params.clone()));
+                }
+                p.versions.retain(|v| (v.0.ln() - iso.ln()).abs() > 0.2);
+                p.versions.push((iso, cur));
+                p.versions.sort_by(|a, b| a.0.total_cmp(&b.0));
+                p.params = p.versions[0].1.clone();
+                if p.versions.len() < 2 {
+                    self.status = format!("\"{}\" now has only an ISO {iso:.0} version: add one from a photo at another ISO to make it adaptive", p.name);
+                } else {
+                    let isos: Vec<String> = p.versions.iter().map(|v| format!("{:.0}", v.0)).collect();
+                    self.status = format!("\"{}\" is ISO adaptive: versions for ISO {}", p.name, isos.join(", "));
+                }
+                if let Err(e) = save_user(&self.data_dir, &p) {
+                    self.status = format!("Couldn't save the preset: {e}");
+                }
+            }
+            PresetCmd::Import => {
+                let Some(files) = rfd::FileDialog::new().set_title("Import presets").add_filter("Presets", &[PRESET_EXT, "xmp"]).pick_files() else { return };
+                let (presets, skipped, bad) = read_preset_files(&files);
+                let mut n = 0;
+                for mut p in presets {
+                    p.name = free_name(&self.data_dir, &p.name);
+                    if save_user(&self.data_dir, &p).is_ok() {
+                        n += 1;
+                    }
+                }
+                let mut msg = format!("Imported {n} preset{}", if n == 1 { "" } else { "s" });
+                if skipped > 0 {
+                    msg += &format!("; {skipped} Lightroom setting{} with no Lumen equivalent {} skipped", if skipped == 1 { "" } else { "s" }, if skipped == 1 { "was" } else { "were" });
+                }
+                if !bad.is_empty() {
+                    msg += &format!("; not a preset: {}", bad.join(", "));
+                }
+                self.status = msg;
+            }
+            PresetCmd::Export(folder, name) => {
+                let Some(p) = self.presets().into_iter().find(|p| p.folder == folder && p.name == name) else { return };
+                let Some(to) = rfd::FileDialog::new().set_title("Export preset").set_file_name(format!("{}.{PRESET_EXT}", safe_name(&p.name))).add_filter("Lumen preset", &[PRESET_EXT]).save_file() else { return };
+                self.status = match std::fs::write(&to, p.to_file_text()) {
+                    Ok(()) => format!("Exported \"{}\" to {}", p.name, to.display()),
+                    Err(e) => format!("Couldn't export the preset: {e}"),
+                };
+            }
+            PresetCmd::ExportFolder(folder) => {
+                let Some(dir) = rfd::FileDialog::new().set_title(format!("Export the {folder} presets to")).pick_folder() else { return };
+                let list: Vec<Preset> = self.presets().into_iter().filter(|p| p.folder == folder).collect();
+                let mut n = 0;
+                for p in &list {
+                    if std::fs::write(dir.join(format!("{}.{PRESET_EXT}", safe_name(&p.name))), p.to_file_text()).is_ok() {
+                        n += 1;
+                    }
+                }
+                self.status = format!("Exported {n} preset{} to {}", if n == 1 { "" } else { "s" }, dir.display());
+            }
+        }
+    }
+
+    /// Applies a preset to photos (each at its own ISO for an ISO-adaptive preset).
+    pub(super) fn apply_preset(&mut self, p: &Preset, targets: &[i64]) -> usize {
+        let isos: std::collections::HashMap<i64, f32> = self.records.iter().map(|r| (r.id, r.iso)).collect();
+        self.apply_settings_with(&|id| p.settings_at(isos.get(&id).copied().unwrap_or(0.0)), &p.groups, targets)
+    }
+
     /// Copies `groups` of `from` onto each photo of `targets`; undo with Ctrl+Z. The photo
     /// open in Edit changes live. Returns how many photos changed.
     pub(super) fn apply_settings(&mut self, from: &Params, groups: &[bool; GROUPS.len()], targets: &[i64]) -> usize {
+        self.apply_settings_with(&|_| from.clone(), groups, targets)
+    }
+
+    /// Like [`Self::apply_settings`], with the settings to copy chosen per photo.
+    fn apply_settings_with(&mut self, from: &dyn Fn(i64) -> Params, groups: &[bool; GROUPS.len()], targets: &[i64]) -> usize {
         let mut changed = Vec::new();
         for id in targets {
             let before = self.params_of(*id);
             let mut p = before.clone();
+            let from = from(*id);
             for (g, on) in groups.iter().enumerate() {
                 if *on {
-                    copy_group(g, from, &mut p);
+                    copy_group(g, &from, &mut p);
                 }
             }
             if p == before {
@@ -668,5 +941,41 @@ fn hover_preview(d: &mut super::develop::DevState, p: Option<Params>) {
     if d.preview != p {
         d.preview = p;
         d.dirty = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A .lumenpreset keeps its ISO versions; Lightroom .xmp presets import with the groups
+    /// they set and a count of what was skipped.
+    #[test]
+    fn preset_files() {
+        let mut lo = Params::default();
+        *lo.look.get_mut("nr.lum").unwrap() = 5.0;
+        let mut hi = Params::default();
+        *hi.look.get_mut("nr.lum").unwrap() = 45.0;
+        let mut groups = [false; GROUPS.len()];
+        groups[19] = true;
+        let p = Preset { name: "NR".into(), folder: "My Presets", groups, params: lo.clone(), file: None, iso: 100.0, versions: vec![(100.0, lo), (6400.0, hi)] };
+        let back = Preset::from_file_text(&p.to_file_text(), None).unwrap();
+        assert_eq!((back.name.as_str(), back.groups, back.iso, back.versions.len()), ("NR", groups, 100.0, 2));
+        assert!(back.adaptive());
+        let mid = back.apply_iso(&Params::default(), 800.0);
+        assert!((mid.look.get("nr.lum") - 25.0).abs() < 0.01);
+        // Exposure is outside the preset's groups: untouched.
+        let base = Params { exposure: 1.0, ..Params::default() };
+        assert_eq!(back.apply_iso(&base, 800.0).exposure, 1.0);
+
+        let dir = std::env::temp_dir().join(format!("lumen-presets-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let xmp = dir.join("Look.xmp");
+        std::fs::write(&xmp, r#"<rdf:Description xmlns:crs="x" crs:Exposure2012="+0.30" crs:Sharpness="60" crs:CameraProfile="Adobe Color"/>"#).unwrap();
+        let (list, skipped, bad) = read_preset_files(&[xmp]);
+        assert_eq!((list.len(), skipped, bad.len()), (1, 1, 0));
+        assert_eq!(list[0].name, "Look");
+        assert!(list[0].groups[3] && list[0].groups[19] && !list[0].groups[4]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

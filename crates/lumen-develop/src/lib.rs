@@ -23,6 +23,8 @@ mod look;
 mod spots;
 mod denoise;
 mod export;
+mod presets;
+pub use presets::{from_lightroom_xmp, lerp_params, params_for_iso, LrPreset};
 pub use export::{export, ColorSpace, ExportOptions, Format, Resize, SharpenFor, TiffCompression, Watermark, WatermarkPos, find_watermark_font};
 mod nafnet;
 pub use nafnet::{ai_denoise_available, denoise_planar, set_denoise_model};
@@ -463,6 +465,18 @@ impl CameraLook {
         Self { luts: [lut.clone(), lut.clone(), lut], base_sat: BASE_SATURATION, from_camera: false }
     }
 
+    /// For JPEG/PNG/TIFF/HEIC photos: plain sRGB encoding, so "no edits" shows the file
+    /// exactly as it is (its pixels are the sRGB-decoded file, see `decode_with`).
+    pub fn srgb() -> Self {
+        let lut: Vec<f32> = (0..LUT_SIZE)
+            .map(|i| {
+                let v = lut_x(i).min(1.0);
+                if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
+            })
+            .collect();
+        Self { luts: [lut.clone(), lut.clone(), lut], base_sat: 1.0, from_camera: true }
+    }
+
     /// Matches `img`'s per-channel distribution to the camera JPEG (`rgb`, 8-bit RGB).
     pub fn from_jpeg(img_data: &[f32], rgb: &[u8]) -> Option<Self> {
         let step_a = (img_data.len() / 3 / 200_000).max(1);
@@ -672,6 +686,14 @@ fn decode_with(path: &Path, half: impl FnOnce(&lumen_raw::RawInfo) -> bool) -> R
     let mut raw = lumen_raw::RawFile::open(path)?;
     let info = raw.info();
     let meta = raw.meta();
+    if raw.is_bitmap() {
+        // JPEG/PNG/TIFF/HEIC: already rendered, so no camera look and no baseline; white
+        // balance is relative (no `wb_delta`), as in Lightroom.
+        let (w, h, data) = raw.bitmap_linear(half(&info))?;
+        let mut lin = Linear::new(w, h, data, CameraLook::srgb());
+        lin.source = Some(path.to_path_buf());
+        return Ok((lin, info, meta));
+    }
     let jpeg = embedded_rgb(&mut raw);
     let half = half(&info);
     let img = raw.develop(&lumen_raw::DevelopOptions {
@@ -1974,6 +1996,41 @@ pub fn write_jpeg(out: &Path, px: &[u8], w: u32, h: u32, rgba: bool, quality: u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A JPEG opens for editing as linear light with an sRGB "look": with no edits it renders
+    /// back to the same pixels, and edits (exposure, relative white balance) work on it.
+    #[test]
+    fn jpeg_edits_like_a_raw() {
+        let dir = std::env::temp_dir().join(format!("lumen-dev-jpeg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("g.jpg");
+        let (w, h) = (96u32, 64u32);
+        let mut px = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                px.extend([(x * 255 / (w - 1)) as u8, (y * 255 / (h - 1)) as u8, 90]);
+            }
+        }
+        image::RgbImage::from_raw(w, h, px).unwrap().save(&path).unwrap();
+        let file = image::open(&path).unwrap().to_rgb8();
+        let img = load(&path, 0).unwrap();
+        assert_eq!((img.width, img.height), (w, h));
+        assert!(img.wb_delta.is_none() && kelvin(&img, 0.0).is_none());
+        let p = Params { look: { let mut l = Look::default(); *l.get_mut("sharp.amount").unwrap() = 0.0; *l.get_mut("nr.color").unwrap() = 0.0; l }, ..Params::default() };
+        let mut out = vec![0u8; (w * h * 4) as usize];
+        render(&img, &p, &mut out);
+        let diff: f32 = out.chunks_exact(4).zip(file.as_raw().chunks_exact(3)).map(|(a, b)| (0..3).map(|k| (a[k] as f32 - b[k] as f32).abs()).sum::<f32>()).sum::<f32>() / (w * h * 3) as f32;
+        assert!(diff < 1.5, "mean difference {diff}");
+        let mut bright = vec![0u8; out.len()];
+        render(&img, &Params { exposure: 1.0, ..p.clone() }, &mut bright);
+        let sum = |v: &[u8]| v.iter().map(|&x| x as u64).sum::<u64>();
+        assert!(sum(&bright) > sum(&out));
+        let mut warm = vec![0u8; out.len()];
+        render(&img, &Params { temp: 50.0, ..p }, &mut warm);
+        let (r0, b0) = (out.chunks_exact(4).map(|c| c[0] as i64 - c[2] as i64).sum::<i64>(), warm.chunks_exact(4).map(|c| c[0] as i64 - c[2] as i64).sum::<i64>());
+        assert!(b0 > r0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn blur_matches_a_plain_box_blur() {

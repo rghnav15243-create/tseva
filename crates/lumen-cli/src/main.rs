@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
-use lumen_raw::{is_raw_extension, DevelopOptions, Preview, RawFile};
+use lumen_raw::{is_photo_extension, DevelopOptions, Preview, RawFile};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -194,7 +194,7 @@ fn decode(path: &Path, out: &Path, half: bool) -> Result<()> {
 fn bench(dir: &Path, full_decode: bool) -> Result<()> {
     let mut files: Vec<PathBuf> = fs::read_dir(dir)?
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().and_then(|e| e.to_str()).is_some_and(is_raw_extension))
+        .filter(|p| p.extension().and_then(|e| e.to_str()).is_some_and(is_photo_extension))
         .collect();
     files.sort();
     if files.is_empty() {
@@ -300,7 +300,7 @@ fn import(folder: &Path) -> Result<()> {
 
 /// Analyses every photo, groups bursts and prints the suggested pick of each.
 fn cull(dir: &Path) -> Result<()> {
-    let files = lumen_catalog::list_raw_files(dir)?;
+    let files = lumen_catalog::list_photo_files(dir)?;
     let models = if std::env::var_os("LUMEN_NO_AI").is_some() {
         None
     } else {

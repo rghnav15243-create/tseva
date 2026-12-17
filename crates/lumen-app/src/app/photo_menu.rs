@@ -32,6 +32,8 @@ pub(super) enum PhotoCmd {
     ToggleStack,
     SaveXmp,
     ReadXmp,
+    KeywordSlot(u8),
+    CaptureTime,
 }
 
 /// Focus points: read in the background, kept per photo.
@@ -100,12 +102,19 @@ impl LumenApp {
         item(ui, &format!("Reset All Edits{many}"), "", PhotoCmd::Reset);
         ui.separator();
         // Library: collections, keywords, stacks.
-        let in_quick = self.lib.quick.contains(&id);
-        item(ui, if in_quick { "Remove from Quick Collection" } else { "Add to Quick Collection" }, "B", PhotoCmd::Quick);
+        let in_b = self.lib.b_members().contains(&id);
+        let b_label = match (self.lib.target_name(), in_b) {
+            (Some(t), true) => format!("Remove from Target Collection ({t})"),
+            (Some(t), false) => format!("Add to Target Collection ({t})"),
+            (None, true) => "Remove from Quick Collection".to_string(),
+            (None, false) => "Add to Quick Collection".to_string(),
+        };
+        item(ui, &b_label, "B", PhotoCmd::Quick);
         let plain: Vec<(i64, String)> = self.lib.collections.iter().filter(|c| c.kind == lumen_catalog::CollectionKind::Normal).map(|c| (c.id, c.name.clone())).collect();
         ui.menu_button(format!("Add to Collection{many}"), |ui| {
             for (cid, name) in &plain {
-                item(ui, name, "", PhotoCmd::AddToCollection(*cid));
+                let label = if self.lib.target == Some(*cid) { format!("{name}  +") } else { name.clone() };
+                item(ui, &label, "", PhotoCmd::AddToCollection(*cid));
             }
             if !plain.is_empty() {
                 ui.separator();
@@ -116,6 +125,14 @@ impl LumenApp {
             item(ui, &format!("Remove from {}{many}", c.name), "", PhotoCmd::RemoveFromShown);
         }
         item(ui, &format!("Add Keywords{many}…"), "Ctrl+K", PhotoCmd::Keywords);
+        if let Some(set) = self.lib.kw_sets.get(self.lib.kw_set_active).filter(|s| s.words.iter().any(|w| !w.is_empty())) {
+            ui.menu_button(format!("Keyword Set: {}", set.name), |ui| {
+                for (i, w) in set.words.iter().enumerate().filter(|(_, w)| !w.is_empty()) {
+                    item(ui, w, &format!("Alt+{}", i + 1), PhotoCmd::KeywordSlot(i as u8 + 1));
+                }
+            });
+        }
+        item(ui, &format!("Edit Capture Time{many}…"), "", PhotoCmd::CaptureTime);
         ui.menu_button("Stacking", |ui| {
             if n > 1 {
                 item(ui, "Group into Stack", "Ctrl+G", PhotoCmd::Stack);
@@ -218,6 +235,8 @@ impl LumenApp {
                 }
             }
             PhotoCmd::ReadXmp => self.read_xmp(),
+            PhotoCmd::KeywordSlot(n) => self.run_lib_action(ctx, super::organize::LibAction::KeywordSlot(n)),
+            PhotoCmd::CaptureTime => self.run_lib_action(ctx, super::organize::LibAction::CaptureTime),
         }
     }
 
@@ -266,6 +285,7 @@ impl LumenApp {
                         if !self.visible.is_empty() {
                             self.select_pos(p);
                         }
+                        self.lib.reload_folders(&self.catalog);
                         self.status = format!("Removed {n} photo{} from the catalog", if n == 1 { "" } else { "s" });
                     }
                     Err(e) => self.status = format!("Couldn't remove: {e}"),

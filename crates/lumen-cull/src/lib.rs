@@ -418,6 +418,134 @@ pub fn group(items: &[(i64, &[u8; LOOK_LEN])], p: GroupParams) -> Vec<std::ops::
     groups
 }
 
+// ------------------------------------------------------------------ fingerprints (auto-stack)
+
+/// Bins per colour channel in a [Fingerprint]'s histogram.
+pub const HIST_BINS: usize = 16;
+pub const HIST_LEN: usize = HIST_BINS * 3;
+
+/// A tiny description of how a photo looks, for finding near-duplicates quickly: the
+/// same difference hash and brightness map the culling uses, plus a colour histogram.
+/// Made from a small thumbnail, so it costs a few milliseconds per photo.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fingerprint {
+    pub dhash: u64,
+    pub look: [u8; LOOK_LEN],
+    /// R, G and B histograms, HIST_BINS each; every channel sums to about 255.
+    pub hist: [u8; HIST_LEN],
+}
+
+pub fn fingerprint(img: &DynamicImage) -> Fingerprint {
+    // 64 px on the long edge is plenty for a 12x8 map, a 9x8 hash and a histogram.
+    let small = img.thumbnail(64, 64).to_rgb8();
+    let gray = DynamicImage::ImageRgb8(small.clone()).to_luma8();
+    let mut counts = [0u32; HIST_LEN];
+    for p in small.pixels() {
+        for c in 0..3 {
+            counts[c * HIST_BINS + p[c] as usize * HIST_BINS / 256] += 1;
+        }
+    }
+    let n = (small.width() * small.height()).max(1) as f32;
+    let mut hist = [0u8; HIST_LEN];
+    for (h, c) in hist.iter_mut().zip(counts) {
+        *h = (c as f32 / n * 255.0).round() as u8;
+    }
+    Fingerprint { dhash: dhash(&gray), look: look_map(&gray), hist }
+}
+
+/// Difference of two colour histograms: 0 = same colours, 1 = everything moved from
+/// black to white. The distance between the cumulative histograms (earth mover's
+/// distance), averaged over R, G and B, so a slight exposure change counts a little
+/// instead of jumping a whole bin.
+pub fn hist_distance(a: &[u8; HIST_LEN], b: &[u8; HIST_LEN]) -> f32 {
+    let mut total = 0.0;
+    for c in 0..3 {
+        let (mut ca, mut cb) = (0.0f32, 0.0f32);
+        for k in 0..HIST_BINS {
+            ca += a[c * HIST_BINS + k] as f32;
+            cb += b[c * HIST_BINS + k] as f32;
+            total += (ca - cb).abs();
+        }
+    }
+    total / 255.0 / HIST_BINS as f32 / 3.0
+}
+
+/// How alike two photos must look to be stacked together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Similarity {
+    /// Same scene, small changes in framing or light allowed.
+    Loose,
+    #[default]
+    Normal,
+    /// Practically the same frame.
+    Strict,
+}
+
+impl Similarity {
+    pub const ALL: [Similarity; 3] = [Similarity::Loose, Similarity::Normal, Similarity::Strict];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Similarity::Loose => "Loose",
+            Similarity::Normal => "Normal",
+            Similarity::Strict => "Strict",
+        }
+    }
+
+    /// Limits: (brightness-map distance, histogram distance, hash bits).
+    fn limits(self) -> (f32, f32, u32) {
+        // Same framing in a burst measures ~2-4 on the brightness map (see GroupParams);
+        // people moving within one pose up to ~10; a new composition 15+. Checked on 60
+        // sample frames: same-scene neighbours had hash distances up to 9, new scenes 10+.
+        match self {
+            Similarity::Strict => (6.0, 0.05, 8),
+            Similarity::Normal => (10.0, 0.08, 12),
+            Similarity::Loose => (15.0, 0.13, 18),
+        }
+    }
+
+    pub fn from_code(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|v| v.label().eq_ignore_ascii_case(s.trim()))
+    }
+}
+
+/// Whether two photos look alike enough at this level.
+pub fn similar(a: &Fingerprint, b: &Fingerprint, level: Similarity) -> bool {
+    let (look, hist, bits) = level.limits();
+    look_distance(&a.look, &b.look) <= look && hist_distance(&a.hist, &b.hist) <= hist && hash_distance(a.dhash, b.dhash) <= bits
+}
+
+/// Splits photos (in capture order) into runs of near-duplicates. `items` are
+/// (capture time, fingerprint); a photo joins the run if it looks like both the previous
+/// photo and the run's first one (so a slow pan doesn't chain into one run) and, with
+/// `max_gap_secs`, was taken at most that long after the previous one. A photo without a
+/// fingerprint or (with a time limit) without a capture time always stands alone.
+/// Returns index ranges of two or more photos.
+pub fn similar_runs(items: &[(i64, Option<&Fingerprint>)], max_gap_secs: Option<i64>, level: Similarity) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let joins = |i: usize, start: usize| -> bool {
+        let (t0, f0) = items[i - 1];
+        let (t1, f1) = items[i];
+        let (Some(f0), Some(f1), Some(first)) = (f0, f1, items[start].1) else { return false };
+        if let Some(gap) = max_gap_secs {
+            if t0 <= 0 || t1 <= 0 || (t1 - t0).abs() > gap {
+                return false;
+            }
+        }
+        similar(f0, f1, level) && (start == i - 1 || similar(first, f1, level))
+    };
+    for i in 1..=items.len() {
+        if i == items.len() || !joins(i, start) {
+            if i - start > 1 {
+                out.push(start..i);
+            }
+            start = i;
+        }
+    }
+    out
+}
+
 // ------------------------------------------------------------------ ranking
 
 #[derive(Debug, Clone, PartialEq)]
@@ -593,6 +721,53 @@ mod tests {
             let v = rank(&[soft, orig]);
             assert!(v[1].best, "{}: orig {} vs soft {}", p.display(), orig.detail, soft.detail);
             assert!(hash_distance(orig.dhash, soft.dhash) <= 16, "{}", p.display());
+        }
+    }
+
+    fn fp_of(f: impl Fn(u32, u32) -> image::Rgb<u8>) -> Fingerprint {
+        fingerprint(&DynamicImage::ImageRgb8(image::RgbImage::from_fn(120, 80, f)))
+    }
+
+    #[test]
+    fn similarity_runs() {
+        // A scene, the same scene a touch brighter, and a different scene.
+        let scene = fp_of(|x, y| image::Rgb([(x * 2) as u8, (y * 3) as u8, 90]));
+        let brighter = fp_of(|x, y| image::Rgb([(x * 2 + 6) as u8, (y * 3 + 6) as u8, 96]));
+        let other = fp_of(|x, y| if y > 40 { image::Rgb([20, 160, 30]) } else { image::Rgb([230, 230, 250 - x as u8]) });
+        assert!(similar(&scene, &brighter, Similarity::Strict));
+        assert!(!similar(&scene, &other, Similarity::Loose));
+        let items = [(10, Some(&scene)), (11, Some(&brighter)), (12, Some(&other)), (13, Some(&other)), (100, Some(&other)), (101, None), (102, Some(&scene))];
+        // With a time limit: 100 is too late to join 13.
+        assert_eq!(similar_runs(&items, Some(5), Similarity::Normal), vec![0..2, 2..4]);
+        // By look alone: 12, 13 and 100 are one run; no fingerprint breaks a run.
+        assert_eq!(similar_runs(&items, None, Similarity::Normal), vec![0..2, 2..5]);
+        // No capture time: never stacked by time.
+        let untimed = [(0, Some(&scene)), (0, Some(&scene))];
+        assert!(similar_runs(&untimed, Some(5), Similarity::Normal).is_empty());
+        assert_eq!(similar_runs(&untimed, None, Similarity::Normal), vec![0..2]);
+        assert_eq!(Similarity::from_code("strict"), Some(Similarity::Strict));
+    }
+
+    /// Real samples: prints neighbour distances (run with --nocapture to tune the levels).
+    #[test]
+    fn samples_fingerprint_distances() {
+        let Ok(dir) = std::env::var("LUMEN_SAMPLES") else { return };
+        let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().and_then(|x| x.to_str()).is_some_and(lumen_raw::is_raw_extension)).collect();
+        files.sort();
+        let n: usize = std::env::var("LUMEN_FP_COUNT").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
+        let fps: Vec<(String, Fingerprint)> = files
+            .iter()
+            .take(n)
+            .filter_map(|p| {
+                let mut raw = RawFile::open(p).ok()?;
+                let flip = raw.info().flip;
+                let img = orient(decode_preview(raw.preview_for_width(384).ok()?).ok()?, flip);
+                Some((p.file_name()?.to_string_lossy().into_owned(), fingerprint(&img)))
+            })
+            .collect();
+        for w in fps.windows(2) {
+            let (a, b) = (&w[0].1, &w[1].1);
+            println!("{} -> {}: look {:.1} hist {:.2} hash {} | {}", w[0].0, w[1].0, look_distance(&a.look, &b.look), hist_distance(&a.hist, &b.hist), hash_distance(a.dhash, b.dhash), Similarity::ALL.iter().filter(|l| similar(a, b, **l)).map(|l| l.label()).collect::<Vec<_>>().join(","));
         }
     }
 }

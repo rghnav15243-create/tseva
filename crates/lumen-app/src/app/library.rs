@@ -1,20 +1,27 @@
 //! Library organisation: the Library Filter bar (\) and filter presets, collections
-//! (plain, smart, Quick Collection with B), keywords (Ctrl+K), title and caption,
-//! stacks (Ctrl+G, S) and XMP sidecars (Ctrl+S).
+//! (plain, smart, Quick Collection or the target collection with B), keywords (Ctrl+K),
+//! title, caption and IPTC fields, stacks (Ctrl+G, S) and XMP sidecars (Ctrl+S).
+//! Keyword sets, capture-time edits and auto-stack by similarity are in organize.rs, the
+//! Folders panel in folders.rs.
 //!
 //! Everything the filters look at is read from the catalog once and kept in memory
 //! (`LibData`), so filtering even 50,000 photos is a plain loop with no queries.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
 
 use eframe::egui::{self, vec2, Color32, RichText};
-use lumen_catalog::{Catalog, Collection, CollectionKind, ColorLabel, Flag, Stack};
+use lumen_catalog::{Catalog, Collection, CollectionKind, ColorLabel, Flag, FolderInfo, Meta, MetaField, Stack};
+use lumen_cull::{Fingerprint, Similarity};
 
+use super::history::LibChange;
+use super::organize;
 use super::{label_color, stars, FlagFilter, LumenApp, View};
 use crate::theme;
 use crate::widgets;
 
 const PRESET_PREFIX: &str = "filter_preset:";
+const TARGET_KEY: &str = "target_collection";
 
 // ---------------------------------------------------------------- the filter
 
@@ -246,15 +253,36 @@ impl<'a> Matcher<'a> {
 
 // ---------------------------------------------------------------- cached library data
 
-/// The catalog's library data, read once and kept up to date as it changes.
+/// The catalog's library data, read once and kept up to date as it changes, plus the
+/// Library's own panels, dialogs and background jobs.
 #[derive(Default)]
 pub(super) struct LibData {
     pub keywords: HashMap<i64, Vec<String>>,
-    pub titles: HashMap<i64, (String, String)>,
+    /// Title, caption and IPTC fields of the photos that have any.
+    pub meta: HashMap<i64, Meta>,
     pub stacks: HashMap<i64, Stack>,
     pub stack_of: HashMap<i64, i64>,
     pub collections: Vec<Collection>,
     pub quick: HashSet<i64>,
+    /// The target collection (B adds to it instead of the Quick Collection) and its photos.
+    pub target: Option<i64>,
+    pub target_members: HashSet<i64>,
+    /// Keyword sets (Alt+1..9 apply a keyword of the active one).
+    pub kw_sets: Vec<organize::KeywordSet>,
+    pub kw_set_active: usize,
+    /// The catalog's folders, and those no longer found on disk (checked when read).
+    pub folders: Vec<FolderInfo>,
+    pub missing: HashSet<PathBuf>,
+    /// The Folders panel (F7) and the folders folded shut in it.
+    pub show_folders: bool,
+    pub folded: HashSet<PathBuf>,
+    /// Visual fingerprints with the file time they were made from (read on first use).
+    pub fingerprints: Option<HashMap<i64, (i64, Fingerprint)>>,
+    pub fp_job: Option<organize::FingerprintJob>,
+    /// Auto-Stack by Capture Time also requires photos to look alike (None: time only).
+    pub stack_similarity: Option<Similarity>,
+    pub capture_dialog: Option<organize::CaptureDialog>,
+    pub kw_set_dialog: Option<organize::KeywordSetDialog>,
     pub kw_counts: Vec<(String, usize)>,
     pub presets: Vec<(String, String)>,
     /// Edited photos, and the catalog's edit generation they were read at.
@@ -270,14 +298,33 @@ pub(super) struct LibData {
 
 impl LibData {
     pub fn load(c: &Catalog) -> Self {
-        let mut d = Self { search_dirty: true, ..Default::default() };
-        d.keywords = c.image_keywords().unwrap_or_default();
-        d.titles = c.titles().unwrap_or_default();
-        d.set_stacks(c.stacks().unwrap_or_default());
-        d.reload_collections(c);
-        d.kw_counts = c.keyword_counts().unwrap_or_default();
-        d.presets = c.settings_with_prefix(PRESET_PREFIX).unwrap_or_default();
+        let mut d = Self::default();
+        d.reload(c);
+        d.show_folders = c.setting("show_folders").ok().flatten().as_deref() == Some("1");
+        d.stack_similarity = c.setting("autostack_similarity").ok().flatten().and_then(|s| Similarity::from_code(&s));
         d
+    }
+
+    /// Reads the catalog's library data again (panels, dialogs and jobs stay as they are).
+    pub fn reload(&mut self, c: &Catalog) {
+        self.search_dirty = true;
+        self.keywords = c.image_keywords().unwrap_or_default();
+        self.meta = c.metadata().unwrap_or_default();
+        self.set_stacks(c.stacks().unwrap_or_default());
+        self.target = c.setting(TARGET_KEY).ok().flatten().and_then(|v| v.parse().ok());
+        self.reload_collections(c);
+        self.kw_counts = c.keyword_counts().unwrap_or_default();
+        self.presets = c.settings_with_prefix(PRESET_PREFIX).unwrap_or_default();
+        (self.kw_sets, self.kw_set_active) = organize::load_keyword_sets(c);
+        self.reload_folders(c);
+        self.edited_gen = None;
+        self.fingerprints = None;
+    }
+
+    /// Reads the folder list again and checks which folders are missing on disk.
+    pub fn reload_folders(&mut self, c: &Catalog) {
+        self.folders = c.folder_infos().unwrap_or_default();
+        self.missing = self.folders.iter().filter(|f| !f.path.is_dir()).map(|f| f.path.clone()).collect();
     }
 
     fn set_stacks(&mut self, list: Vec<Stack>) {
@@ -299,6 +346,26 @@ impl LibData {
             .unwrap_or_default()
             .into_iter()
             .collect();
+        // Only a plain collection can be the target.
+        if self.target.is_some_and(|t| !self.collections.iter().any(|x| x.id == t && x.kind == CollectionKind::Normal)) {
+            self.target = None;
+        }
+        self.target_members = self.target.and_then(|t| c.collection_members(t).ok()).unwrap_or_default().into_iter().collect();
+    }
+
+    /// The target collection's name, if one is set.
+    pub fn target_name(&self) -> Option<&str> {
+        self.target.and_then(|t| self.collection(t)).map(|c| c.name.as_str())
+    }
+
+    /// The photos B adds to: the target collection's, else the Quick Collection's.
+    pub fn b_members(&self) -> &HashSet<i64> {
+        if self.target.is_some() { &self.target_members } else { &self.quick }
+    }
+
+    /// A photo's text field ("" if it has none).
+    pub fn meta_of(&self, id: i64, f: MetaField) -> &str {
+        self.meta.get(&id).map_or("", |m| m.get(f))
     }
 
     pub fn reload_keywords(&mut self, c: &Catalog) {
@@ -395,11 +462,10 @@ pub(super) struct KeywordDialog {
     pub text: String,
 }
 
-/// Title and caption being typed for the active photo.
+/// Title, caption and IPTC fields being typed for the active photo (by MetaField::ALL).
 pub(super) struct MetaEdit {
     pub id: i64,
-    pub title: String,
-    pub caption: String,
+    pub fields: Meta,
     pub add: String,
 }
 
@@ -427,10 +493,11 @@ impl LumenApp {
                         s.push('\n');
                     }
                 }
-                if let Some((t, c)) = lib.titles.get(&r.id) {
-                    s.push_str(t);
-                    s.push('\n');
-                    s.push_str(c);
+                if let Some(m) = lib.meta.get(&r.id) {
+                    for f in &m.fields {
+                        s.push_str(f);
+                        s.push('\n');
+                    }
                 }
                 s.to_lowercase()
             })
@@ -556,7 +623,7 @@ impl LumenApp {
 
     // ------------------------------------------------------------ collections
 
-    fn after_collection_change(&mut self) {
+    pub(super) fn after_collection_change(&mut self) {
         self.lib.reload_collections(&self.catalog);
         if self.shown.is_some_and(|id| self.lib.collection(id).is_none()) {
             self.shown = None;
@@ -568,49 +635,74 @@ impl LumenApp {
         }
     }
 
+    /// Puts photos into (`add`) or takes them out of collection `id`, as one undo step.
+    /// Returns false (with the error in the status line) if it couldn't be saved.
+    fn change_collection(&mut self, id: i64, photos: &[i64], add: bool) -> bool {
+        let before: HashSet<i64> = self.catalog.collection_members(id).unwrap_or_default().into_iter().collect();
+        let res = if add { self.catalog.add_to_collection(id, photos) } else { self.catalog.remove_from_collection(id, photos) };
+        if let Err(e) = res {
+            self.status = format!("Couldn't change the collection: {e}");
+            return false;
+        }
+        let mut seen = HashSet::new();
+        let changed: Vec<i64> = photos.iter().copied().filter(|p| before.contains(p) != add && seen.insert(*p)).collect();
+        let name = self.lib.collection(id).map(|c| c.name.clone()).unwrap_or_else(|| "Quick Collection".into());
+        let n = photos.len();
+        let label = if add { format!("Add {n} photo{} to {name}", plural(n)) } else { format!("Remove {n} photo{} from {name}", plural(n)) };
+        let change = if add { LibChange::Collection { id, added: changed, removed: Vec::new() } } else { LibChange::Collection { id, added: Vec::new(), removed: changed } };
+        self.history.push_lib(label, vec![change]);
+        self.after_collection_change();
+        true
+    }
+
     pub(super) fn add_to_collection(&mut self, id: i64, photos: &[i64]) {
-        match self.catalog.add_to_collection(id, photos) {
-            Ok(()) => {
-                let name = self.lib.collection(id).map(|c| c.name.clone()).unwrap_or_default();
-                self.status = format!("Added {} photo{} to {name}", photos.len(), plural(photos.len()));
-                self.after_collection_change();
-            }
-            Err(e) => self.status = format!("Couldn't add: {e}"),
+        if self.change_collection(id, photos, true) {
+            let name = self.lib.collection(id).map(|c| c.name.clone()).unwrap_or_default();
+            self.status = format!("Added {} photo{} to {name}", photos.len(), plural(photos.len()));
         }
     }
 
     pub(super) fn remove_from_collection(&mut self, id: i64, photos: &[i64]) {
-        match self.catalog.remove_from_collection(id, photos) {
-            Ok(()) => {
-                let name = self.lib.collection(id).map(|c| c.name.clone()).unwrap_or_default();
-                self.status = format!("Removed {} photo{} from {name}", photos.len(), plural(photos.len()));
-                self.after_collection_change();
-            }
-            Err(e) => self.status = format!("Couldn't remove: {e}"),
+        if self.change_collection(id, photos, false) {
+            let name = self.lib.collection(id).map(|c| c.name.clone()).unwrap_or_default();
+            self.status = format!("Removed {} photo{} from {name}", photos.len(), plural(photos.len()));
         }
     }
 
-    /// B: adds the selected photos to the Quick Collection, or takes them out if they're
-    /// all in it already.
+    /// B: adds the selected photos to the target collection (the Quick Collection when no
+    /// target is set), or takes them out if they're all in it already.
     pub(super) fn toggle_quick(&mut self) {
         let sel = self.selection();
         if sel.is_empty() {
             return;
         }
-        let Ok(q) = self.catalog.quick_collection() else { return };
-        let all_in = sel.iter().all(|id| self.lib.quick.contains(id));
-        let res = if all_in { self.catalog.remove_from_collection(q, &sel) } else { self.catalog.add_to_collection(q, &sel) };
-        if let Err(e) = res {
-            self.status = format!("Couldn't change the Quick Collection: {e}");
+        let (coll, name) = match (self.lib.target, self.lib.target_name()) {
+            (Some(t), Some(name)) => (t, name.to_string()),
+            _ => match self.catalog.quick_collection() {
+                Ok(q) => (q, "the Quick Collection".to_string()),
+                Err(_) => return,
+            },
+        };
+        let all_in = sel.iter().all(|id| self.lib.b_members().contains(id));
+        if !self.change_collection(coll, &sel, !all_in) {
             return;
         }
         let n = sel.len();
-        self.status = if all_in {
-            format!("Removed {n} photo{} from the Quick Collection", plural(n))
-        } else {
-            format!("Added {n} photo{} to the Quick Collection (B)", plural(n))
+        self.status = if all_in { format!("Removed {n} photo{} from {name}", plural(n)) } else { format!("Added {n} photo{} to {name} (B)", plural(n)) };
+    }
+
+    /// Makes a plain collection the target of B (None: back to the Quick Collection).
+    pub(super) fn set_target_collection(&mut self, id: Option<i64>) {
+        let _ = match id {
+            Some(t) => self.catalog.set_setting(TARGET_KEY, &t.to_string()),
+            None => self.catalog.delete_setting(TARGET_KEY),
         };
-        self.after_collection_change();
+        self.lib.target = id;
+        self.lib.reload_collections(&self.catalog);
+        self.status = match self.lib.target_name() {
+            Some(n) => format!("{n} is the target collection: B adds photos to it"),
+            None => "B adds photos to the Quick Collection".into(),
+        };
     }
 
     pub(super) fn delete_collection(&mut self, ctx: &egui::Context, id: i64) {
@@ -725,46 +817,52 @@ impl LumenApp {
 
     // ------------------------------------------------------------ keywords, title, caption
 
+    /// Runs a keyword change on `photos` and records it as one undo step.
+    fn keyword_change(&mut self, photos: &[i64], label: String, f: impl FnOnce(&Catalog) -> Result<(), lumen_catalog::DbError>) -> bool {
+        let before: Vec<(i64, Vec<String>)> = photos.iter().map(|id| (*id, self.lib.keywords.get(id).cloned().unwrap_or_default())).collect();
+        if let Err(e) = f(&self.catalog) {
+            self.status = format!("Couldn't change keywords: {e}");
+            return false;
+        }
+        self.lib.reload_keywords(&self.catalog);
+        let changes = before
+            .into_iter()
+            .map(|(id, before)| LibChange::Keywords { id, before, after: self.lib.keywords.get(&id).cloned().unwrap_or_default() })
+            .collect();
+        self.history.push_lib(label, changes);
+        if !self.filter.keyword.is_empty() || !self.filter.text.is_empty() {
+            self.filter_changed();
+        }
+        true
+    }
+
     pub(super) fn add_keywords(&mut self, photos: &[i64], names: &[String]) {
         if photos.is_empty() || names.is_empty() {
             return;
         }
-        match self.catalog.add_keywords(photos, names) {
-            Ok(()) => {
-                self.lib.reload_keywords(&self.catalog);
-                self.status = format!("Added {} to {} photo{}", names.join(", "), photos.len(), plural(photos.len()));
-            }
-            Err(e) => self.status = format!("Couldn't add keywords: {e}"),
-        }
-        if !self.filter.keyword.is_empty() || !self.filter.text.is_empty() {
-            self.filter_changed();
+        let what = format!("{} to {} photo{}", names.join(", "), photos.len(), plural(photos.len()));
+        if self.keyword_change(photos, format!("Add {what}"), |c| c.add_keywords(photos, names)) {
+            self.status = format!("Added {what}");
         }
     }
 
     pub(super) fn remove_keywords(&mut self, photos: &[i64], names: &[String]) {
-        match self.catalog.remove_keywords(photos, names) {
-            Ok(()) => {
-                self.lib.reload_keywords(&self.catalog);
-                self.status = format!("Removed {} from {} photo{}", names.join(", "), photos.len(), plural(photos.len()));
-            }
-            Err(e) => self.status = format!("Couldn't remove keywords: {e}"),
-        }
-        if !self.filter.keyword.is_empty() || !self.filter.text.is_empty() {
-            self.filter_changed();
+        let what = format!("{} from {} photo{}", names.join(", "), photos.len(), plural(photos.len()));
+        if self.keyword_change(photos, format!("Remove {what}"), |c| c.remove_keywords(photos, names)) {
+            self.status = format!("Removed {what}");
         }
     }
 
     pub(super) fn delete_keyword(&mut self, name: &str) {
-        match self.catalog.delete_keyword(name) {
-            Ok(()) => {
-                self.lib.reload_keywords(&self.catalog);
-                if self.filter.keyword.eq_ignore_ascii_case(name) {
-                    self.filter.keyword.clear();
-                    self.filter_changed();
-                }
-                self.status = format!("Deleted the keyword {name}");
+        // Undo puts it back on every photo that had it.
+        let had: Vec<i64> = self.lib.keywords.iter().filter(|(_, k)| k.iter().any(|k| k.eq_ignore_ascii_case(name))).map(|(id, _)| *id).collect();
+        let n = name.to_string();
+        if self.keyword_change(&had, format!("Delete keyword {name}"), |c| c.delete_keyword(&n)) {
+            if self.filter.keyword.eq_ignore_ascii_case(name) {
+                self.filter.keyword.clear();
+                self.filter_changed();
             }
-            Err(e) => self.status = format!("Couldn't delete: {e}"),
+            self.status = format!("Deleted the keyword {name} (Ctrl+Z brings it back)");
         }
     }
 
@@ -837,26 +935,24 @@ impl LumenApp {
         }
     }
 
-    fn set_title_caption(&mut self, photos: &[i64], title: Option<&str>, caption: Option<&str>) {
-        let res = match (title, caption) {
-            (Some(t), _) => self.catalog.set_title(photos, t),
-            (_, Some(c)) => self.catalog.set_caption(photos, c),
-            _ => Ok(()),
-        };
-        if let Err(e) = res {
+    /// Sets a text field (title, caption, IPTC) of `photos`, as one undo step.
+    pub(super) fn set_meta_field(&mut self, photos: &[i64], field: MetaField, value: &str) {
+        if let Err(e) = self.catalog.set_meta_field(photos, field, value) {
             self.status = format!("Couldn't save: {e}");
             return;
         }
+        let mut changes = Vec::new();
         for id in photos {
-            let e = self.lib.titles.entry(*id).or_default();
-            if let Some(t) = title {
-                e.0 = t.to_string();
-            }
-            if let Some(c) = caption {
-                e.1 = c.to_string();
-            }
+            let m = self.lib.meta.entry(*id).or_default();
+            changes.push(LibChange::Meta { id: *id, field, before: m.get(field).to_string(), after: value.to_string() });
+            m.set(field, value);
         }
+        let n = photos.len();
+        self.history.push_lib(format!("{} of {n} photo{}", field.label(), plural(n)), changes);
         self.lib.search_dirty = true;
+        if !self.filter.text.is_empty() {
+            self.filter_changed();
+        }
     }
 
     // ------------------------------------------------------------ stacks
@@ -948,6 +1044,10 @@ impl LumenApp {
     /// Stacks the photos shown that were taken within `secs` seconds of each other
     /// (photos already in a stack and virtual copies are left alone).
     pub(super) fn auto_stack(&mut self, secs: i64) {
+        if let Some(level) = self.lib.stack_similarity {
+            self.start_auto_stack(organize::StackRequest::Time(secs, level));
+            return;
+        }
         let mut times: Vec<(usize, i64)> = (0..self.records.len())
             .filter(|&i| self.records[i].id > 0 && !self.lib.stack_of.contains_key(&self.records[i].id))
             .map(|i| (i, self.records[i].capture_time))
@@ -1009,7 +1109,8 @@ impl LumenApp {
             }
         }
         self.lib.reload_keywords(&self.catalog);
-        self.lib.titles = self.catalog.titles().unwrap_or_default();
+        self.lib.meta = self.catalog.metadata().unwrap_or_default();
+        self.meta_edit = None;
         let pos = self.selected_pos().unwrap_or(0);
         self.reload_records_keep(pos);
         self.status = if n == 0 { "No XMP sidecars found for the selected photos".into() } else { format!("Read metadata from {n} sidecar{}", plural(n)) };
@@ -1034,11 +1135,16 @@ impl LumenApp {
         }
         for c in &self.lib.collections {
             let count = if c.kind == CollectionKind::Smart { "smart".to_string() } else { c.count.to_string() };
-            let key = if c.kind == CollectionKind::Quick { format!("{count}   B") } else { count };
-            let b = egui::Button::selectable(self.shown == Some(c.id), c.name.as_str()).shortcut_text(key);
+            let is_target = self.lib.target == Some(c.id);
+            let b_here = is_target || (c.kind == CollectionKind::Quick && self.lib.target.is_none());
+            let key = if b_here { format!("{count}   B") } else { count };
+            let name = if is_target { format!("{}  +", c.name) } else { c.name.clone() };
+            let b = egui::Button::selectable(self.shown == Some(c.id), name).shortcut_text(key);
             let tip = match c.kind {
                 CollectionKind::Smart => format!("Smart collection: {}", LibraryFilter::from_text(&c.filter).summary()),
-                CollectionKind::Quick => "Add or remove the selected photos with B".to_string(),
+                CollectionKind::Quick if b_here => "Add or remove the selected photos with B".to_string(),
+                CollectionKind::Quick => "The Quick Collection (B adds to the target collection now)".to_string(),
+                CollectionKind::Normal if is_target => "The target collection (+): B adds the selected photos to it".to_string(),
                 CollectionKind::Normal => "A collection: right-click photos to add them".to_string(),
             };
             if ui.add(b).on_hover_text(tip).clicked() {
@@ -1077,6 +1183,13 @@ impl LumenApp {
                             }
                             if ui.button(format!("Remove {} Selected Photo{}", sel.len(), plural(sel.len()))).clicked() {
                                 act = Some((1, c.id));
+                                ui.close();
+                            }
+                        }
+                        if c.kind == CollectionKind::Normal {
+                            let is_target = self.lib.target == Some(c.id);
+                            if ui.button(if is_target { "Unset Target Collection" } else { "Set as Target Collection" }).on_hover_text("B adds photos to the target collection instead of the Quick Collection").clicked() {
+                                act = Some((if is_target { 7 } else { 6 }, c.id));
                                 ui.close();
                             }
                         }
@@ -1121,6 +1234,8 @@ impl LumenApp {
                 let all: Vec<i64> = self.lib.quick.iter().copied().collect();
                 self.remove_from_collection(id, &all);
             }
+            Some((6, id)) => self.set_target_collection(Some(id)),
+            Some((7, _)) => self.set_target_collection(None),
             _ => {}
         }
         show
@@ -1129,6 +1244,7 @@ impl LumenApp {
     /// The header's Library menu: filter bar, keywords, metadata, stacks, sidecars.
     pub(super) fn library_menu(&mut self, ui: &mut egui::Ui) -> Vec<super::Action> {
         use super::Action;
+        use organize::LibAction;
         let mut out = Vec::new();
         let has_sel = self.selected.is_some();
         ui.menu_button(RichText::new("Library  ▾").color(theme::TEXT), |ui| {
@@ -1139,13 +1255,47 @@ impl LumenApp {
                     ui.close();
                 }
             };
+            item(ui, true, if self.lib.show_folders { "Hide Folders Panel" } else { "Show Folders Panel" }, "F7", Action::Lib(LibAction::FoldersPanel));
             item(ui, true, if self.show_filter_bar { "Hide Filter Bar" } else { "Show Filter Bar" }, "\\", Action::FilterBar);
             item(ui, true, if self.show_meta { "Hide Metadata Panel" } else { "Show Metadata Panel" }, "I", Action::MetaPanel);
             ui.separator();
-            let in_quick = self.selected.is_some_and(|id| self.lib.quick.contains(&id));
-            item(ui, has_sel, if in_quick { "Remove from Quick Collection" } else { "Add to Quick Collection" }, "B", Action::QuickCollection);
+            let in_b = self.selected.is_some_and(|id| self.lib.b_members().contains(&id));
+            let b_label = match (self.lib.target_name(), in_b) {
+                (Some(n), true) => format!("Remove from {n} (Target)"),
+                (Some(n), false) => format!("Add to {n} (Target)"),
+                (None, true) => "Remove from Quick Collection".to_string(),
+                (None, false) => "Add to Quick Collection".to_string(),
+            };
+            item(ui, has_sel, &b_label, "B", Action::QuickCollection);
             item(ui, has_sel, "Add Keywords…", "Ctrl+K", Action::Keywords);
             item(ui, true, "Deselect All", "Ctrl+D", Action::DeselectAll);
+            ui.menu_button("Keyword Sets", |ui| {
+                ui.set_min_width(230.0);
+                for (i, set) in self.lib.kw_sets.iter().enumerate() {
+                    if ui.add(egui::Button::selectable(i == self.lib.kw_set_active, set.name.as_str())).on_hover_text(set.words.iter().filter(|w| !w.is_empty()).cloned().collect::<Vec<_>>().join(", ")).clicked() {
+                        out.push(Action::Lib(LibAction::ChooseKeywordSet(i)));
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                let mut item = |ui: &mut egui::Ui, on: bool, label: &str, key: &str, a: Action| {
+                    if ui.add_enabled(on, egui::Button::new(label).shortcut_text(key)).clicked() {
+                        out.push(a);
+                        ui.close();
+                    }
+                };
+                item(ui, has_sel, "Apply Keyword 1–9", "Alt+1–9", Action::Lib(LibAction::KeywordSlot(1)));
+                item(ui, self.lib.kw_sets.len() > 1, "Next Keyword Set", "Alt+0", Action::Lib(LibAction::NextKeywordSet));
+                item(ui, !self.lib.kw_sets.is_empty(), "Edit Keyword Set…", "", Action::Lib(LibAction::EditKeywordSet));
+                item(ui, true, "New Keyword Set…", "", Action::Lib(LibAction::NewKeywordSet));
+            });
+            let mut item = |ui: &mut egui::Ui, on: bool, label: &str, key: &str, a: Action| {
+                if ui.add_enabled(on, egui::Button::new(label).shortcut_text(key)).clicked() {
+                    out.push(a);
+                    ui.close();
+                }
+            };
+            item(ui, has_sel, "Edit Capture Time…", "", Action::Lib(LibAction::CaptureTime));
             ui.separator();
             widgets::dim_text(ui, "Stacking");
             item(ui, self.selection().len() > 1, "Group into Stack", "Ctrl+G", Action::Stack);
@@ -1156,9 +1306,31 @@ impl LumenApp {
             item(ui, any, "Expand All Stacks", "", Action::AllStacks(false));
             item(ui, any, "Collapse All Stacks", "", Action::AllStacks(true));
             ui.menu_button("Auto-Stack by Capture Time", |ui| {
+                ui.set_min_width(220.0);
+                widgets::dim_text(ui, "Also require a similar look");
+                let cur = self.lib.stack_similarity;
+                if ui.add(egui::Button::selectable(cur.is_none(), "Off (time only)")).clicked() {
+                    out.push(Action::Lib(LibAction::StackSimilarity(None)));
+                }
+                for l in Similarity::ALL {
+                    if ui.add(egui::Button::selectable(cur == Some(l), format!("Similarity: {}", l.label()))).on_hover_text(organize::similarity_tip(l)).clicked() {
+                        out.push(Action::Lib(LibAction::StackSimilarity(Some(l))));
+                    }
+                }
+                ui.separator();
                 for s in [1, 2, 5, 10, 30, 60] {
                     if ui.button(format!("Within {s} second{}", plural(s as usize))).clicked() {
                         out.push(Action::AutoStack(s));
+                        ui.close();
+                    }
+                }
+            });
+            ui.menu_button("Auto-Stack by Similarity", |ui| {
+                ui.set_min_width(200.0);
+                widgets::dim_text(ui, "Near-duplicates in capture order, any time apart");
+                for l in Similarity::ALL {
+                    if ui.button(l.label()).on_hover_text(organize::similarity_tip(l)).clicked() {
+                        out.push(Action::Lib(LibAction::AutoStackSimilar(l)));
                         ui.close();
                     }
                 }
@@ -1175,7 +1347,7 @@ impl LumenApp {
             item(ui, has_sel, "Read Metadata from Files", "", Action::ReadXmp);
         })
         .response
-        .on_hover_text("Filter bar, keywords, stacks and XMP sidecars");
+        .on_hover_text("Folders panel, filter bar, keywords, capture time, stacks and XMP sidecars");
         out
     }
 
@@ -1324,7 +1496,8 @@ impl LumenApp {
 
     // ------------------------------------------------------------ the metadata panel
 
-    /// The right panel in the Library: capture info, title, caption, keywords, keyword list.
+    /// The right panel in the Library: capture info, title, caption, keywords, the keyword
+    /// set, IPTC fields and the keyword list.
     pub(super) fn meta_panel(&mut self, ui: &mut egui::Ui) {
         let Some(r) = self.selected_pos().and_then(|p| self.record_at(p)).cloned() else {
             widgets::dim_text(ui, "No photo selected");
@@ -1332,19 +1505,19 @@ impl LumenApp {
         };
         let sel = self.selection();
         if self.meta_edit.as_ref().is_none_or(|m| m.id != r.id) {
-            let (t, c) = self.lib.titles.get(&r.id).cloned().unwrap_or_default();
-            self.meta_edit = Some(MetaEdit { id: r.id, title: t, caption: c, add: String::new() });
+            let fields = self.lib.meta.get(&r.id).cloned().unwrap_or_default();
+            self.meta_edit = Some(MetaEdit { id: r.id, fields, add: String::new() });
         }
         let mut add_kw: Option<Vec<String>> = None;
         let mut remove_kw: Option<String> = None;
-        let mut save_title = false;
-        let mut save_caption = false;
+        let mut save: Vec<MetaField> = Vec::new();
         let mut kw_cmd: Option<(u8, String)> = None;
+        let mut lib_act: Option<organize::LibAction> = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.add_space(4.0);
             ui.label(RichText::new(&r.file_name).size(14.0).strong().color(theme::TEXT));
             if sel.len() > 1 {
-                widgets::dim_text(ui, format!("{} photos selected: title, caption and keywords go to all of them", sel.len()));
+                widgets::dim_text(ui, format!("{} photos selected: text fields and keywords go to all of them", sel.len()));
             }
             ui.add_space(4.0);
             egui::Grid::new("meta_info").num_columns(2).spacing(vec2(10.0, 3.0)).show(ui, |ui| {
@@ -1353,7 +1526,14 @@ impl LumenApp {
                     ui.label(RichText::new(v).size(12.0).color(theme::TEXT));
                     ui.end_row();
                 };
-                row(ui, "Captured", fmt_time(r.capture_time));
+                ui.label(RichText::new("Captured").size(12.0).color(theme::TEXT_DIM));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(fmt_time(r.capture_time)).size(12.0).color(theme::TEXT));
+                    if ui.add(egui::Button::new(RichText::new("Edit").size(11.0).color(theme::ACCENT)).frame(false)).on_hover_text("Edit Capture Time (Library menu)").clicked() {
+                        lib_act = Some(organize::LibAction::CaptureTime);
+                    }
+                });
+                ui.end_row();
                 row(ui, "Camera", r.camera.clone());
                 if !r.lens.is_empty() {
                     row(ui, "Lens", r.lens.clone());
@@ -1366,12 +1546,18 @@ impl LumenApp {
             });
             ui.add_space(6.0);
             let m = self.meta_edit.as_mut().unwrap();
-            widgets::dim_text(ui, "Title");
-            let t = ui.add(egui::TextEdit::singleline(&mut m.title).desired_width(f32::INFINITY));
-            save_title = t.lost_focus();
-            widgets::dim_text(ui, "Caption");
-            let c = ui.add(egui::TextEdit::multiline(&mut m.caption).desired_rows(2).desired_width(f32::INFINITY));
-            save_caption = c.lost_focus();
+            let mut field = |ui: &mut egui::Ui, m: &mut MetaEdit, f: MetaField, multiline: bool| {
+                widgets::dim_text(ui, f.label());
+                let mut v = m.fields.get(f).to_string();
+                let edit = if multiline { egui::TextEdit::multiline(&mut v).desired_rows(2) } else { egui::TextEdit::singleline(&mut v) };
+                let resp = ui.add(edit.desired_width(f32::INFINITY));
+                m.fields.set(f, v);
+                if resp.lost_focus() {
+                    save.push(f);
+                }
+            };
+            field(ui, m, MetaField::Title, false);
+            field(ui, m, MetaField::Caption, true);
             ui.add_space(4.0);
             widgets::dim_text(ui, "Keywords");
             let kws = self.lib.keywords.get(&r.id).cloned().unwrap_or_default();
@@ -1391,6 +1577,18 @@ impl LumenApp {
                 add_kw = Some(split_keywords(&std::mem::take(&mut m.add)));
             }
             ui.add_space(8.0);
+            if widgets::section(ui, "Keyword Set", |_| {}) {
+                if let Some(a) = self.keyword_set_ui(ui, &kws) {
+                    lib_act = Some(a);
+                }
+            }
+            if widgets::section_with(ui, "IPTC", false, |_| {}) {
+                let m = self.meta_edit.as_mut().unwrap();
+                for f in [MetaField::Headline, MetaField::Creator, MetaField::Copyright, MetaField::Location, MetaField::City, MetaField::State, MetaField::Country] {
+                    field(ui, m, f, false);
+                }
+                widgets::dim_text(ui, "Saved in the catalog; Ctrl+S writes them to the XMP sidecars.");
+            }
             if widgets::section(ui, "Keyword List", |_| {}) {
                 if self.lib.kw_counts.is_empty() {
                     widgets::dim_text(ui, "Keywords you add show up here.");
@@ -1420,14 +1618,12 @@ impl LumenApp {
                 }
             }
         });
-        let m = self.meta_edit.as_ref().unwrap();
-        let (title, caption) = (m.title.clone(), m.caption.clone());
-        let (old_t, old_c) = self.lib.titles.get(&r.id).cloned().unwrap_or_default();
-        if save_title && title != old_t {
-            self.set_title_caption(&sel, Some(&title), None);
-        }
-        if save_caption && caption != old_c {
-            self.set_title_caption(&sel, None, Some(&caption));
+        for f in save {
+            let v = self.meta_edit.as_ref().map(|m| m.fields.get(f).to_string()).unwrap_or_default();
+            // Only when it changed for some selected photo (tabbing through fields saves nothing).
+            if sel.iter().any(|id| self.lib.meta_of(*id, f) != v) {
+                self.set_meta_field(&sel, f, &v);
+            }
         }
         if let Some(k) = add_kw {
             self.add_keywords(&sel, &k);
@@ -1444,6 +1640,10 @@ impl LumenApp {
             Some((2, k)) => self.remove_keywords(&sel, &[k]),
             Some((3, k)) => self.delete_keyword(&k),
             _ => {}
+        }
+        if let Some(a) = lib_act {
+            let ctx = ui.ctx().clone();
+            self.run_lib_action(&ctx, a);
         }
     }
 }

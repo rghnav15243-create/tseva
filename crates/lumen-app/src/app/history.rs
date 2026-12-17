@@ -1,7 +1,11 @@
 //! Undo / redo for every change to a photo's marks (stars, flag, colour label),
-//! including batch changes like "Accept suggestion" which undo as one step.
+//! including batch changes like "Accept suggestion" which undo as one step, and for
+//! library changes: keywords, title / caption / IPTC fields, collection membership and
+//! capture time.
 
-use lumen_catalog::{ColorLabel, Flag};
+use std::collections::HashSet;
+
+use lumen_catalog::{ColorLabel, Flag, MetaField};
 
 use super::LumenApp;
 
@@ -22,10 +26,43 @@ pub(super) struct Change {
     pub after: Marks,
 }
 
+/// A library change of one photo or collection, with what it was before and after.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum LibChange {
+    Keywords { id: i64, before: Vec<String>, after: Vec<String> },
+    Meta { id: i64, field: MetaField, before: String, after: String },
+    /// Photos put into (`added`) and taken out of (`removed`) collection `id`.
+    Collection { id: i64, added: Vec<i64>, removed: Vec<i64> },
+    CaptureTime { id: i64, before: i64, after: i64 },
+}
+
+impl LibChange {
+    fn is_noop(&self) -> bool {
+        match self {
+            LibChange::Keywords { before, after, .. } => {
+                let set = |v: &Vec<String>| v.iter().map(|k| k.to_lowercase()).collect::<HashSet<_>>();
+                set(before) == set(after)
+            }
+            LibChange::Meta { before, after, .. } => before == after,
+            LibChange::Collection { added, removed, .. } => added.is_empty() && removed.is_empty(),
+            LibChange::CaptureTime { before, after, .. } => before == after,
+        }
+    }
+
+    /// The photo to show after undoing or redoing this.
+    fn photo(&self) -> Option<i64> {
+        match self {
+            LibChange::Keywords { id, .. } | LibChange::Meta { id, .. } | LibChange::CaptureTime { id, .. } => Some(*id),
+            LibChange::Collection { added, removed, .. } => added.first().or(removed.first()).copied(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct Step {
     pub label: String,
     pub changes: Vec<Change>,
+    pub lib: Vec<LibChange>,
 }
 
 #[derive(Default)]
@@ -41,8 +78,21 @@ impl History {
         if changes.is_empty() {
             return;
         }
+        self.push_step(Step { label, changes, lib: Vec::new() });
+    }
+
+    /// Records a library step (keywords, metadata, collections, capture time).
+    pub fn push_lib(&mut self, label: String, lib: Vec<LibChange>) {
+        let lib: Vec<LibChange> = lib.into_iter().filter(|c| !c.is_noop()).collect();
+        if lib.is_empty() {
+            return;
+        }
+        self.push_step(Step { label, changes: Vec::new(), lib });
+    }
+
+    fn push_step(&mut self, step: Step) {
         self.redo.clear();
-        self.undo.push(Step { label, changes });
+        self.undo.push(step);
         if self.undo.len() > MAX_STEPS {
             self.undo.remove(0);
         }
@@ -160,11 +210,68 @@ impl LumenApp {
                 return;
             }
         }
-        let target = step.changes[0].id;
+        if !step.lib.is_empty() {
+            if let Err(e) = self.restore_lib(&step.lib, undo) {
+                self.status = format!("Could not save: {e}");
+                return;
+            }
+        }
+        let Some(target) = step.changes.first().map(|c| c.id).or_else(|| step.lib.iter().find_map(|c| c.photo())) else { return };
         let fallback = self.selected_pos().unwrap_or(0);
         self.selected = Some(target);
         self.rebuild_visible(fallback);
         self.scroll_to_selected = true;
+    }
+
+    /// Puts library changes back (in reverse order for undo) and refreshes what's in memory.
+    fn restore_lib(&mut self, changes: &[LibChange], undo: bool) -> Result<(), lumen_catalog::DbError> {
+        let (mut keywords, mut collections, mut times) = (false, false, false);
+        let ordered: Vec<&LibChange> = if undo { changes.iter().rev().collect() } else { changes.iter().collect() };
+        for c in ordered {
+            match c {
+                LibChange::Keywords { id, before, after } => {
+                    let want = if undo { before } else { after };
+                    let have = self.lib.keywords.get(id).cloned().unwrap_or_default();
+                    let lower = |v: &Vec<String>| v.iter().map(|k| k.to_lowercase()).collect::<HashSet<_>>();
+                    let (want_l, have_l) = (lower(want), lower(&have));
+                    let add: Vec<String> = want.iter().filter(|k| !have_l.contains(&k.to_lowercase())).cloned().collect();
+                    let remove: Vec<String> = have.iter().filter(|k| !want_l.contains(&k.to_lowercase())).cloned().collect();
+                    self.catalog.add_keywords(&[*id], &add)?;
+                    self.catalog.remove_keywords(&[*id], &remove)?;
+                    // Keep the in-memory list current for the next change in this step.
+                    self.lib.keywords.insert(*id, want.clone());
+                    keywords = true;
+                }
+                LibChange::Meta { id, field, before, after } => {
+                    let v = if undo { before } else { after };
+                    self.catalog.set_meta_field(&[*id], *field, v)?;
+                    self.lib.meta.entry(*id).or_default().set(*field, v.clone());
+                    self.meta_edit = None;
+                    self.lib.search_dirty = true;
+                }
+                LibChange::Collection { id, added, removed } => {
+                    let (put_in, take_out) = if undo { (removed, added) } else { (added, removed) };
+                    self.catalog.add_to_collection(*id, put_in)?;
+                    self.catalog.remove_from_collection(*id, take_out)?;
+                    collections = true;
+                }
+                LibChange::CaptureTime { id, before, after } => {
+                    self.catalog.set_capture_times(&[(*id, if undo { *before } else { *after })])?;
+                    times = true;
+                }
+            }
+        }
+        if keywords {
+            self.lib.reload_keywords(&self.catalog);
+        }
+        if collections {
+            self.after_collection_change();
+        }
+        if times {
+            let pos = self.selected_pos().unwrap_or(0);
+            self.reload_records_keep(pos);
+        }
+        Ok(())
     }
 }
 
@@ -209,6 +316,27 @@ mod tests {
             n += 1;
         }
         assert_eq!(n, MAX_STEPS);
+    }
+
+    #[test]
+    fn library_steps() {
+        let mut h = History::default();
+        // Same keywords in another order or case, unchanged fields, empty collection changes: nothing.
+        h.push_lib(
+            "noop".into(),
+            vec![
+                LibChange::Keywords { id: 1, before: vec!["a".into(), "B".into()], after: vec!["b".into(), "a".into()] },
+                LibChange::Meta { id: 1, field: MetaField::City, before: "x".into(), after: "x".into() },
+                LibChange::Collection { id: 3, added: vec![], removed: vec![] },
+                LibChange::CaptureTime { id: 1, before: 5, after: 5 },
+            ],
+        );
+        assert!(!h.can_undo());
+        h.push_lib("kw".into(), vec![LibChange::Keywords { id: 1, before: vec![], after: vec!["a".into()] }, LibChange::Collection { id: 3, added: vec![], removed: vec![] }]);
+        let s = h.take_undo().unwrap();
+        assert_eq!((s.label.as_str(), s.lib.len(), s.changes.len()), ("kw", 1, 0));
+        assert_eq!(s.lib[0].photo(), Some(1));
+        assert_eq!(LibChange::Collection { id: 3, added: vec![], removed: vec![7] }.photo(), Some(7));
     }
 
     #[test]

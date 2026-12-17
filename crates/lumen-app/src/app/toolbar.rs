@@ -41,13 +41,17 @@ impl LumenApp {
                 return;
             }
             widgets::vline(ui);
+            if self.view != View::Develop && icon_button(ui, Icon::Folder, "Folders panel (F7)", self.lib.show_folders, None).clicked() {
+                actions.push(Action::Lib(super::organize::LibAction::FoldersPanel));
+            }
             if let Some(name) = self.shown_name() {
                 let count = if self.visible.len() == self.records.len() {
                     format!("{} photos", self.records.len())
                 } else {
                     format!("{} of {}", self.visible.len(), self.records.len())
                 };
-                let folders = self.catalog.folders().unwrap_or_default();
+                // The cached folder list: no catalog query per frame.
+                let folders: Vec<(std::path::PathBuf, usize)> = self.lib.folders.iter().map(|f| (f.path.clone(), f.count)).collect();
                 let mut open = None;
                 let mut show = None;
                 let tip = match (self.shown, &self.folder) {
@@ -95,7 +99,7 @@ impl LumenApp {
                     widgets::vline(ui);
                     actions.extend(self.library_menu(ui));
                 }
-            } else if icon_button(ui, Icon::Folder, "Add a folder (Ctrl+O)", false, None).clicked() {
+            } else if ui.button("Add a Folder…").on_hover_text("Ctrl+O").clicked() {
                 actions.push(Action::OpenFolder);
             }
 

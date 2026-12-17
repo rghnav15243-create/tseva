@@ -21,6 +21,8 @@ USAGE:
   lumen-cli import <folder>     (catalog import + all thumbnails, timed;
                                  data in $LUMEN_DATA_DIR, default ./out/data)
   lumen-cli cull <folder>       (group bursts, rank shots, print suggestions)
+  lumen-cli faces <folder> [n]  (find + describe faces in the first n photos, cluster, timed)
+  lumen-cli vsearch <folder> <text>…  (CLIP-describe the photos, rank them for each text)
   lumen-cli export <raw> <out> [key=value…]
       format=jpeg|tiff|png|original  q=92  kb=500  bits=16  comp=none|deflate|lzw
       color=srgb|p3|adobe|prophoto  long=N  short=N  fit=WxH  mp=N  pct=N  enlarge=1  ppi=N
@@ -62,6 +64,8 @@ fn main() -> ExitCode {
             }
             Ok(())
         })(),
+        Some("faces") if args.len() >= 2 => faces_cmd(&args[1..]),
+        Some("vsearch") if args.len() >= 3 => vsearch_cmd(Path::new(&args[1]), &args[2..]),
         Some("aicheck") if args.len() == 2 => ai_check(Path::new(&args[1]), model.as_deref()),
         Some("crops") if args.len() >= 3 => crops_sheet(Path::new(&args[1]), &args[2..]),
         Some("compare") if args.len() >= 3 => compare_sheet(Path::new(&args[1]), &args[2..]),
@@ -703,6 +707,71 @@ fn render_bench(raw: &Path) -> Result<()> {
             .collect();
         t.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!("{name:>24}: {:6.1} ms", t[3]);
+    }
+    Ok(())
+}
+
+/// The first `n` photos of a folder.
+fn some_photos(dir: &Path, n: usize) -> Result<Vec<PathBuf>> {
+    let mut files = lumen_catalog::list_photo_files(dir)?;
+    files.truncate(n);
+    Ok(files)
+}
+
+fn faces_cmd(args: &[String]) -> Result<()> {
+    let n = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(40);
+    let files = some_photos(Path::new(&args[0]), n)?;
+    let t = std::time::Instant::now();
+    let rec = lumen_ai::FaceRecognizer::load(None)?;
+    println!("models loaded in {:?}", t.elapsed());
+    let mut all = Vec::new();
+    let (mut t_load, mut t_find) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+    for f in &files {
+        let t = std::time::Instant::now();
+        let img = lumen_cull::load_analysis_image(f)?.to_rgb8();
+        t_load += t.elapsed();
+        let t = std::time::Instant::now();
+        let found = rec.find(&img)?;
+        t_find += t.elapsed();
+        println!("{}: {} faces", f.file_name().unwrap().to_string_lossy(), found.len());
+        for x in found {
+            all.push((f.file_name().unwrap().to_string_lossy().into_owned(), x));
+        }
+    }
+    println!("{} photos: load {:?}/photo, find+describe {:?}/photo", files.len(), t_load / files.len().max(1) as u32, t_find / files.len().max(1) as u32);
+    let embs: Vec<&[f32]> = all.iter().map(|(_, f)| f.embedding.as_slice()).collect();
+    let t = std::time::Instant::now();
+    let groups = lumen_ai::recognize::cluster(&embs, 0.45);
+    println!("clustered {} faces in {:?}", embs.len(), t.elapsed());
+    let k = groups.iter().max().map_or(0, |m| m + 1);
+    for g in 0..k.min(15) {
+        let members: Vec<String> = all.iter().zip(&groups).filter(|(_, x)| **x == g).map(|((n, f), _)| format!("{n}@{:.0},{:.0}", f.bbox.x, f.bbox.y)).collect();
+        println!("group {g} ({}): {}", members.len(), members.join(" "));
+    }
+    Ok(())
+}
+
+fn vsearch_cmd(dir: &Path, queries: &[String]) -> Result<()> {
+    let files = some_photos(dir, std::env::var("LUMEN_N").ok().and_then(|s| s.parse().ok()).unwrap_or(60))?;
+    let t = std::time::Instant::now();
+    let (img, txt) = (lumen_ai::ClipImage::load(None)?, lumen_ai::ClipText::load(None)?);
+    println!("models loaded in {:?}", t.elapsed());
+    let mut embs = Vec::new();
+    let t = std::time::Instant::now();
+    for f in &files {
+        let thumb = lumen_preview::generate_thumbnail(f, 0)?;
+        let rgb = image::DynamicImage::ImageRgba8(thumb).to_rgb8();
+        embs.push(img.embed(&rgb)?);
+    }
+    println!("{} photos described in {:?} ({:?}/photo incl. thumbnail)", files.len(), t.elapsed(), t.elapsed() / files.len().max(1) as u32);
+    for q in queries {
+        let t = std::time::Instant::now();
+        let e = txt.embed(q)?;
+        let el = t.elapsed();
+        let mut ranked: Vec<(f32, &PathBuf)> = embs.iter().zip(&files).map(|(v, f)| (lumen_ai::recognize::cosine(v, &e), f)).collect();
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let top: Vec<String> = ranked.iter().take(6).map(|(s, f)| format!("{}={s:.3}", f.file_name().unwrap().to_string_lossy())).collect();
+        println!("\"{q}\" ({el:?}): {}  … lowest {:.3}", top.join(" "), ranked.last().map_or(0.0, |r| r.0));
     }
     Ok(())
 }

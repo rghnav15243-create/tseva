@@ -252,6 +252,9 @@ impl Catalog {
             ] {
                 self.conn.execute(sql, [id])?;
             }
+            for t in crate::people::PHOTO_TABLES {
+                self.conn.execute(&format!("DELETE FROM {t} WHERE image_id = ?1"), [id])?;
+            }
         }
         self.conn.execute("DELETE FROM stacks WHERE id NOT IN (SELECT stack FROM stack_members)", [])?;
         Ok(())

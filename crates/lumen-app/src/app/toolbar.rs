@@ -398,11 +398,11 @@ impl LumenApp {
                 if let Some(t) = self.edited_thumbs.get(&r.id).or_else(|| self.thumbs.get(&r.id)) {
                     let img = super::fit(t.resolution_vec2(), rect.shrink(2.0));
                     let tint = if r.flag == Flag::Rejected {
-                        theme::ui(Color32::from_gray(80))
+                        Color32::from_gray(80)
                     } else if sel || resp.hovered() {
                         Color32::WHITE
                     } else {
-                        theme::ui(Color32::from_gray(190))
+                        Color32::from_gray(190)
                     };
                     p.image(t.id(), img, super::UV, tint);
                     if sel {

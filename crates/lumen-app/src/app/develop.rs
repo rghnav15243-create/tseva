@@ -249,6 +249,12 @@ impl LumenApp {
         }
     }
 
+    /// The saved manual lens corrections for the selected photo's lens.
+    pub(super) fn lens_default(&self) -> Option<super::lens_defaults::LensValues> {
+        let r = self.selected_pos().and_then(|p| self.record_at(p))?;
+        self.lens_defaults.get(r.lens.trim()).copied()
+    }
+
     fn ensure_dev_state(&mut self) {
         let Some(id) = self.selected else { return };
         if self.dev.as_ref().is_some_and(|d| d.id == id) {
@@ -256,7 +262,14 @@ impl LumenApp {
         }
         self.commit_develop();
         let Some(r) = self.records.iter().find(|r| r.id == id) else { return };
-        let params = self.catalog.edit_params(id).ok().flatten().map(|t| Params::from_text(&t)).unwrap_or_default();
+        let params = self.catalog.edit_params(id).ok().flatten().map(|t| Params::from_text(&t)).unwrap_or_else(|| {
+            // A photo never edited starts with its lens's saved corrections, if any.
+            let mut p = Params::default();
+            if let Some(v) = self.lens_defaults.get(r.lens.trim()) {
+                super::lens_defaults::apply(&mut p, *v);
+            }
+            p
+        });
         // The tab stays when moving to another photo (the crop tool and masks follow along).
         let tab = self.dev.as_ref().map_or(0, |d| d.tab);
         // Keep the photo we're leaving loaded; reuse this one if it still is.
@@ -940,6 +953,10 @@ impl LumenApp {
             let m = r.camera.to_ascii_uppercase();
             (r.iso, if m.contains("R10") || m.contains("R50") || m.contains("R7") || m.contains("90D") || m.contains("ILCE-6") { 1.6 } else { 1.0 })
         });
+        let lens_name = self.selected_pos().and_then(|p| self.record_at(p)).map(|r| r.lens.trim().to_string()).unwrap_or_default();
+        let lens_def = self.lens_defaults.get(&lens_name).copied();
+        // Set in the Lens Corrections section: Some(Some(v)) saves, Some(None) removes.
+        let mut lens_save: Option<Option<super::lens_defaults::LensValues>> = None;
         let Some(d) = &mut self.dev else { return };
         let ready = d.img.is_some();
         let before = d.params.clone();
@@ -1008,6 +1025,9 @@ impl LumenApp {
                 }
                 if full(&mut c[3], egui::Button::new("Reset")).on_hover_text("Back to the camera's look").clicked() {
                     d.params = Params::default();
+                    if let Some(v) = lens_def {
+                        super::lens_defaults::apply(&mut d.params, v);
+                    }
                 }
             });
             ui.add_space(4.0);
@@ -1446,6 +1466,24 @@ impl LumenApp {
                     w::dim_text(ui, "Colour fringes");
                     w::slider(ui, "Red / Cyan", &mut p.ca_red, -100.0..=100.0, 0.0, 0, Track::Gradient(&[Color32::from_rgb(60, 200, 210), Color32::from_rgb(220, 70, 60)]));
                     w::slider(ui, "Blue / Yellow", &mut p.ca_blue, -100.0..=100.0, 0.0, 0, Track::Gradient(&[Color32::from_rgb(220, 200, 60), Color32::from_rgb(60, 100, 230)]));
+                    // Saved per lens: new photos from this lens start with these values.
+                    if !lens_name.is_empty() {
+                        ui.add_space(4.0);
+                        let now = super::lens_defaults::of(p);
+                        let same = lens_def == Some(now);
+                        ui.horizontal(|ui| {
+                            let tip = format!("New photos taken with {lens_name} start with these Distortion, Vignetting and fringe values (Reset uses them too)");
+                            if ui.add_enabled(!same, egui::Button::new("Save as Lens Default").small()).on_hover_text(&tip).clicked() {
+                                lens_save = Some(Some(now));
+                            }
+                            if lens_def.is_some() && ui.small_button("Remove Default").on_hover_text(format!("New photos from {lens_name} start uncorrected again")).clicked() {
+                                lens_save = Some(None);
+                            }
+                        });
+                        if same {
+                            w::dim_text(ui, "These are this lens's defaults");
+                        }
+                    }
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         w::dim_text(ui, "Defringe");
@@ -1510,6 +1548,19 @@ impl LumenApp {
         }
         if no_lines {
             self.status = "No clear lines to level in this photo".into();
+        }
+        if let Some(save) = lens_save {
+            match save {
+                Some(v) => {
+                    self.lens_defaults.insert(lens_name.clone(), v);
+                    self.status = format!("Saved the lens corrections as the default for {lens_name}");
+                }
+                None => {
+                    self.lens_defaults.remove(&lens_name);
+                    self.status = format!("Removed the lens default for {lens_name}");
+                }
+            }
+            super::lens_defaults::save(&self.data_dir, &self.lens_defaults);
         }
         if let Some(a) = aspect_choice {
             self.set_crop_aspect(a);

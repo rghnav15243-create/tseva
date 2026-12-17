@@ -238,3 +238,5 @@ misses.
 
 Lens profiles (2026-12-17): Enable Profile Corrections in Lens Corrections applies the lens curves Sony stores in every ARW (distortion, vignetting, colour fringes), so the Sigma 100-400 is corrected without a lensfun entry. Canon CR3 files carry no such data.
 Point Color (2026-12-17): eyedropper in the Color Mixer picks a colour; Hue/Sat/Lum shift and Range change only that colour, mostly by hue. Render timings (lumen-cli renderbench): preview 10-40 ms, full 24 MP 0.17-0.63 s.
+
+Lens defaults: Lens Corrections > Save as Lens Default stores the manual Distortion, Vignetting, Midpoint and fringe values per lens name (data dir lens_defaults.txt). Never-edited photos and Reset start from them; meant for lenses with no profile in the RAW (Canon R10 CR3 with Yongnuo lenses).

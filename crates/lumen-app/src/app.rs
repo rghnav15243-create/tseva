@@ -28,6 +28,7 @@ mod photo_menu;
 mod workflow;
 mod retouch;
 mod view_menus;
+mod lens_defaults;
 mod library;
 mod organize;
 mod folders;
@@ -244,6 +245,8 @@ pub struct LumenApp {
     /// The last export's settings (also saved to disk), for Export with Previous.
     export_settings: Option<export::ExportSettings>,
     data_dir: PathBuf,
+    /// Manual lens corrections saved per lens name (lens_defaults.rs).
+    lens_defaults: std::collections::HashMap<String, lens_defaults::LensValues>,
     /// Appearance: "dark", "light" or "system".
     theme_choice: String,
     /// Actions picked in a right-click menu, run next frame like shortcuts.
@@ -450,6 +453,7 @@ impl LumenApp {
             theme_choice: crate::theme::saved(&data_dir),
             menu_actions: Vec::new(),
             test_click: 0,
+            lens_defaults: lens_defaults::load(&data_dir),
             data_dir: data_dir.clone(),
             mask_lib: masks::MaskLibrary::load(Some(data_dir.clone())),
             last_edit: None,
@@ -1117,6 +1121,7 @@ impl LumenApp {
                     let m = r.camera.to_ascii_uppercase();
                     (r.iso, if m.contains("R10") || m.contains("R50") || m.contains("R7") || m.contains("90D") || m.contains("ILCE-6") { 1.6 } else { 1.0 })
                 });
+                let lens_def = self.lens_default();
                 if let (View::Develop, Some(d)) = (self.view, &mut self.dev) {
                     let before = d.params.clone();
                     match a {
@@ -1131,7 +1136,12 @@ impl LumenApp {
                                 d.params = p;
                             }
                         }
-                        _ => d.params = lumen_develop::Params::default(),
+                        _ => {
+                            d.params = lumen_develop::Params::default();
+                            if let Some(v) = lens_def {
+                                lens_defaults::apply(&mut d.params, v);
+                            }
+                        }
                     }
                     if d.params != before {
                         d.undo.push(before);
@@ -1662,9 +1672,11 @@ impl LumenApp {
             Flag::None => {}
         }
         let p = ui.painter_at(area);
-        let galley_pos = area.left_top() + vec2(14.0, 12.0);
-        p.text(galley_pos + vec2(1.0, 1.0), Align2::LEFT_TOP, &text, FontId::proportional(15.0), Color32::BLACK);
-        p.text(galley_pos, Align2::LEFT_TOP, &text, FontId::proportional(15.0), Color32::WHITE);
+        // A dark card, as in Edit, so the text reads on any photo and in either theme.
+        let g = p.layout_no_wrap(text, FontId::proportional(14.0), Color32::WHITE);
+        let at = area.left_top() + vec2(12.0, 10.0);
+        p.rect_filled(Rect::from_min_size(at, g.size() + vec2(20.0, 10.0)), 6.0, Color32::from_black_alpha(130));
+        p.galley(at + vec2(10.0, 5.0), g, Color32::WHITE);
     }
 }
 

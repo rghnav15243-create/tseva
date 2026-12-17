@@ -29,6 +29,8 @@ mod workflow;
 mod retouch;
 mod view_menus;
 mod library;
+mod organize;
+mod folders;
 
 /// GPU memory guard: ~384x256 RGBA thumbnails, about 400 KB each.
 const MAX_THUMB_TEXTURES: usize = 1200;
@@ -154,6 +156,8 @@ enum Action {
     DevTab(usize),
     /// Show the selected photo in Explorer.
     Reveal,
+    /// Folders panel, keyword sets, capture time, auto-stack by similarity (organize.rs).
+    Lib(organize::LibAction),
 }
 
 struct ImportJob {
@@ -489,6 +493,17 @@ impl LumenApp {
         if mode == "grid-library" && self.shot.as_ref().is_some_and(|s| s.1 == 5) {
             (self.show_filter_bar, self.show_meta) = (true, true);
         }
+        // The Folders panel and the metadata panel with the IPTC fields; -capture adds the
+        // Edit Capture Time dialog, -kwset the keyword set editor.
+        if mode.starts_with("library-folders") && self.shot.as_ref().is_some_and(|s| s.1 == 5) {
+            (self.lib.show_folders, self.show_meta) = (true, true);
+            ctx.data_mut(|m| m.insert_persisted(egui::Id::unique(("section", "IPTC")), true));
+            match mode.as_str() {
+                "library-folders-capture" => self.run_lib_action(ctx, organize::LibAction::CaptureTime),
+                "library-folders-kwset" => self.run_lib_action(ctx, organize::LibAction::EditKeywordSet),
+                _ => {}
+            }
+        }
         if mode == "export" && self.shot.as_ref().is_some_and(|s| s.1 == 5) && self.selected.is_some() {
             self.open_export_dialog();
         }
@@ -788,8 +803,9 @@ impl LumenApp {
                 }
                 if r.added > 0 {
                     // New photos may have brought keywords and titles from XMP sidecars.
-                    self.lib = library::LibData::load(&self.catalog);
+                    self.lib.reload(&self.catalog);
                 }
+                self.lib.reload_folders(&self.catalog);
                 self.reload_records();
                 if let Some(folder) = &self.folder {
                     self.analyses = self.catalog.analyses_in_folder(folder, self.ai_available).unwrap_or_default();
@@ -937,6 +953,13 @@ impl LumenApp {
                     Key::F if modifiers.shift && !modifiers.alt => Action::ToggleFocus,
                     Key::Y if modifiers.alt && !modifiers.shift => Action::SplitViewVertical,
                     Key::B if modifiers.shift && !modifiers.alt => Action::ToggleBestOnly,
+                    // Alt+1..9: a keyword of the active keyword set; Alt+0: the next set.
+                    _ if modifiers.alt && !modifiers.shift && Self::digit(physical_key.unwrap_or(*key)).is_some() => {
+                        match Self::digit(physical_key.unwrap_or(*key)).unwrap() {
+                            0 => Action::Lib(organize::LibAction::NextKeywordSet),
+                            d => Action::Lib(organize::LibAction::KeywordSlot(d)),
+                        }
+                    }
                     // Shift + a marking key: mark, then go to the next photo. Digits by their
                     // physical key (Shift+1 types "!").
                     _ if modifiers.shift && !modifiers.alt => match Self::mark_action(physical_key.unwrap_or(*key)) {
@@ -946,6 +969,7 @@ impl LumenApp {
                     // Shift/Alt + letter belong to the tools (Shift+M radial mask, …).
                     _ if modifiers.shift || modifiers.alt => continue,
                     Key::B => Action::QuickCollection,
+                    Key::F7 => Action::Lib(organize::LibAction::FoldersPanel),
                     Key::S => Action::ToggleStack,
                     Key::OpenBracket => Action::RateBy(-1),
                     Key::CloseBracket => Action::RateBy(1),
@@ -971,6 +995,11 @@ impl LumenApp {
             }
             out
         })
+    }
+
+    fn digit(k: Key) -> Option<u8> {
+        let keys = [Key::Num0, Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+        keys.iter().position(|x| *x == k).map(|d| d as u8)
     }
 
     /// The action of a marking key (stars, labels, flags), if it is one.
@@ -1024,6 +1053,7 @@ impl LumenApp {
             Action::ToggleStack => {}
             Action::AllStacks(c) => self.set_all_stacks(c),
             Action::AutoStack(s) => self.auto_stack(s),
+            Action::Lib(a) => self.run_lib_action(ctx, a),
             Action::ReadXmp => self.read_xmp(),
             Action::DeselectAll => {
                 self.also.clear();
@@ -1652,6 +1682,7 @@ impl eframe::App for LumenApp {
         self.poll_analysis();
         self.poll_export();
         self.poll_edited_thumbs();
+        self.poll_fingerprints();
         self.recompute_groups();
         self.autosave(ctx);
         for a in Self::collect_actions(ctx) {
@@ -1693,6 +1724,14 @@ impl eframe::App for LumenApp {
                     .show(root, |ui| self.filmstrip(ui));
             }
         }
+        if self.lib.show_folders && matches!(self.view, View::Grid | View::Loupe) {
+            egui::Panel::left("folders")
+                .resizable(true)
+                .default_size(240.0)
+                .size_range(180.0..=420.0)
+                .frame(egui::Frame::new().fill(theme::panel()).inner_margin(egui::Margin { left: 10, right: 8, top: 8, bottom: 4 }))
+                .show(root, |ui| self.folders_panel(ctx, ui));
+        }
         if self.show_meta && matches!(self.view, View::Grid | View::Loupe) && !self.visible.is_empty() {
             egui::Panel::right("metadata")
                 .resizable(false)
@@ -1728,9 +1767,10 @@ impl eframe::App for LumenApp {
         self.remove_dialog_ui(ctx);
         self.prompt_ui(ctx);
         self.keyword_dialog_ui(ctx);
+        self.organize_dialogs_ui(ctx);
         self.screenshot_hook(ctx);
         // Keep polling while background work is running.
-        if self.import.is_some() || self.analyzer.is_some() || self.export.is_some() || self.dev.as_ref().is_some_and(|d| d.is_loading()) {
+        if self.import.is_some() || self.analyzer.is_some() || self.export.is_some() || self.fingerprinting() || self.dev.as_ref().is_some_and(|d| d.is_loading()) {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }

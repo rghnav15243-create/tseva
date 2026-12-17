@@ -1,11 +1,13 @@
 //! Library organisation kept in the catalog: collections (plain, smart, the Quick
-//! Collection), keywords, title and caption, stacks, and XMP sidecars.
+//! Collection), keywords, title, caption and IPTC fields, capture-time edits, stacks,
+//! folder favourites and labels, visual fingerprints, and XMP sidecars.
 //! Photo ids may be negative (virtual copies): each copy has its own keywords,
 //! collections and stack place.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use lumen_cull::{Fingerprint, HIST_LEN, LOOK_LEN};
 use rusqlite::{params, OptionalExtension};
 
 use crate::xmp::{self, XmpData};
@@ -47,6 +49,147 @@ pub struct Stack {
     pub collapsed: bool,
     /// Photo ids, the top photo first.
     pub members: Vec<i64>,
+}
+
+/// The text fields of the metadata panel: title and caption plus the main IPTC fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MetaField {
+    Title,
+    Caption,
+    Creator,
+    Copyright,
+    Headline,
+    City,
+    State,
+    Country,
+    Location,
+}
+
+impl MetaField {
+    pub const ALL: [MetaField; 9] = [
+        MetaField::Title,
+        MetaField::Caption,
+        MetaField::Headline,
+        MetaField::Creator,
+        MetaField::Copyright,
+        MetaField::Location,
+        MetaField::City,
+        MetaField::State,
+        MetaField::Country,
+    ];
+
+    fn column(self) -> &'static str {
+        match self {
+            MetaField::Title => "title",
+            MetaField::Caption => "caption",
+            MetaField::Creator => "creator",
+            MetaField::Copyright => "copyright",
+            MetaField::Headline => "headline",
+            MetaField::City => "city",
+            MetaField::State => "state",
+            MetaField::Country => "country",
+            MetaField::Location => "location",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MetaField::Title => "Title",
+            MetaField::Caption => "Caption",
+            MetaField::Creator => "Creator",
+            MetaField::Copyright => "Copyright",
+            MetaField::Headline => "Headline",
+            MetaField::City => "City",
+            MetaField::State => "State / Province",
+            MetaField::Country => "Country",
+            MetaField::Location => "Sublocation",
+        }
+    }
+}
+
+/// A photo's metadata-panel text, one string per [MetaField].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Meta {
+    pub fields: [String; 9],
+}
+
+impl Meta {
+    fn idx(f: MetaField) -> usize {
+        MetaField::ALL.iter().position(|x| *x == f).unwrap()
+    }
+    pub fn get(&self, f: MetaField) -> &str {
+        &self.fields[Self::idx(f)]
+    }
+    pub fn set(&mut self, f: MetaField, v: impl Into<String>) {
+        self.fields[Self::idx(f)] = v.into();
+    }
+    pub fn is_empty(&self) -> bool {
+        self.fields.iter().all(|f| f.is_empty())
+    }
+}
+
+/// A folder of the catalog as the Folders panel shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FolderInfo {
+    pub path: PathBuf,
+    /// Photos directly in it.
+    pub count: usize,
+    pub favorite: bool,
+    pub label: ColorLabel,
+}
+
+/// "2026-12-15T14:03:22" from capture-time seconds (as XMP writes dates).
+pub fn format_capture_time(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let t = secs.rem_euclid(86_400);
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60)
+}
+
+/// Reads "2026-12-15 14:03:22" or "2026-12-15T14:03" (seconds, fractions and a time zone
+/// after them are optional and ignored) back into capture-time seconds.
+pub fn parse_capture_time(s: &str) -> Option<i64> {
+    let s = s.trim();
+    let (date, time) = match s.find(['T', ' ']) {
+        Some(i) => (&s[..i], s[i + 1..].trim()),
+        None => (s, ""),
+    };
+    let mut d = date.split('-').map(|v| v.trim().parse::<i64>().ok());
+    let (y, m, day) = (d.next()??, d.next()??, d.next()??);
+    if d.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // Cut a time zone (+01:00, Z) and fractions off the time.
+    let time = time.split(['+', 'Z', 'z']).next().unwrap_or("");
+    let time = match time.rfind('-') {
+        Some(i) if i > 0 => &time[..i],
+        _ => time,
+    };
+    let mut t = time.split(':').filter(|v| !v.trim().is_empty()).map(|v| v.trim().split('.').next().unwrap_or("").parse::<i64>().ok());
+    let hh = t.next().map_or(Some(0), |v| v)?;
+    let mm = t.next().map_or(Some(0), |v| v)?;
+    let ss = t.next().map_or(Some(0), |v| v)?;
+    if hh > 23 || mm > 59 || ss > 60 {
+        return None;
+    }
+    // Days from civil (Howard Hinnant's algorithm).
+    let y2 = if m <= 2 { y - 1 } else { y };
+    let era = y2.div_euclid(400);
+    let yoe = y2 - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hh * 3600 + mm * 60 + ss)
 }
 
 fn label_name(l: ColorLabel) -> Option<&'static str> {
@@ -105,6 +248,7 @@ impl Catalog {
                 "DELETE FROM image_keywords WHERE image_id = ?1",
                 "DELETE FROM meta WHERE image_id = ?1",
                 "DELETE FROM stack_members WHERE image_id = ?1",
+                "DELETE FROM fingerprints WHERE image_id = ?1",
             ] {
                 self.conn.execute(sql, [id])?;
             }
@@ -262,6 +406,26 @@ impl Catalog {
         rows.collect()
     }
 
+    /// Every photo's metadata-panel text (title, caption, IPTC) that has any.
+    pub fn metadata(&self) -> Result<HashMap<i64, Meta>, DbError> {
+        let cols: Vec<&str> = MetaField::ALL.iter().map(|f| f.column()).collect();
+        let sql = format!("SELECT image_id, {} FROM meta WHERE {}", cols.join(", "), cols.iter().map(|c| format!("{c} != ''")).collect::<Vec<_>>().join(" OR "));
+        let mut st = self.conn.prepare(&sql)?;
+        let rows = st.query_map([], |r| {
+            let mut m = Meta::default();
+            for (i, f) in m.fields.iter_mut().enumerate() {
+                *f = r.get(i + 1)?;
+            }
+            Ok((r.get::<_, i64>(0)?, m))
+        })?;
+        rows.collect()
+    }
+
+    /// Sets one metadata-panel field of these photos.
+    pub fn set_meta_field(&self, photos: &[i64], field: MetaField, v: &str) -> Result<(), DbError> {
+        self.set_meta(photos, field.column(), v)
+    }
+
     fn set_meta(&self, photos: &[i64], col: &str, v: &str) -> Result<(), DbError> {
         let tx = self.conn.unchecked_transaction()?;
         {
@@ -281,6 +445,142 @@ impl Catalog {
 
     pub fn set_caption(&self, photos: &[i64], caption: &str) -> Result<(), DbError> {
         self.set_meta(photos, "caption", caption)
+    }
+
+    // ------------------------------------------------------------ capture time
+
+    /// Sets photos' capture times ((photo, seconds) pairs). A virtual copy changes its
+    /// master photo, whose time it shares.
+    pub fn set_capture_times(&self, times: &[(i64, i64)]) -> Result<(), DbError> {
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut st = tx.prepare(
+                "UPDATE images SET capture_time = ?2 WHERE id = (CASE WHEN ?1 < 0 THEN (SELECT master FROM copies WHERE id = -?1) ELSE ?1 END)",
+            )?;
+            for (id, t) in times {
+                st.execute(params![*id, *t])?;
+            }
+        }
+        tx.commit()
+    }
+
+    /// Moves photos' capture times by `offset` seconds (each photo once, even if a virtual
+    /// copy of it is in the list too). Returns the (photo, new time) pairs.
+    pub fn shift_capture_times(&self, photos: &[i64], offset: i64) -> Result<Vec<(i64, i64)>, DbError> {
+        let mut masters = Vec::new();
+        for &id in photos {
+            let m = if id < 0 { self.conn.query_row("SELECT master FROM copies WHERE id = ?1", [-id], |r| r.get(0)).optional()? } else { Some(id) };
+            if let Some(m) = m.filter(|m| !masters.contains(m)) {
+                masters.push(m);
+            }
+        }
+        let mut out = Vec::new();
+        for m in masters {
+            if let Some(t) = self.conn.query_row("SELECT capture_time FROM images WHERE id = ?1", [m], |r| r.get::<_, i64>(0)).optional()? {
+                out.push((m, t + offset));
+            }
+        }
+        self.set_capture_times(&out)?;
+        Ok(out)
+    }
+
+    // ------------------------------------------------------------ folders
+
+    /// The catalog's folders with photo counts, favourites and colour labels, by path.
+    pub fn folder_infos(&self) -> Result<Vec<FolderInfo>, DbError> {
+        let mut st = self.conn.prepare(
+            "SELECT i.folder, COUNT(*), COALESCE(f.favorite, 0), COALESCE(f.label, 0)
+             FROM images i LEFT JOIN folders f ON f.path = i.folder GROUP BY i.folder ORDER BY i.folder",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(FolderInfo {
+                path: PathBuf::from(r.get::<_, String>(0)?),
+                count: r.get::<_, i64>(1)? as usize,
+                favorite: r.get::<_, i64>(2)? != 0,
+                label: ColorLabel::from_i64(r.get(3)?),
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn set_folder_favorite(&self, folder: &Path, on: bool) -> Result<(), DbError> {
+        self.conn.execute(
+            "INSERT INTO folders (path, favorite) VALUES (?1, ?2) ON CONFLICT(path) DO UPDATE SET favorite = excluded.favorite",
+            params![folder.to_string_lossy(), on as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_folder_label(&self, folder: &Path, label: ColorLabel) -> Result<(), DbError> {
+        self.conn.execute(
+            "INSERT INTO folders (path, label) VALUES (?1, ?2) ON CONFLICT(path) DO UPDATE SET label = excluded.label",
+            params![folder.to_string_lossy(), label as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Find Missing Folder: points every photo in `old` (and its subfolders) at the same
+    /// file under `new`, keeping marks, edits, keywords and everything else. Fails (and
+    /// changes nothing) if a photo with one of the new paths is already in the catalog.
+    /// Returns how many photos moved.
+    pub fn relink_folder(&self, old: &Path, new: &Path) -> Result<usize, DbError> {
+        let (old_s, new_s) = (old.to_string_lossy().into_owned(), new.to_string_lossy().into_owned());
+        let moved = |p: &str| -> Option<String> {
+            let rest = p.strip_prefix(old_s.as_str())?;
+            (rest.is_empty() || rest.starts_with(['\\', '/'])).then(|| format!("{new_s}{rest}"))
+        };
+        let tx = self.conn.unchecked_transaction()?;
+        let rows: Vec<(i64, String, String)> = {
+            let mut st = tx.prepare("SELECT id, path, folder FROM images")?;
+            let v: Vec<(i64, String, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
+            v.into_iter().filter(|(_, _, f)| moved(f).is_some()).collect()
+        };
+        {
+            let mut st = tx.prepare("UPDATE images SET path = ?2, folder = ?3 WHERE id = ?1")?;
+            for (id, path, folder) in &rows {
+                st.execute(params![id, moved(path).unwrap_or_else(|| path.clone()), moved(folder).unwrap()])?;
+            }
+            let folders: Vec<String> = tx.prepare("SELECT path FROM folders")?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+            for f in folders {
+                if let Some(n) = moved(&f) {
+                    tx.execute("UPDATE OR REPLACE folders SET path = ?2 WHERE path = ?1", params![f, n])?;
+                }
+            }
+            let excluded: Vec<String> = tx.prepare("SELECT path FROM excluded")?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+            for e in excluded {
+                if let Some(n) = moved(&e) {
+                    tx.execute("UPDATE OR REPLACE excluded SET path = ?2 WHERE path = ?1", params![e, n])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(rows.len())
+    }
+
+    // ------------------------------------------------------------ fingerprints
+
+    /// Every stored fingerprint with the file time it was made from.
+    pub fn fingerprints(&self) -> Result<HashMap<i64, (i64, Fingerprint)>, DbError> {
+        let mut st = self.conn.prepare("SELECT image_id, mtime, dhash, look, hist FROM fingerprints")?;
+        let mut out = HashMap::new();
+        for row in st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, Vec<u8>>(3)?, r.get::<_, Vec<u8>>(4)?)))? {
+            let (id, mtime, dhash, look, hist) = row?;
+            let (Ok(look), Ok(hist)) = (<[u8; LOOK_LEN]>::try_from(look.as_slice()), <[u8; HIST_LEN]>::try_from(hist.as_slice())) else { continue };
+            out.insert(id, (mtime, Fingerprint { dhash: dhash as u64, look, hist }));
+        }
+        Ok(out)
+    }
+
+    /// Stores fingerprints ((photo, file time, fingerprint)) in one transaction.
+    pub fn save_fingerprints(&self, items: &[(i64, i64, Fingerprint)]) -> Result<(), DbError> {
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut st = tx.prepare("INSERT OR REPLACE INTO fingerprints (image_id, mtime, dhash, look, hist) VALUES (?1, ?2, ?3, ?4, ?5)")?;
+            for (id, mtime, f) in items {
+                st.execute(params![id, mtime, f.dhash as i64, &f.look[..], &f.hist[..]])?;
+            }
+        }
+        tx.commit()
     }
 
     // ------------------------------------------------------------ stacks
@@ -344,23 +644,40 @@ impl Catalog {
             "SELECT k.name FROM image_keywords ik JOIN keywords k ON k.id = ik.keyword_id WHERE ik.image_id = ?1 ORDER BY k.name COLLATE NOCASE",
         )?;
         let keywords: Vec<String> = st.query_map([id], |r| r.get(0))?.collect::<Result<_, _>>()?;
-        let (title, caption): (String, String) = self
+        let cols: Vec<&str> = MetaField::ALL.iter().map(|f| f.column()).collect();
+        let m: Meta = self
             .conn
-            .query_row("SELECT title, caption FROM meta WHERE image_id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_row(&format!("SELECT {} FROM meta WHERE image_id = ?1", cols.join(", ")), [id], |r| {
+                let mut m = Meta::default();
+                for (i, f) in m.fields.iter_mut().enumerate() {
+                    *f = r.get(i)?;
+                }
+                Ok(m)
+            })
             .optional()?
             .unwrap_or_default();
         let rating = if r.flag == Flag::Rejected { -1 } else { r.rating as i32 };
+        let get = |f: MetaField| Some(m.get(f).to_string());
         let data = XmpData {
             rating: Some(rating),
             label: label_name(r.color_label).map(String::from),
             keywords,
-            title: Some(title),
-            caption: Some(caption),
+            title: get(MetaField::Title),
+            caption: get(MetaField::Caption),
+            creator: get(MetaField::Creator),
+            rights: get(MetaField::Copyright),
+            headline: get(MetaField::Headline),
+            city: get(MetaField::City),
+            state: get(MetaField::State),
+            country: get(MetaField::Country),
+            location: get(MetaField::Location),
+            date_time_original: (r.capture_time > 0).then(|| format_capture_time(r.capture_time)),
         };
         Ok(Some((r.path, data)))
     }
 
-    /// Writes the photo's rating, label, keywords, title and caption to its XMP sidecar.
+    /// Writes the photo's rating, label, keywords, title, caption, IPTC fields and capture
+    /// time to its XMP sidecar.
     /// Virtual copies have no file of their own and are skipped (Ok(None)).
     pub fn write_xmp(&self, id: i64) -> Result<Option<PathBuf>, String> {
         if id < 0 {
@@ -394,11 +711,26 @@ impl Catalog {
         if !d.keywords.is_empty() {
             self.add_keywords(&[id], &d.keywords)?;
         }
-        if let Some(t) = d.title.as_ref().filter(|t| !t.is_empty()) {
-            self.set_title(&[id], t)?;
+        for (f, v) in [
+            (MetaField::Title, &d.title),
+            (MetaField::Caption, &d.caption),
+            (MetaField::Creator, &d.creator),
+            (MetaField::Copyright, &d.rights),
+            (MetaField::Headline, &d.headline),
+            (MetaField::City, &d.city),
+            (MetaField::State, &d.state),
+            (MetaField::Country, &d.country),
+            (MetaField::Location, &d.location),
+        ] {
+            if let Some(v) = v.as_ref().filter(|v| !v.is_empty()) {
+                self.set_meta_field(&[id], f, v)?;
+            }
         }
-        if let Some(c) = d.caption.as_ref().filter(|c| !c.is_empty()) {
-            self.set_caption(&[id], c)?;
+        // A capture time edited in Lumen or Lightroom travels in the sidecar.
+        if let Some(t) = d.date_time_original.as_deref().and_then(parse_capture_time).filter(|t| *t > 0) {
+            if id > 0 {
+                self.set_capture_times(&[(id, t)])?;
+            }
         }
         Ok(())
     }
@@ -511,6 +843,8 @@ mod tests {
         c.set_color_label(id, ColorLabel::Green).unwrap();
         c.add_keywords(&[id], &["Dog".into()]).unwrap();
         c.set_title(&[id], "Rex").unwrap();
+        c.set_meta_field(&[id], MetaField::Country, "Belgium").unwrap();
+        c.set_capture_times(&[(id, 1_700_000_000)]).unwrap();
         let p = c.write_xmp(id).unwrap().unwrap();
         assert_eq!(p, dir.join("a.xmp"));
         // A fresh catalog picks the marks up from the sidecar.
@@ -524,6 +858,8 @@ mod tests {
         assert_eq!((r.rating, r.color_label), (3, ColorLabel::Green));
         assert_eq!(c2.image_keywords().unwrap()[&id2], vec!["Dog".to_string()]);
         assert_eq!(c2.titles().unwrap()[&id2].0, "Rex");
+        assert_eq!(c2.metadata().unwrap()[&id2].get(MetaField::Country), "Belgium");
+        assert_eq!(c2.image(id2).unwrap().unwrap().capture_time, 1_700_000_000);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -536,5 +872,88 @@ mod tests {
         assert_eq!(c.settings_with_prefix("filter_preset:").unwrap(), vec![("a".into(), "1".into()), ("B".into(), "2".into())]);
         c.delete_setting("filter_preset:a").unwrap();
         assert_eq!(c.settings_with_prefix("filter_preset:").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn capture_time_edits() {
+        let (c, ids) = cat_with(3); // capture times 0, 1, 2
+        let v = c.create_virtual_copy(ids[1], "").unwrap();
+        // The copy and its master move once, together.
+        let got = c.shift_capture_times(&[ids[1], v, ids[2]], 3600).unwrap();
+        assert_eq!(got, vec![(ids[1], 3601), (ids[2], 3602)]);
+        assert_eq!(c.image(v).unwrap().unwrap().capture_time, 3601);
+        c.shift_capture_times(&[ids[2]], -2).unwrap();
+        assert_eq!(c.image(ids[2]).unwrap().unwrap().capture_time, 3600);
+        c.set_capture_times(&[(ids[0], 1_700_000_000)]).unwrap();
+        // The folder is shown in capture order.
+        let order: Vec<i64> = c.images_in_folder(Path::new("d")).unwrap().iter().map(|r| r.id).collect();
+        assert_eq!(order, vec![ids[2], ids[1], v, ids[0]]);
+    }
+
+    #[test]
+    fn capture_time_text() {
+        assert_eq!(format_capture_time(1_700_000_000), "2023-11-14T22:13:20");
+        for t in [0, 951_782_400, 1_700_000_000, 4_102_444_799] {
+            assert_eq!(parse_capture_time(&format_capture_time(t)), Some(t));
+        }
+        assert_eq!(parse_capture_time("2023-11-14 22:13"), Some(1_700_000_000 - 20));
+        assert_eq!(parse_capture_time("2023-11-14T22:13:20.50+01:00"), Some(1_700_000_000));
+        assert_eq!(parse_capture_time("2023-11-14T22:13:20-05:00"), Some(1_700_000_000));
+        assert_eq!(parse_capture_time("2023-11-14"), Some(1_699_920_000));
+        assert_eq!(parse_capture_time("2023-13-14"), None);
+        assert_eq!(parse_capture_time("yesterday"), None);
+    }
+
+    #[test]
+    fn meta_fields() {
+        let (c, ids) = cat_with(2);
+        c.set_meta_field(&ids, MetaField::City, "Ghent").unwrap();
+        c.set_meta_field(&ids[..1], MetaField::Creator, "Ann").unwrap();
+        c.set_title(&ids[..1], "T").unwrap();
+        let m = c.metadata().unwrap();
+        assert_eq!((m[&ids[0]].get(MetaField::City), m[&ids[0]].get(MetaField::Creator), m[&ids[0]].get(MetaField::Title)), ("Ghent", "Ann", "T"));
+        assert_eq!(m[&ids[1]].get(MetaField::Creator), "");
+        c.set_meta_field(&ids[1..], MetaField::City, "").unwrap();
+        assert!(!c.metadata().unwrap().contains_key(&ids[1]));
+        assert_eq!(c.titles().unwrap()[&ids[0]].0, "T");
+    }
+
+    #[test]
+    fn folders_and_relink() {
+        let c = Catalog::open_in_memory().unwrap();
+        for (path, folder) in [("old/a.ARW", "old"), ("old/sub/b.ARW", "old/sub"), ("older/c.ARW", "older")] {
+            c.conn.execute("INSERT INTO images (path, folder, file_name, file_size, mtime) VALUES (?1, ?2, 'x', 1, 1)", params![path, folder]).unwrap();
+        }
+        let a = c.images_in_folder(Path::new("old")).unwrap()[0].id;
+        c.set_rating(a, 4).unwrap();
+        c.set_folder_favorite(Path::new("old"), true).unwrap();
+        c.set_folder_label(Path::new("old"), ColorLabel::Green).unwrap();
+        c.set_folder_label(Path::new("older"), ColorLabel::Red).unwrap();
+        let f = c.folder_infos().unwrap();
+        assert_eq!(f.len(), 3);
+        assert_eq!((f[0].path.as_path(), f[0].count, f[0].favorite, f[0].label), (Path::new("old"), 1, true, ColorLabel::Green));
+        assert!(!f[1].favorite);
+        // Relinking "old" moves its subfolder too, but not "older"; marks stay.
+        assert_eq!(c.relink_folder(Path::new("old"), Path::new("new")).unwrap(), 2);
+        let f = c.folder_infos().unwrap();
+        let names: Vec<&Path> = f.iter().map(|f| f.path.as_path()).collect();
+        assert_eq!(names, vec![Path::new("new"), Path::new("new/sub"), Path::new("older")]);
+        assert!(f[0].favorite && f[0].label == ColorLabel::Green);
+        let r = c.image(a).unwrap().unwrap();
+        assert_eq!((r.path, r.rating), (PathBuf::from("new/a.ARW"), 4));
+        // A clash with a photo already in the catalog changes nothing.
+        c.conn.execute("INSERT INTO images (path, folder, file_name, file_size, mtime) VALUES ('x/a.ARW', 'x', 'a', 1, 1)", []).unwrap();
+        assert!(c.relink_folder(Path::new("new"), Path::new("x")).is_err());
+        assert_eq!(c.image(a).unwrap().unwrap().path, PathBuf::from("new/a.ARW"));
+    }
+
+    #[test]
+    fn fingerprints_roundtrip() {
+        let (c, ids) = cat_with(2);
+        let fp = Fingerprint { dhash: u64::MAX - 5, look: [7; LOOK_LEN], hist: [3; HIST_LEN] };
+        c.save_fingerprints(&[(ids[0], 99, fp)]).unwrap();
+        assert_eq!(c.fingerprints().unwrap()[&ids[0]], (99, fp));
+        c.exclude_files(&[PathBuf::from("d/0.ARW")]).unwrap();
+        assert!(c.fingerprints().unwrap().is_empty());
     }
 }

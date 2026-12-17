@@ -13,7 +13,7 @@ pub use rusqlite::Error as DbError;
 
 mod library;
 pub mod xmp;
-pub use library::{Collection, CollectionKind, Stack};
+pub use library::{format_capture_time, parse_capture_time, Collection, CollectionKind, FolderInfo, Meta, MetaField, Stack};
 
 #[derive(Debug)]
 pub enum ImportError {
@@ -121,7 +121,7 @@ pub struct Catalog {
 
 /// The catalog's layout version (PRAGMA user_version). Older catalogs are brought up to
 /// date when opened; nothing in them is lost.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS images (
@@ -189,9 +189,16 @@ CREATE TABLE IF NOT EXISTS image_keywords (
 );
 CREATE INDEX IF NOT EXISTS image_keywords_by_keyword ON image_keywords(keyword_id);
 CREATE TABLE IF NOT EXISTS meta (
-    image_id INTEGER PRIMARY KEY,
-    title    TEXT NOT NULL DEFAULT '',
-    caption  TEXT NOT NULL DEFAULT ''
+    image_id  INTEGER PRIMARY KEY,
+    title     TEXT NOT NULL DEFAULT '',
+    caption   TEXT NOT NULL DEFAULT '',
+    creator   TEXT NOT NULL DEFAULT '',
+    copyright TEXT NOT NULL DEFAULT '',
+    headline  TEXT NOT NULL DEFAULT '',
+    city      TEXT NOT NULL DEFAULT '',
+    state     TEXT NOT NULL DEFAULT '',
+    country   TEXT NOT NULL DEFAULT '',
+    location  TEXT NOT NULL DEFAULT ''
 );
 -- kind: 0 collection, 1 smart collection (filter), 2 the Quick Collection.
 CREATE TABLE IF NOT EXISTS collections (
@@ -210,6 +217,20 @@ CREATE TABLE IF NOT EXISTS stack_members (
     image_id INTEGER PRIMARY KEY,
     stack    INTEGER NOT NULL,
     pos      INTEGER NOT NULL
+);
+-- Version 3: the Folders panel's favourites and colour labels (by folder path), and
+-- visual fingerprints for Auto-Stack by similarity (redone when the file changes).
+CREATE TABLE IF NOT EXISTS folders (
+    path     TEXT PRIMARY KEY,
+    favorite INTEGER NOT NULL DEFAULT 0,
+    label    INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS fingerprints (
+    image_id INTEGER PRIMARY KEY,
+    mtime    INTEGER NOT NULL,
+    dhash    INTEGER NOT NULL,
+    look     BLOB NOT NULL,
+    hist     BLOB NOT NULL
 );
 ";
 
@@ -292,7 +313,14 @@ impl Catalog {
                 conn.execute_batch(&format!("ALTER TABLE analysis ADD COLUMN {col} {def}"))?;
             }
         }
-        // Version 1 catalogs (no library tables) got them from SCHEMA above.
+        // Version 2 catalogs: the IPTC fields of the metadata panel.
+        for col in ["creator", "copyright", "headline", "city", "state", "country", "location"] {
+            let exists: bool = conn.prepare("SELECT 1 FROM pragma_table_info('meta') WHERE name = ?1")?.exists([col])?;
+            if !exists {
+                conn.execute_batch(&format!("ALTER TABLE meta ADD COLUMN {col} TEXT NOT NULL DEFAULT ''"))?;
+            }
+        }
+        // Version 1 and 2 catalogs got the newer tables from SCHEMA above.
         let v: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if v < SCHEMA_VERSION {
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -766,6 +794,46 @@ mod tests {
         assert!(c.collections().unwrap().is_empty());
         let v: i64 = c.conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
         assert_eq!(v, SCHEMA_VERSION);
+        drop(c);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A version 2 catalog (library tables, no IPTC columns, folders or fingerprints)
+    /// opens with its titles intact and gains the new fields.
+    #[test]
+    fn version2_catalog_migrates() {
+        let path = std::env::temp_dir().join(format!("lumen-migrate2-{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE images (id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, folder TEXT NOT NULL, file_name TEXT NOT NULL,
+                    file_size INTEGER NOT NULL, mtime INTEGER NOT NULL, capture_time INTEGER NOT NULL DEFAULT 0,
+                    camera TEXT NOT NULL DEFAULT '', lens TEXT NOT NULL DEFAULT '', iso REAL NOT NULL DEFAULT 0,
+                    shutter REAL NOT NULL DEFAULT 0, aperture REAL NOT NULL DEFAULT 0, focal_len REAL NOT NULL DEFAULT 0,
+                    width INTEGER NOT NULL DEFAULT 0, height INTEGER NOT NULL DEFAULT 0, flip INTEGER NOT NULL DEFAULT 0,
+                    rating INTEGER NOT NULL DEFAULT 0, flag INTEGER NOT NULL DEFAULT 0, color_label INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE meta (image_id INTEGER PRIMARY KEY, title TEXT NOT NULL DEFAULT '', caption TEXT NOT NULL DEFAULT '');
+                 INSERT INTO images (path, folder, file_name, file_size, mtime) VALUES ('d/a.ARW', 'd', 'a.ARW', 1, 1);
+                 INSERT INTO meta (image_id, title, caption) VALUES (1, 'Old title', 'Old caption');
+                 PRAGMA user_version = 2;",
+            )
+            .unwrap();
+        }
+        let c = Catalog::open(&path).unwrap();
+        assert_eq!(c.titles().unwrap()[&1], ("Old title".to_string(), "Old caption".to_string()));
+        c.set_meta_field(&[1], MetaField::Country, "Belgium").unwrap();
+        let m = c.metadata().unwrap();
+        assert_eq!((m[&1].get(MetaField::Title), m[&1].get(MetaField::Country)), ("Old title", "Belgium"));
+        c.set_folder_favorite(Path::new("d"), true).unwrap();
+        assert!(c.folder_infos().unwrap()[0].favorite);
+        assert!(c.fingerprints().unwrap().is_empty());
+        let v: i64 = c.conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v, 3);
+        drop(c);
+        // Opening again is a no-op.
+        let c = Catalog::open(&path).unwrap();
+        assert_eq!(c.metadata().unwrap()[&1].get(MetaField::Country), "Belgium");
         drop(c);
         let _ = std::fs::remove_file(&path);
     }

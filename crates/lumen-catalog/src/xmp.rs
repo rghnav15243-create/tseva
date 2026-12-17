@@ -1,6 +1,8 @@
 //! XMP sidecars: the small text files next to a RAW that Lightroom, Bridge, Capture One
 //! and darktable read. Lumen writes rating, colour label, keywords, title and caption
-//! (xmp:Rating, xmp:Label, dc:subject, dc:title, dc:description) and reads them back.
+//! (xmp:Rating, xmp:Label, dc:subject, dc:title, dc:description), the main IPTC fields
+//! (dc:creator, dc:rights, photoshop:Headline/City/State/Country, Iptc4xmpCore:Location)
+//! and the capture time (exif:DateTimeOriginal), and reads them back.
 //! A sidecar written by another program keeps everything else it holds (develop
 //! settings and so on): only these fields are replaced.
 
@@ -16,10 +18,31 @@ pub struct XmpData {
     pub keywords: Vec<String>,
     pub title: Option<String>,
     pub caption: Option<String>,
+    pub creator: Option<String>,
+    /// Copyright notice.
+    pub rights: Option<String>,
+    pub headline: Option<String>,
+    pub city: Option<String>,
+    pub state: Option<String>,
+    pub country: Option<String>,
+    /// Sublocation.
+    pub location: Option<String>,
+    /// "2026-12-15T14:03:22".
+    pub date_time_original: Option<String>,
 }
 
 const NS_XMP: &str = "http://ns.adobe.com/xap/1.0/";
 const NS_DC: &str = "http://purl.org/dc/elements/1.1/";
+const NS_PS: &str = "http://ns.adobe.com/photoshop/1.0/";
+const NS_IPTC: &str = "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/";
+const NS_EXIF: &str = "http://ns.adobe.com/exif/1.0/";
+
+/// Fields written as plain attributes besides rating and label.
+const SIMPLE: [&str; 6] = ["photoshop:Headline", "photoshop:City", "photoshop:State", "photoshop:Country", "Iptc4xmpCore:Location", "exif:DateTimeOriginal"];
+
+fn simple_values(d: &XmpData) -> [&Option<String>; 6] {
+    [&d.headline, &d.city, &d.state, &d.country, &d.location, &d.date_time_original]
+}
 
 /// The sidecar Lumen writes: the photo's name with .xmp (as Lightroom names it).
 pub fn sidecar_path(raw: &Path) -> PathBuf {
@@ -165,12 +188,22 @@ fn list_items(xml: &str) -> Vec<String> {
 /// Reads Lumen's fields from a sidecar's text. Missing fields stay None / empty.
 pub fn parse(xml: &str) -> XmpData {
     let field = |name: &str| attr(xml, name).or_else(|| element(xml, name).map(|s| unescape(s.trim())));
+    let text = |name: &str| field(name).filter(|s| !s.is_empty());
+    let first = |tag: &str| element(xml, tag).and_then(|s| list_items(s).into_iter().next());
     XmpData {
         rating: field("xmp:Rating").and_then(|v| v.trim().parse::<f32>().ok()).map(|v| (v.round() as i32).clamp(-1, 5)),
-        label: field("xmp:Label").filter(|s| !s.is_empty()),
+        label: text("xmp:Label"),
         keywords: element(xml, "dc:subject").map(list_items).unwrap_or_default(),
-        title: element(xml, "dc:title").and_then(|s| list_items(s).into_iter().next()),
-        caption: element(xml, "dc:description").and_then(|s| list_items(s).into_iter().next()),
+        title: first("dc:title"),
+        caption: first("dc:description"),
+        creator: first("dc:creator"),
+        rights: first("dc:rights"),
+        headline: text("photoshop:Headline"),
+        city: text("photoshop:City"),
+        state: text("photoshop:State"),
+        country: text("photoshop:Country"),
+        location: text("Iptc4xmpCore:Location"),
+        date_time_original: text("exif:DateTimeOriginal"),
     }
 }
 
@@ -181,6 +214,11 @@ fn attrs_text(d: &XmpData) -> String {
     }
     if let Some(l) = d.label.as_ref().filter(|l| !l.is_empty()) {
         s += &format!("\n   xmp:Label=\"{}\"", escape(l));
+    }
+    for (name, v) in SIMPLE.iter().zip(simple_values(d)) {
+        if let Some(v) = v.as_ref().filter(|v| !v.is_empty()) {
+            s += &format!("\n   {name}=\"{}\"", escape(v));
+        }
     }
     s
 }
@@ -193,6 +231,12 @@ fn elements_text(d: &XmpData) -> String {
     }
     if let Some(c) = d.caption.as_ref().filter(|c| !c.is_empty()) {
         s += &alt("dc:description", c);
+    }
+    if let Some(c) = d.rights.as_ref().filter(|c| !c.is_empty()) {
+        s += &alt("dc:rights", c);
+    }
+    if let Some(c) = d.creator.as_ref().filter(|c| !c.is_empty()) {
+        s += &format!("\n   <dc:creator>\n    <rdf:Seq>\n     <rdf:li>{}</rdf:li>\n    </rdf:Seq>\n   </dc:creator>", escape(c));
     }
     if !d.keywords.is_empty() {
         s += "\n   <dc:subject>\n    <rdf:Bag>";
@@ -210,7 +254,7 @@ pub fn render(d: &XmpData) -> String {
         "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n\
 <x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"Lumen\">\n\
  <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n\
-  <rdf:Description rdf:about=\"\"\n   xmlns:xmp=\"{NS_XMP}\"\n   xmlns:dc=\"{NS_DC}\"{}>{}\n\
+  <rdf:Description rdf:about=\"\"\n   xmlns:xmp=\"{NS_XMP}\"\n   xmlns:dc=\"{NS_DC}\"\n   xmlns:photoshop=\"{NS_PS}\"\n   xmlns:Iptc4xmpCore=\"{NS_IPTC}\"\n   xmlns:exif=\"{NS_EXIF}\"{}>{}\n\
   </rdf:Description>\n\
  </rdf:RDF>\n\
 </x:xmpmeta>\n\
@@ -294,10 +338,10 @@ fn tag_end(xml: &str, start: usize) -> Option<usize> {
 /// None if the file has no rdf:Description to put them in.
 pub fn merge(existing: &str, d: &XmpData) -> Option<String> {
     let mut xml = existing.to_string();
-    for a in ["xmp:Rating", "xmp:Label"] {
+    for a in ["xmp:Rating", "xmp:Label"].into_iter().chain(SIMPLE) {
         strip_attr(&mut xml, a);
     }
-    for t in ["xmp:Rating", "xmp:Label", "dc:subject", "dc:title", "dc:description"] {
+    for t in ["xmp:Rating", "xmp:Label", "dc:subject", "dc:title", "dc:description", "dc:creator", "dc:rights"].into_iter().chain(SIMPLE) {
         strip_element(&mut xml, t);
     }
     let start = xml.find("<rdf:Description")?;
@@ -309,8 +353,10 @@ pub fn merge(existing: &str, d: &XmpData) -> Option<String> {
     if !head.contains("xmlns:xmp=") {
         add += &format!("\n   xmlns:xmp=\"{NS_XMP}\"");
     }
-    if !head.contains("xmlns:dc=") {
-        add += &format!("\n   xmlns:dc=\"{NS_DC}\"");
+    for (prefix, ns) in [("dc", NS_DC), ("photoshop", NS_PS), ("Iptc4xmpCore", NS_IPTC), ("exif", NS_EXIF)] {
+        if !head.contains(&format!("xmlns:{prefix}=")) {
+            add += &format!("\n   xmlns:{prefix}=\"{ns}\"");
+        }
     }
     add += &attrs_text(d);
     let body = elements_text(d);
@@ -351,6 +397,14 @@ mod tests {
             keywords: vec!["Beach".into(), "Tom & Ann".into()],
             title: Some("Sunset <1>".into()),
             caption: Some("At the \"pier\"".into()),
+            creator: Some("Ann Lee".into()),
+            rights: Some("(c) 2026 Ann Lee".into()),
+            headline: Some("Evening".into()),
+            city: Some("Ghent".into()),
+            state: Some("East Flanders".into()),
+            country: Some("Belgium".into()),
+            location: Some("Graslei".into()),
+            date_time_original: Some("2026-12-15T14:03:22".into()),
         }
     }
 

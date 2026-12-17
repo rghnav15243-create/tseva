@@ -200,7 +200,7 @@ pub struct LumenApp {
     import: Option<ImportJob>,
     status: String,
     /// Test hook: $LUMEN_SCREENSHOT=<file.png> saves the window once loaded, then exits.
-    /// $LUMEN_SCREENSHOT_VIEW=loupe|zoom picks the view.
+    /// $LUMEN_SCREENSHOT_VIEW=loupe|zoom|grid-library|export|… picks the view.
     shot: Option<(PathBuf, u32, bool)>,
     ctx: egui::Context,
     analyses: HashMap<i64, lumen_cull::Analysis>,
@@ -465,6 +465,12 @@ impl LumenApp {
                 self.open_import();
                 self.import_source(f);
             }
+        }
+        if mode == "grid-library" && self.shot.as_ref().is_some_and(|s| s.1 == 5) {
+            (self.show_filter_bar, self.show_meta) = (true, true);
+        }
+        if mode == "export" && self.shot.as_ref().is_some_and(|s| s.1 == 5) && self.selected.is_some() {
+            self.open_export_dialog();
         }
         if mode == "catalog-new" && self.shot.as_ref().is_some_and(|s| s.1 == 5) {
             self.open_catalog_dialog(false);

@@ -269,4 +269,19 @@ void lumen_raw_free_image(LumenImage *img) {
     }
 }
 
+// A local date and time ("as the camera wrote it") to a Unix time, the way LibRaw turns EXIF
+// dates into timestamps (mktime), so JPEG/HEIC capture times match the RAW files'.
+long long lumen_mktime_local(int y, int mo, int d, int h, int mi, int s) {
+    struct tm t;
+    std::memset(&t, 0, sizeof(t));
+    t.tm_year = y - 1900;
+    t.tm_mon = mo - 1;
+    t.tm_mday = d;
+    t.tm_hour = h;
+    t.tm_min = mi;
+    t.tm_sec = s;
+    t.tm_isdst = -1;
+    return (long long)mktime(&t);
+}
+
 } // extern "C"

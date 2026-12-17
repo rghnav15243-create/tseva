@@ -1359,8 +1359,9 @@ impl LumenApp {
             let tint = if r.flag == Flag::Rejected { Color32::from_gray(70) } else { Color32::WHITE };
             photo = fit(tex.resolution_vec2(), img_area);
             p.image(tex.id(), photo, UV, tint);
-        } else if self.failed.contains_key(&r.id) {
-            p.text(img_area.center(), Align2::CENTER_CENTER, "Unreadable", FontId::proportional(13.0), Color32::LIGHT_RED);
+        } else if let Some(e) = self.failed.get(&r.id) {
+            let msg = if e.contains("HEIF") { "Needs HEIF extension" } else { "Unreadable" };
+            p.text(img_area.center(), Align2::CENTER_CENTER, msg, FontId::proportional(13.0), Color32::LIGHT_RED);
         } else {
             p.rect_filled(fit(vec2(3.0, 2.0), img_area), 2.0, Color32::from_gray(45));
         }

@@ -8,3 +8,12 @@ links = "lumen_libraw"
 
 [build-dependencies]
 cc = "1"
+
+[dependencies]
+# JPEG / PNG / TIFF photos (decoded here so every part of Lumen can open them like a RAW).
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff"] }
+kamadak-exif = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+# HEIC / HEIF through Windows Imaging Component (needs the HEIF Image Extensions).
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Imaging", "Win32_System_Com", "Win32_System_Com_StructuredStorage"] }

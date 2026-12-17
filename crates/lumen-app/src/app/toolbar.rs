@@ -49,6 +49,7 @@ impl LumenApp {
                 };
                 let folders = self.catalog.folders().unwrap_or_default();
                 let mut open = None;
+                let mut reopen = false;
                 let mut show = None;
                 let tip = match (self.shown, &self.folder) {
                     (Some(_), _) => "A collection: pick a folder or another collection here".to_string(),
@@ -65,6 +66,11 @@ impl LumenApp {
                             open = Some(p.clone());
                             ui.close();
                         }
+                    }
+                    let mut sub = self.catalog.include_subfolders();
+                    if ui.checkbox(&mut sub, "Include Subfolders").on_hover_text("A folder also shows the photos in its subfolders").changed() {
+                        let _ = self.catalog.set_include_subfolders(sub);
+                        reopen = true;
                     }
                     ui.separator();
                     if let Some(s) = self.collections_menu(ui) {
@@ -83,6 +89,11 @@ impl LumenApp {
                 .response
                 .on_hover_text(tip);
                 widgets::dim_text(ui, count);
+                if reopen && open.is_none() && self.shown.is_none() {
+                    if let Some(f) = self.folder.clone() {
+                        self.open_folder(ctx, f);
+                    }
+                }
                 if let Some(p) = open {
                     if Some(&p) != self.folder.as_ref() || self.shown.is_some() {
                         self.open_folder(ctx, p);

@@ -165,9 +165,8 @@ impl LumenApp {
             PhotoCmd::PasteSettings => self.apply(ctx, Action::Paste),
             PhotoCmd::Preset(name) => {
                 if let Some(p) = self.presets().into_iter().find(|p| format!("{}/{}", p.folder, p.name) == name) {
-                    let from = p.apply(&lumen_develop::Params::default());
                     let targets = self.selection();
-                    let n = self.apply_settings(&from, &p.groups, &targets);
+                    let n = self.apply_preset(&p, &targets);
                     self.status = format!("Applied {} to {n} photo{}", p.name, if n == 1 { "" } else { "s" });
                 }
             }

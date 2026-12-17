@@ -45,6 +45,8 @@ pub(super) struct ImportSettings {
     /// "Folder/Name" of a preset to apply, or empty.
     pub preset: String,
     pub best_after: bool,
+    /// Look in the source's subfolders too (a card's DCIM\100MSDCF…).
+    pub subfolders: bool,
 }
 
 impl ImportSettings {
@@ -64,6 +66,7 @@ impl ImportSettings {
             skip_dups: get("skip_dups").as_deref() != Some("0"),
             preset: get("preset").unwrap_or_default(),
             best_after: get("best_after").as_deref() == Some("1"),
+            subfolders: get("subfolders").as_deref() != Some("0"),
         }
     }
     pub(super) fn save(&self, c: &Catalog) {
@@ -73,14 +76,15 @@ impl ImportSettings {
             Mode::Move => "move",
         };
         let t = format!(
-            "mode={mode}\ndest={}\nsub={}\nsub_name={}\nrename={}\nskip_dups={}\npreset={}\nbest_after={}",
+            "mode={mode}\ndest={}\nsub={}\nsub_name={}\nrename={}\nskip_dups={}\npreset={}\nbest_after={}\nsubfolders={}",
             self.dest.as_ref().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default(),
             self.sub,
             self.sub_name.replace('\n', " "),
             u8::from(self.rename),
             u8::from(self.skip_dups),
             self.preset,
-            u8::from(self.best_after)
+            u8::from(self.best_after),
+            u8::from(self.subfolders)
         );
         let _ = c.set_setting("import.settings", &t);
     }
@@ -129,22 +133,6 @@ fn cards() -> Vec<PathBuf> {
     (b'D'..=b'Z').map(|l| PathBuf::from(format!("{}:\\", l as char))).filter(|d| d.join("DCIM").is_dir()).collect()
 }
 
-/// RAW files in `dir` and its subfolders (a card's DCIM\100MSDCF…), up to four levels.
-fn raw_files_deep(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
-    if let Ok(mut v) = lumen_catalog::list_raw_files(dir) {
-        out.append(&mut v);
-    }
-    if depth == 0 {
-        return;
-    }
-    if let Ok(rd) = std::fs::read_dir(dir) {
-        let mut subs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
-        subs.sort();
-        for s in subs {
-            raw_files_deep(&s, depth - 1, out);
-        }
-    }
-}
 
 /// (year, month, day) of a Unix time (UTC; capture times are stored as the camera wrote them).
 pub(super) fn ymd(secs: i64) -> (i64, u32, u32) {
@@ -192,9 +180,9 @@ impl LumenApp {
         let _ = self.catalog.set_setting("import.recent", &recent.join("\n"));
         let (tx, rx) = channel();
         let (cat_path, ctx) = (self.catalog_path.clone(), self.egui_ctx.clone());
+        let depth = if imp.settings.subfolders { lumen_catalog::SUBFOLDER_DEPTH } else { 0 };
         std::thread::spawn(move || {
-            let mut paths = Vec::new();
-            raw_files_deep(&dir, 4, &mut paths);
+            let paths = lumen_catalog::list_photo_files_deep(&dir, depth).unwrap_or_default();
             let cat = Catalog::open(&cat_path).ok();
             // Headers in parallel: capture time and orientation.
             let next = AtomicUsize::new(0);
@@ -327,15 +315,15 @@ impl LumenApp {
                     }
                     // What we learnt while culling counts; the preset goes on the new photos.
                     let p = self.presets().into_iter().find(|p| format!("{}/{}", p.folder, p.name) == preset);
-                    let by_path: HashMap<PathBuf, i64> = self.records.iter().filter(|r| r.id > 0).map(|r| (r.path.clone(), r.id)).collect();
+                    let by_path: HashMap<PathBuf, (i64, f32)> = self.records.iter().filter(|r| r.id > 0).map(|r| (r.path.clone(), (r.id, r.iso))).collect();
                     for (from, to) in &done.moved {
-                        let Some(id) = by_path.get(to) else { continue };
+                        let Some((id, iso)) = by_path.get(to) else { continue };
                         if let Some(a) = analyses.get(from) {
                             let _ = self.catalog.save_analysis(*id, a);
                             self.analyses.insert(*id, *a);
                         }
                         if let Some(p) = &p {
-                            let _ = self.catalog.set_edit_params(*id, &p.apply(&lumen_develop::Params::default()).to_text());
+                            let _ = self.catalog.set_edit_params(*id, &p.apply_iso(&lumen_develop::Params::default(), *iso).to_text());
                         }
                     }
                     self.groups_dirty = true;
@@ -431,7 +419,8 @@ impl LumenApp {
                 folders.sort();
                 folders.dedup();
                 for f in &folders {
-                    cat.import_folder(f, &|_, _| {}).map_err(|e| e.to_string())?;
+                    // Just the photos chosen: each folder on its own, never its subfolders.
+                    cat.import_folder_with(f, false, &|_, _| {}).map_err(|e| e.to_string())?;
                 }
                 Ok(ImportDone { folders, moved })
             })();
@@ -572,6 +561,12 @@ impl LumenApp {
             if ui.button("Choose…").clicked() {
                 choose = true;
             }
+            if ui.checkbox(&mut imp.settings.subfolders, "Include Subfolders").on_hover_text("Also import the photos in this folder's subfolders").changed() {
+                imp.settings.save(&self.catalog);
+                if source.is_none() {
+                    source = imp.source.clone();
+                }
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let n = imp.files.len();
                 let k = imp.files.iter().filter(|f| f.checked).count();
@@ -604,7 +599,7 @@ impl LumenApp {
                 let t = if imp.source.is_none() {
                     "Put in a memory card, or choose a folder of photos to import."
                 } else {
-                    "No RAW photos in this folder."
+                    if imp.settings.subfolders { "No photos in this folder or its subfolders." } else { "No photos in this folder. Tick Include Subfolders to look inside its subfolders." }
                 };
                 ui.label(RichText::new(t).size(15.0).color(theme::TEXT_DIM));
             });

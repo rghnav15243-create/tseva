@@ -1,0 +1,29 @@
+[package]
+name = "tseva-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "TSEVA photo organiser and editor"
+build = "build.rs"
+
+[[bin]]
+name = "tseva"
+path = "src/main.rs"
+
+[dependencies]
+raw-window-handle = "0.6"
+tseva-catalog = { path = "../tseva-catalog" }
+tseva-preview = { path = "../tseva-preview" }
+tseva-cull = { path = "../tseva-cull" }
+tseva-ai = { path = "../tseva-ai" }
+tseva-develop = { path = "../tseva-develop" }
+tseva-raw = { path = "../tseva-raw" }
+tseva-merge = { path = "../tseva-merge" }
+eframe = { version = "0.38", features = ["wgpu"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+rfd = "0.18"
+blake3 = "1"
+dirs = "7"
+
+[build-dependencies]
+embed-resource = "3"

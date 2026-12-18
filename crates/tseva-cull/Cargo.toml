@@ -1,0 +1,11 @@
+[package]
+name = "tseva-cull"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Assisted culling: image analysis, burst grouping, best-shot ranking"
+
+[dependencies]
+tseva-raw = { path = "../tseva-raw" }
+tseva-ai = { path = "../tseva-ai" }
+image = { version = "0.25", default-features = false, features = ["jpeg"] }

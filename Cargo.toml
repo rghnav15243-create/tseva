@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["crates/lumen-raw", "crates/lumen-catalog", "crates/lumen-preview", "crates/lumen-cull",
-    "crates/lumen-ai", "crates/lumen-develop", "crates/lumen-cli", "crates/lumen-app", "crates/tseva-setup", "crates/lumen-merge"]
+members = ["crates/tseva-raw", "crates/tseva-catalog", "crates/tseva-preview", "crates/tseva-cull",
+    "crates/tseva-ai", "crates/tseva-develop", "crates/tseva-cli", "crates/tseva-app", "crates/tseva-setup", "crates/tseva-merge"]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 

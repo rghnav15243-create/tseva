@@ -1,0 +1,14 @@
+[package]
+name = "tseva-catalog"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SQLite photo catalog for TSEVA"
+
+[dependencies]
+tseva-raw = { path = "../tseva-raw" }
+tseva-cull = { path = "../tseva-cull" }
+rusqlite = { version = "0.44", features = ["bundled"] }
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }

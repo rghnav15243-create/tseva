@@ -1,0 +1,12 @@
+[package]
+name = "tseva-merge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Photo Merge for TSEVA: HDR, panorama and flat-field correction"
+
+[dependencies]
+tseva-raw = { path = "../tseva-raw" }
+tseva-develop = { path = "../tseva-develop" }
+rayon = "1"
+jpeg-encoder = { version = "0.7", features = ["simd"] }

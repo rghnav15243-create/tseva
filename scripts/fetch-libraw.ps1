@@ -1,4 +1,4 @@
-# Downloads the LibRaw source (LGPL/CDDL) that lumen-raw compiles in.
+# Downloads the LibRaw source (LGPL/CDDL) that tseva-raw compiles in.
 # 0.21.x supports the Sony A7 III / A7 IV (incl. lossless compressed ARW) and Canon R10 (CR3).
 $ErrorActionPreference = 'Stop'
 $tag  = '0.21.3'

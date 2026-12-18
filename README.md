@@ -1,16 +1,16 @@
-# Lumen
+# TSEVA
 
 A fast, free RAW photo editor with assisted culling. See [PLAN.md](PLAN.md).
 
 ## Layout
-- `crates/lumen-app`: the viewer (`lumen.exe`): grid, loupe, 1:1 zoom, ratings, flags, colour labels
-- `crates/lumen-cull`: assisted culling: sharpness/exposure measurements, burst grouping, best-shot ranking
-- `crates/lumen-develop`: the editing pipeline (RAW → white balance, exposure, tone curve, colour; auto WB/tone; JPEG export)
-- `crates/lumen-ai`: local face/eye/smile/subject models (run with tract, pure Rust); fetch them with `scripts/fetch-models.ps1`
-- `crates/lumen-catalog`: SQLite catalog (metadata, ratings, flags, labels, analysis results)
-- `crates/lumen-preview`: thumbnails and screen previews from embedded JPEGs, with a disk cache
-- `crates/lumen-raw`: our own thin wrapper around LibRaw (C++ shim + safe Rust API)
-- `crates/lumen-cli`: developer tool for decoding, previewing, and benchmarking
+- `crates/tseva-app`: the viewer (`lumen.exe`): grid, loupe, 1:1 zoom, ratings, flags, colour labels
+- `crates/tseva-cull`: assisted culling: sharpness/exposure measurements, burst grouping, best-shot ranking
+- `crates/tseva-develop`: the editing pipeline (RAW → white balance, exposure, tone curve, colour; auto WB/tone; JPEG export)
+- `crates/tseva-ai`: local face/eye/smile/subject models (run with tract, pure Rust); fetch them with `scripts/fetch-models.ps1`
+- `crates/tseva-catalog`: SQLite catalog (metadata, ratings, flags, labels, analysis results)
+- `crates/tseva-preview`: thumbnails and screen previews from embedded JPEGs, with a disk cache
+- `crates/tseva-raw`: our own thin wrapper around LibRaw (C++ shim + safe Rust API)
+- `crates/tseva-cli`: developer tool for decoding, previewing, and benchmarking
 
 Build output goes to `C:/Users/User/.cache/lumen-target` (see `.cargo/config.toml`):
 inside the project folder the paths get too long for Windows.
@@ -47,7 +47,7 @@ for the reasons.
 | 6 7 8 9 | Red / yellow / green / blue label (press again to clear) |
 | Ctrl+O | Open folder |
 
-Data (catalog + thumbnail cache) lives in `%LOCALAPPDATA%\Lumen`, or `$LUMEN_DATA_DIR` if set.
+Data (catalog + thumbnail cache) lives in `%LOCALAPPDATA%\TSEVA`, or `$TSEVA_DATA_DIR` if set.
 - `third_party/LibRaw`: fetched by `scripts/fetch-libraw.ps1` (not committed)
 - `samples/`: your own RAW test files (not committed)
 
@@ -61,8 +61,8 @@ cargo build --release
 
 ## Try it
 ```powershell
-cargo run --release -p lumen-cli -- info samples/a7iv.ARW
-cargo run --release -p lumen-cli -- preview samples/r10.CR3 out/r10_preview.jpg
-cargo run --release -p lumen-cli -- decode samples/a7iii.ARW out/a7iii.png --half
-cargo run --release -p lumen-cli -- bench samples
+cargo run --release -p tseva-cli -- info samples/a7iv.ARW
+cargo run --release -p tseva-cli -- preview samples/r10.CR3 out/r10_preview.jpg
+cargo run --release -p tseva-cli -- decode samples/a7iii.ARW out/a7iii.png --half
+cargo run --release -p tseva-cli -- bench samples
 ```

@@ -2248,120 +2248,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
-name = "lumen-ai"
-version = "0.1.0"
-dependencies = [
- "image",
- "tract-onnx",
-]
-
-[[package]]
-name = "lumen-app"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "dirs",
- "eframe",
- "image",
- "lumen-ai",
- "lumen-catalog",
- "lumen-cull",
- "lumen-develop",
- "lumen-merge",
- "lumen-preview",
- "lumen-raw",
- "raw-window-handle",
- "rfd",
-]
-
-[[package]]
-name = "lumen-catalog"
-version = "0.1.0"
-dependencies = [
- "image",
- "lumen-cull",
- "lumen-raw",
- "rusqlite",
-]
-
-[[package]]
-name = "lumen-cli"
-version = "0.1.0"
-dependencies = [
- "image",
- "lumen-ai",
- "lumen-catalog",
- "lumen-cull",
- "lumen-develop",
- "lumen-merge",
- "lumen-preview",
- "lumen-raw",
- "png 0.17.16",
-]
-
-[[package]]
-name = "lumen-cull"
-version = "0.1.0"
-dependencies = [
- "image",
- "lumen-ai",
- "lumen-raw",
-]
-
-[[package]]
-name = "lumen-develop"
-version = "0.1.0"
-dependencies = [
- "ab_glyph",
- "avif-serialize",
- "bytemuck",
- "flate2",
- "image",
- "jixel",
- "jpeg-encoder",
- "lcms2",
- "lumen-raw",
- "png 0.18.1",
- "pollster",
- "rav1e",
- "rayon",
- "weezl",
- "wgpu",
-]
-
-[[package]]
-name = "lumen-merge"
-version = "0.1.0"
-dependencies = [
- "jpeg-encoder",
- "lumen-develop",
- "lumen-raw",
- "rayon",
-]
-
-[[package]]
-name = "lumen-preview"
-version = "0.1.0"
-dependencies = [
- "image",
- "lumen-raw",
-]
-
-[[package]]
-name = "lumen-raw"
-version = "0.1.0"
-dependencies = [
- "cc",
- "flate2",
- "half",
- "image",
- "kamadak-exif",
- "rayon",
- "windows",
- "windows-core",
-]
-
-[[package]]
 name = "maplit"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4564,8 +4450,123 @@ dependencies = [
 ]
 
 [[package]]
-name = "tseva-setup"
+name = "tseva-ai"
 version = "0.1.0"
+dependencies = [
+ "image",
+ "tract-onnx",
+]
+
+[[package]]
+name = "tseva-app"
+version = "1.0.0"
+dependencies = [
+ "blake3",
+ "dirs",
+ "eframe",
+ "embed-resource",
+ "image",
+ "raw-window-handle",
+ "rfd",
+ "tseva-ai",
+ "tseva-catalog",
+ "tseva-cull",
+ "tseva-develop",
+ "tseva-merge",
+ "tseva-preview",
+ "tseva-raw",
+]
+
+[[package]]
+name = "tseva-catalog"
+version = "1.0.0"
+dependencies = [
+ "image",
+ "rusqlite",
+ "tseva-cull",
+ "tseva-raw",
+]
+
+[[package]]
+name = "tseva-cli"
+version = "1.0.0"
+dependencies = [
+ "image",
+ "png 0.17.16",
+ "tseva-ai",
+ "tseva-catalog",
+ "tseva-cull",
+ "tseva-develop",
+ "tseva-merge",
+ "tseva-preview",
+ "tseva-raw",
+]
+
+[[package]]
+name = "tseva-cull"
+version = "1.0.0"
+dependencies = [
+ "image",
+ "tseva-ai",
+ "tseva-raw",
+]
+
+[[package]]
+name = "tseva-develop"
+version = "1.0.0"
+dependencies = [
+ "ab_glyph",
+ "avif-serialize",
+ "bytemuck",
+ "flate2",
+ "image",
+ "jixel",
+ "jpeg-encoder",
+ "lcms2",
+ "png 0.18.1",
+ "pollster",
+ "rav1e",
+ "rayon",
+ "tseva-raw",
+ "weezl",
+ "wgpu",
+]
+
+[[package]]
+name = "tseva-merge"
+version = "1.0.0"
+dependencies = [
+ "jpeg-encoder",
+ "rayon",
+ "tseva-develop",
+ "tseva-raw",
+]
+
+[[package]]
+name = "tseva-preview"
+version = "1.0.0"
+dependencies = [
+ "image",
+ "tseva-raw",
+]
+
+[[package]]
+name = "tseva-raw"
+version = "1.0.0"
+dependencies = [
+ "cc",
+ "flate2",
+ "half",
+ "image",
+ "kamadak-exif",
+ "rayon",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
+name = "tseva-setup"
+version = "1.0.0"
 dependencies = [
  "dirs",
  "eframe",

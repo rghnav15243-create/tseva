@@ -1,0 +1,10 @@
+﻿[package]
+name = "tseva-ai"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "Local AI models for culling: faces, eyes, expressions, subjects"
+
+[dependencies]
+tract-onnx = "0.23"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }

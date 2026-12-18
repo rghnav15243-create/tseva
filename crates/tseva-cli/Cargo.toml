@@ -1,0 +1,17 @@
+[package]
+name = "tseva-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Developer tool: inspect, preview, decode and benchmark RAW files"
+
+[dependencies]
+tseva-develop = { path = "../tseva-develop" }
+tseva-raw = { path = "../tseva-raw" }
+tseva-catalog = { path = "../tseva-catalog" }
+tseva-preview = { path = "../tseva-preview" }
+tseva-cull = { path = "../tseva-cull" }
+tseva-ai = { path = "../tseva-ai" }
+tseva-merge = { path = "../tseva-merge" }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+png = "0.17"

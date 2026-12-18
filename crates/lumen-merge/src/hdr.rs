@@ -479,7 +479,7 @@ mod tests {
     }
 
     fn empty_info() -> lumen_raw::RawInfo {
-        lumen_raw::RawInfo { make: String::new(), model: String::new(), lens: String::new(), iso: 100.0, shutter: 0.01, aperture: 8.0, focal_len: 0.0, timestamp: 0, width: 0, height: 0, raw_width: 0, raw_height: 0, flip: 0, camera_wb: [0.0; 4], daylight_wb: [0.0; 4] }
+        lumen_raw::RawInfo { make: String::new(), model: String::new(), lens: String::new(), iso: 100.0, shutter: 0.01, aperture: 8.0, focal_len: 0.0, timestamp: 0, width: 0, height: 0, raw_width: 0, raw_height: 0, flip: 0, camera_wb: [0.0; 4], daylight_wb: [0.0; 4], duration: 0.0, crop_factor: 1.0 }
     }
 
     /// A scene with 12 stops of range, "shot" at three exposures with clipping at 1.0.

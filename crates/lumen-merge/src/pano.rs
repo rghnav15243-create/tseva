@@ -950,7 +950,7 @@ mod tests {
     #[test]
     fn brackets_are_grouped() {
         let mk = |ev: f32, t: i64| {
-            let mut info = lumen_raw::RawInfo { make: String::new(), model: String::new(), lens: String::new(), iso: 100.0, shutter: 2f32.powf(ev) / 100.0, aperture: 1.0, focal_len: 0.0, timestamp: t, width: 0, height: 0, raw_width: 0, raw_height: 0, flip: 0, camera_wb: [0.0; 4], daylight_wb: [0.0; 4] };
+            let mut info = lumen_raw::RawInfo { make: String::new(), model: String::new(), lens: String::new(), iso: 100.0, shutter: 2f32.powf(ev) / 100.0, aperture: 1.0, focal_len: 0.0, timestamp: t, width: 0, height: 0, raw_width: 0, raw_height: 0, flip: 0, camera_wb: [0.0; 4], daylight_wb: [0.0; 4], duration: 0.0, crop_factor: 1.0 };
             info.iso = 100.0;
             Source { path: format!("{t}.arw").into(), info, meta: Default::default() }
         };

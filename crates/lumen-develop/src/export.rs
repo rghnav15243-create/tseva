@@ -1,5 +1,5 @@
-//! Export: a photo rendered to a file. JPEG, TIFF or PNG (8 or 16 bits per channel) or a
-//! copy of the RAW; in sRGB, Display P3, Adobe RGB (1998) or ProPhoto RGB with a matching
+//! Export: a photo rendered to a file. JPEG, TIFF or PNG (8 or 16 bits per channel), AVIF,
+//! JPEG XL or a linear DNG (see `formats` and `dng`), or a copy of the RAW; in sRGB, Display P3, Adobe RGB (1998) or ProPhoto RGB with a matching
 //! ICC profile; resized, sharpened for screen or paper, with metadata and a text watermark.
 //!
 //! The render is float all the way to the file: the pipeline's display values (sRGB
@@ -19,6 +19,21 @@ pub enum Format {
     Png,
     /// The RAW file itself, copied.
     Original,
+    /// A linear DNG: the demosaiced photo (unedited, or with the edits applied).
+    Dng,
+    /// AVIF (8 or 10 bits; HDR with PQ or HLG).
+    Avif,
+    /// JPEG XL (lossy or lossless, 8 or 16 bits; HDR with PQ or HLG).
+    Jxl,
+}
+
+/// HDR output: off (an SDR file), or HDR with the PQ or HLG transfer (BT.2020 primaries).
+/// For JPEG any HDR choice writes an SDR JPEG with a gain map (Ultra HDR).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HdrOut {
+    Off,
+    Pq,
+    Hlg,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +151,12 @@ pub struct ExportOptions {
     pub watermark: Option<Watermark>,
     /// Font for the watermark (TrueType/OpenType bytes); None = [`find_watermark_font`].
     pub font: Option<Arc<Vec<u8>>>,
+    /// AVIF, JPEG XL and JPEG (gain map): HDR output.
+    pub hdr: HdrOut,
+    /// JPEG XL: lossless.
+    pub lossless: bool,
+    /// DNG: apply the edits (else the unedited, demosaiced photo).
+    pub dng_edits: bool,
 }
 
 impl Default for ExportOptions {
@@ -159,6 +180,9 @@ impl Default for ExportOptions {
             keywords: Vec::new(),
             watermark: None,
             font: None,
+            hdr: HdrOut::Off,
+            lossless: false,
+            dng_edits: true,
         }
     }
 }
@@ -170,6 +194,9 @@ impl ExportOptions {
             Format::Jpeg => "jpg".into(),
             Format::Tiff => "tif".into(),
             Format::Png => "png".into(),
+            Format::Dng => "dng".into(),
+            Format::Avif => "avif".into(),
+            Format::Jxl => "jxl".into(),
             Format::Original => raw.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default(),
         }
     }
@@ -232,28 +259,67 @@ pub fn export(raw: &Path, p: &Params, out: &Path, o: &ExportOptions) -> Result<(
             t.0 * 2 <= g.out_w && t.1 * 2 <= g.out_h
         })?
     };
+    if o.format == Format::Dng && !o.dng_edits {
+        return crate::dng::write_unedited(out, &img, o, &info, &meta);
+    }
     let (ow, oh) = crate::output_size(&img, p);
-    let mut px = vec![0f32; ow as usize * oh as usize * 3];
-    render_f32(&img, p, &mut px);
+    let hdr = o.hdr != HdrOut::Off && matches!(o.format, Format::Avif | Format::Jxl | Format::Jpeg);
+    // HDR: the extended rendition (linear, 1 = SDR white), and for a gain-map JPEG the SDR
+    // rendition as its base. Both go through the same resize, sharpening and watermark,
+    // as display values (sRGB encoding, extended above 1).
+    let (mut px, hdr_px) = if hdr {
+        let mut main = vec![0f32; ow as usize * oh as usize * 3];
+        render_f32(&img, p, &mut main);
+        let mut lin = crate::hdr::extend(&img, p, &main);
+        lin.par_iter_mut().for_each(|v| *v = srgb_encode(*v));
+        if o.format == Format::Jpeg {
+            let sp = crate::hdr::sdr_params(p);
+            if sp != *p {
+                render_f32(&img, &sp, &mut main);
+            }
+            (main, Some(lin))
+        } else {
+            (lin, None)
+        }
+    } else {
+        let mut v = vec![0f32; ow as usize * oh as usize * 3];
+        render_f32(&img, p, &mut v);
+        (v, None)
+    };
     drop(img);
     let (tw, th) = full_target.unwrap_or_else(|| o.target_size(ow, oh));
-    let (px, w, h) = if (tw, th) != (ow, oh) { (resize(&px, ow as usize, oh as usize, tw as usize, th as usize), tw, th) } else { (px, ow, oh) };
-    let mut px = px;
-    if o.color != ColorSpace::Srgb {
-        convert_from_srgb(&mut px, o.color);
-    }
-    if o.sharpen != SharpenFor::Off {
-        sharpen(&mut px, w as usize, h as usize, o.sharpen, o.sharpen_amount, o.ppi);
-    }
-    if let Some(wm) = o.watermark.as_ref().filter(|wm| !wm.text.trim().is_empty() && wm.opacity > 0.0) {
-        let font = o.font.clone().or_else(|| find_watermark_font().map(Arc::new));
-        if let Some(font) = font {
-            draw_watermark(&mut px, w as usize, h as usize, wm, &font);
+    let (w, h) = (tw, th);
+    let font = o.watermark.as_ref().filter(|wm| !wm.text.trim().is_empty() && wm.opacity > 0.0).and_then(|_| o.font.clone().or_else(|| find_watermark_font().map(Arc::new)));
+    // HDR files are written in their own colour space (BT.2020 / sRGB / P3), handled by the writer.
+    let color = if hdr { ColorSpace::Srgb } else { o.color };
+    let finish = |px: Vec<f32>| -> Vec<f32> {
+        let mut px = if (tw, th) != (ow, oh) { resize(&px, ow as usize, oh as usize, tw as usize, th as usize) } else { px };
+        if color != ColorSpace::Srgb && !matches!(o.format, Format::Dng | Format::Avif) {
+            convert_from_srgb(&mut px, color);
         }
-    }
+        if o.sharpen != SharpenFor::Off {
+            sharpen(&mut px, w as usize, h as usize, o.sharpen, o.sharpen_amount, o.ppi);
+        }
+        if let (Some(wm), Some(font)) = (o.watermark.as_ref(), &font) {
+            draw_watermark(&mut px, w as usize, h as usize, wm, font);
+        }
+        px
+    };
+    px = finish(px);
+    let hdr_px = hdr_px.map(finish);
     let icc = icc_profile(o.color);
     let ifds = metadata(o, &info, &meta, w, h);
     let xmp = xmp_packet(o, &info);
+    match o.format {
+        Format::Dng => return crate::dng::write_edited(out, w, h, &px, o, ifds).map(|_| (w, h)),
+        Format::Avif => return crate::formats::write_avif(out, w, h, &px, hdr, o, ifds).map(|_| (w, h)),
+        Format::Jxl => return crate::formats::write_jxl(out, w, h, &px, hdr, o, &icc, ifds, xmp.as_deref()).map(|_| (w, h)),
+        Format::Jpeg if hdr => {
+            let hp = hdr_px.unwrap_or_default();
+            return crate::formats::write_ultra_hdr(out, w, h, &px, &hp, o, &icc, ifds, xmp.as_deref()).map(|_| (w, h));
+        }
+        _ => {}
+    }
     let sixteen = o.bits16 && o.format != Format::Jpeg;
     if sixteen {
         let q: Vec<u16> = px.par_iter().map(|v| (v.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16).collect();
@@ -338,17 +404,17 @@ fn resize(src: &[f32], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<f32> {
 
 // ---------- Colour ----------
 
-type M3 = [[f64; 3]; 3];
+pub(crate) type M3 = [[f64; 3]; 3];
 
-fn mul(a: &M3, b: &M3) -> M3 {
+pub(crate) fn mul(a: &M3, b: &M3) -> M3 {
     std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| a[i][k] * b[k][j]).sum()))
 }
 
-fn mulv(a: &M3, v: [f64; 3]) -> [f64; 3] {
+pub(crate) fn mulv(a: &M3, v: [f64; 3]) -> [f64; 3] {
     std::array::from_fn(|i| a[i][0] * v[0] + a[i][1] * v[1] + a[i][2] * v[2])
 }
 
-fn inv(m: &M3) -> M3 {
+pub(crate) fn inv(m: &M3) -> M3 {
     let [[a, b, c], [d, e, f], [g, h, i]] = *m;
     let det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
     let k = 1.0 / det;
@@ -359,12 +425,12 @@ fn inv(m: &M3) -> M3 {
     ]
 }
 
-const D65: [f64; 3] = [0.3127 / 0.3290, 1.0, (1.0 - 0.3127 - 0.3290) / 0.3290];
+pub(crate) const D65: [f64; 3] = [0.3127 / 0.3290, 1.0, (1.0 - 0.3127 - 0.3290) / 0.3290];
 /// The ICC profile connection space white.
 const D50: [f64; 3] = [0.9642, 1.0, 0.8249];
 
 /// Primaries (xy of red, green, blue) and white (XYZ) of a colour space.
-fn space(c: ColorSpace) -> ([[f64; 2]; 3], [f64; 3]) {
+pub(crate) fn space(c: ColorSpace) -> ([[f64; 2]; 3], [f64; 3]) {
     match c {
         ColorSpace::Srgb => ([[0.64, 0.33], [0.30, 0.60], [0.15, 0.06]], D65),
         ColorSpace::DisplayP3 => ([[0.680, 0.320], [0.265, 0.690], [0.150, 0.060]], D65),
@@ -374,7 +440,7 @@ fn space(c: ColorSpace) -> ([[f64; 2]; 3], [f64; 3]) {
 }
 
 /// Linear RGB → XYZ (same white).
-fn rgb_to_xyz(c: ColorSpace) -> M3 {
+pub(crate) fn rgb_to_xyz(c: ColorSpace) -> M3 {
     let (p, w) = space(c);
     let cols: [[f64; 3]; 3] = p.map(|[x, y]| [x / y, 1.0, (1.0 - x - y) / y]);
     let pm: M3 = std::array::from_fn(|i| std::array::from_fn(|j| cols[j][i]));
@@ -383,7 +449,7 @@ fn rgb_to_xyz(c: ColorSpace) -> M3 {
 }
 
 /// Bradford chromatic adaptation from white `src` to white `dst` (XYZ).
-fn bradford(src: [f64; 3], dst: [f64; 3]) -> M3 {
+pub(crate) fn bradford(src: [f64; 3], dst: [f64; 3]) -> M3 {
     let ma: M3 = [[0.8951, 0.2664, -0.1614], [-0.7502, 1.7135, 0.0367], [0.0389, -0.0685, 1.0296]];
     let (s, d) = (mulv(&ma, src), mulv(&ma, dst));
     let diag: M3 = [[d[0] / s[0], 0.0, 0.0], [0.0, d[1] / s[1], 0.0], [0.0, 0.0, d[2] / s[2]]];
@@ -391,7 +457,7 @@ fn bradford(src: [f64; 3], dst: [f64; 3]) -> M3 {
 }
 
 /// Linear sRGB → linear `c`.
-fn srgb_to(c: ColorSpace) -> M3 {
+pub(crate) fn srgb_to(c: ColorSpace) -> M3 {
     let (_, w) = space(c);
     mul(&inv(&rgb_to_xyz(c)), &mul(&bradford(D65, w), &rgb_to_xyz(ColorSpace::Srgb)))
 }
@@ -406,14 +472,14 @@ fn gamma(c: ColorSpace) -> Option<f32> {
 }
 
 #[inline]
-fn srgb_decode(v: f32) -> f32 {
+pub(crate) fn srgb_decode(v: f32) -> f32 {
     let a = v.abs();
     let l = if a <= 0.04045 { a / 12.92 } else { ((a + 0.055) / 1.055).powf(2.4) };
     l.copysign(v)
 }
 
 #[inline]
-fn srgb_encode(l: f32) -> f32 {
+pub(crate) fn srgb_encode(l: f32) -> f32 {
     let a = l.abs();
     let v = if a <= 0.003_130_8 { a * 12.92 } else { 1.055 * a.powf(1.0 / 2.4) - 0.055 };
     v.copysign(l)
@@ -421,7 +487,7 @@ fn srgb_encode(l: f32) -> f32 {
 
 /// sRGB display values → display values of `c`, in place. Colours beyond sRGB that the
 /// render produced (very saturated ones, below 0 or above 1) are kept when `c` can hold them.
-fn convert_from_srgb(px: &mut [f32], c: ColorSpace) {
+pub(crate) fn convert_from_srgb(px: &mut [f32], c: ColorSpace) {
     let m = srgb_to(c).map(|r| r.map(|v| v as f32));
     let g = gamma(c).map(|g| 1.0 / g);
     px.par_chunks_mut(3 * 1024).for_each(|chunk| {
@@ -439,7 +505,7 @@ fn convert_from_srgb(px: &mut [f32], c: ColorSpace) {
 }
 
 /// A minimal ICC v2 display profile: primaries (adapted to D50), white point and tone curve.
-fn icc_profile(c: ColorSpace) -> Vec<u8> {
+pub(crate) fn icc_profile(c: ColorSpace) -> Vec<u8> {
     fn s15(v: f64) -> [u8; 4] {
         ((v * 65536.0).round() as i32).to_be_bytes()
     }
@@ -657,13 +723,15 @@ fn draw_watermark(px: &mut [f32], w: usize, h: usize, wm: &Watermark, font: &[u8
 
 /// A TIFF/EXIF value.
 #[derive(Clone)]
-enum V {
+pub(crate) enum V {
     Byte(Vec<u8>),
     Ascii(String),
     Short(Vec<u16>),
     Long(Vec<u32>),
     Rational(Vec<[u32; 2]>),
     Undefined(Vec<u8>),
+    SRational(Vec<[i32; 2]>),
+    Float(Vec<f32>),
 }
 
 impl V {
@@ -675,6 +743,8 @@ impl V {
             V::Long(_) => 4,
             V::Rational(_) => 5,
             V::Undefined(_) => 7,
+            V::SRational(_) => 10,
+            V::Float(_) => 11,
         }
     }
     fn count(&self) -> u32 {
@@ -684,6 +754,8 @@ impl V {
             V::Short(v) => v.len() as u32,
             V::Long(v) => v.len() as u32,
             V::Rational(v) => v.len() as u32,
+            V::SRational(v) => v.len() as u32,
+            V::Float(v) => v.len() as u32,
         }
     }
     fn bytes(&self) -> Vec<u8> {
@@ -693,24 +765,26 @@ impl V {
             V::Short(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
             V::Long(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
             V::Rational(v) => v.iter().flat_map(|[a, b]| a.to_le_bytes().into_iter().chain(b.to_le_bytes())).collect(),
+            V::SRational(v) => v.iter().flat_map(|[a, b]| a.to_le_bytes().into_iter().chain(b.to_le_bytes())).collect(),
+            V::Float(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
         }
     }
 }
 
-type Ifd = Vec<(u16, V)>;
+pub(crate) type Ifd = Vec<(u16, V)>;
 
 /// Main, Exif and GPS directories.
-struct Ifds {
-    main: Ifd,
-    exif: Ifd,
-    gps: Ifd,
+pub(crate) struct Ifds {
+    pub(crate) main: Ifd,
+    pub(crate) exif: Ifd,
+    pub(crate) gps: Ifd,
 }
 
-fn rational(v: f64, den: u32) -> [u32; 2] {
+pub(crate) fn rational(v: f64, den: u32) -> [u32; 2] {
     [(v.max(0.0) * den as f64).round() as u32, den]
 }
 
-fn metadata(o: &ExportOptions, info: &lumen_raw::RawInfo, meta: &lumen_raw::RawMeta, w: u32, h: u32) -> Ifds {
+pub(crate) fn metadata(o: &ExportOptions, info: &lumen_raw::RawInfo, meta: &lumen_raw::RawMeta, w: u32, h: u32) -> Ifds {
     let ppi = o.ppi.max(1);
     let mut main: Ifd = vec![(0x0112, V::Short(vec![1])), (0x011A, V::Rational(vec![[ppi, 1]])), (0x011B, V::Rational(vec![[ppi, 1]])), (0x0128, V::Short(vec![2]))];
     let copyright = o.copyright.trim();
@@ -789,7 +863,7 @@ fn metadata(o: &ExportOptions, info: &lumen_raw::RawInfo, meta: &lumen_raw::RawM
 
 /// Lays out the directories (little-endian TIFF structure) starting at byte `start` of the
 /// file; the main directory comes first. Offsets in the result are absolute.
-fn layout_ifds(start: u32, ifds: Ifds) -> Vec<u8> {
+pub(crate) fn layout_ifds(start: u32, ifds: Ifds) -> Vec<u8> {
     let Ifds { mut main, exif, gps } = ifds;
     if !exif.is_empty() {
         main.push((0x8769, V::Long(vec![0])));
@@ -851,7 +925,7 @@ fn layout_ifds(start: u32, ifds: Ifds) -> Vec<u8> {
 }
 
 /// An EXIF block (TIFF header + directories), as stored in JPEG APP1 and PNG eXIf.
-fn exif_block(ifds: Ifds) -> Vec<u8> {
+pub(crate) fn exif_block(ifds: Ifds) -> Vec<u8> {
     let mut b = b"II*\0".to_vec();
     b.extend_from_slice(&8u32.to_le_bytes());
     b.extend_from_slice(&layout_ifds(8, ifds));
@@ -891,12 +965,12 @@ fn xmp_packet(o: &ExportOptions, _info: &lumen_raw::RawInfo) -> Option<String> {
 
 // ---------- Writers ----------
 
-fn io_err(e: impl std::fmt::Display) -> Error {
+pub(crate) fn io_err(e: impl std::fmt::Display) -> Error {
     Error::Io(std::io::Error::other(e.to_string()))
 }
 
 /// Writes through a temporary file, so a failed export never leaves half a file behind.
-fn write_atomic(out: &Path, bytes: &[u8]) -> Result<(), Error> {
+pub(crate) fn write_atomic(out: &Path, bytes: &[u8]) -> Result<(), Error> {
     let tmp = out.with_extension("lumen-tmp");
     std::fs::write(&tmp, bytes).map_err(Error::Io)?;
     std::fs::rename(&tmp, out).map_err(|e| {
@@ -906,7 +980,7 @@ fn write_atomic(out: &Path, bytes: &[u8]) -> Result<(), Error> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn write_jpeg_full(out: &Path, w: u32, h: u32, rgb: &[u8], o: &ExportOptions, icc: &[u8], ifds: Ifds, xmp: Option<&str>) -> Result<(), Error> {
+pub(crate) fn write_jpeg_full(out: &Path, w: u32, h: u32, rgb: &[u8], o: &ExportOptions, icc: &[u8], ifds: Ifds, xmp: Option<&str>) -> Result<(), Error> {
     let (w16, h16) = (u16::try_from(w).map_err(|_| io_err("image too wide for JPEG"))?, u16::try_from(h).map_err(|_| io_err("image too tall for JPEG"))?);
     let exif = exif_block(ifds);
     let encode = |q: u8| -> Result<Vec<u8>, Error> {
@@ -974,7 +1048,7 @@ fn write_png(out: &Path, w: u32, h: u32, data: &[u8], sixteen: bool, o: &ExportO
     write_atomic(out, &buf)
 }
 
-enum Samples<'a> {
+pub(crate) enum Samples<'a> {
     U8(&'a [u8]),
     U16(&'a [u16]),
 }
@@ -982,7 +1056,7 @@ enum Samples<'a> {
 /// A baseline RGB TIFF (strips, optionally Deflate or LZW with the horizontal predictor),
 /// with ICC profile, EXIF and XMP. Strips are compressed in parallel.
 #[allow(clippy::too_many_arguments)]
-fn write_tiff(out: &Path, w: u32, h: u32, s: Samples, o: &ExportOptions, icc: &[u8], mut ifds: Ifds, xmp: Option<&str>) -> Result<(), Error> {
+pub(crate) fn write_tiff(out: &Path, w: u32, h: u32, s: Samples, o: &ExportOptions, icc: &[u8], mut ifds: Ifds, xmp: Option<&str>) -> Result<(), Error> {
     let (bits, row_bytes) = match s {
         Samples::U8(_) => (8u16, w as usize * 3),
         Samples::U16(_) => (16u16, w as usize * 6),
@@ -1055,7 +1129,9 @@ fn write_tiff(out: &Path, w: u32, h: u32, s: Samples, o: &ExportOptions, icc: &[
         TiffCompression::Deflate => 8,
         TiffCompression::Lzw => 5,
     }])));
-    m.push((262, V::Short(vec![2])));
+    if !m.iter().any(|e| e.0 == 262) {
+        m.push((262, V::Short(vec![2])));
+    }
     m.push((273, V::Long(offsets)));
     m.push((277, V::Short(vec![3])));
     m.push((278, V::Long(vec![rows_per_strip as u32])));
@@ -1067,7 +1143,9 @@ fn write_tiff(out: &Path, w: u32, h: u32, s: Samples, o: &ExportOptions, icc: &[
     if let Some(x) = xmp {
         m.push((700, V::Byte(x.as_bytes().to_vec())));
     }
-    m.push((34675, V::Undefined(icc.to_vec())));
+    if !icc.is_empty() {
+        m.push((34675, V::Undefined(icc.to_vec())));
+    }
     let start = file.len() as u32;
     file[4..8].copy_from_slice(&start.to_le_bytes());
     let dirs = layout_ifds(start, ifds);

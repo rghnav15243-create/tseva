@@ -25,7 +25,12 @@ mod denoise;
 mod export;
 mod presets;
 pub use presets::{from_lightroom_xmp, lerp_params, params_for_iso, LrPreset};
-pub use export::{export, ColorSpace, ExportOptions, Format, Resize, SharpenFor, TiffCompression, Watermark, WatermarkPos, find_watermark_font};
+pub use export::{export, ColorSpace, ExportOptions, Format, HdrOut, Resize, SharpenFor, TiffCompression, Watermark, WatermarkPos, find_watermark_font};
+mod dng;
+mod formats;
+pub mod hdr;
+pub mod proof;
+pub use dng::read_tags as read_tiff_tags;
 mod nafnet;
 pub use nafnet::{ai_denoise_available, denoise_planar, set_denoise_model};
 mod gpu;
@@ -1631,6 +1636,12 @@ pub fn render_f32(img: &Linear, p: &Params, out: &mut [f32]) {
     let g = Geometry::of(img, p);
     let bg = 34.0 / 255.0;
     render_with(img, p, &g, 0, 0, g.out_w, g.out_h, out, 3, |c, o: &mut [f32]| o.copy_from_slice(&c), &[bg, bg, bg]);
+}
+
+/// [`render_f32`] for a w×h region of the output starting at (x0, y0) (`out.len() == w * h * 3`).
+pub fn render_region_f32(img: &Linear, p: &Params, x0: u32, y0: u32, w: u32, h: u32, out: &mut [f32]) {
+    let bg = 34.0 / 255.0;
+    render_with(img, p, &Geometry::of(img, p), x0, y0, w, h, out, 3, |c, o: &mut [f32]| o.copy_from_slice(&c), &[bg, bg, bg]);
 }
 
 /// The whole turned and straightened photo without the crop (for the crop tool), and its

@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::widgets;
-use lumen_develop::{ColorSpace, ExportOptions, Format, Params, Resize, SharpenFor, TiffCompression, Watermark, WatermarkPos};
+use lumen_develop::{ColorSpace, ExportOptions, Format, HdrOut, Params, Resize, SharpenFor, TiffCompression, Watermark, WatermarkPos};
 use std::path::Path;
 
 /// Long-edge shortcuts in the size menu.
@@ -71,6 +71,12 @@ pub(super) struct ExportSettings {
     pub wm_pos: WatermarkPos,
     pub wm_padding: f32,
     pub show_after: bool,
+    /// AVIF / JPEG XL / JPEG: HDR output (see `HdrOut`).
+    pub hdr: HdrOut,
+    /// JPEG XL: lossless.
+    pub lossless: bool,
+    /// DNG: with the edits applied (else the unedited photo).
+    pub dng_edits: bool,
 }
 
 impl Default for ExportSettings {
@@ -109,12 +115,24 @@ impl Default for ExportSettings {
             wm_pos: WatermarkPos::BottomRight,
             wm_padding: 3.0,
             show_after: false,
+            hdr: HdrOut::Off,
+            lossless: false,
+            dng_edits: true,
         }
     }
 }
 
 // Names used in the settings files.
-const FORMATS: [(Format, &str, &str); 4] = [(Format::Jpeg, "jpeg", "JPEG"), (Format::Tiff, "tiff", "TIFF"), (Format::Png, "png", "PNG"), (Format::Original, "original", "Original (copy the RAW)")];
+const FORMATS: [(Format, &str, &str); 7] = [
+    (Format::Jpeg, "jpeg", "JPEG"),
+    (Format::Tiff, "tiff", "TIFF"),
+    (Format::Png, "png", "PNG"),
+    (Format::Avif, "avif", "AVIF"),
+    (Format::Jxl, "jxl", "JPEG XL"),
+    (Format::Dng, "dng", "DNG (linear)"),
+    (Format::Original, "original", "Original (copy the RAW)"),
+];
+const HDRS: [(HdrOut, &str, &str); 3] = [(HdrOut::Off, "off", "Off (SDR)"), (HdrOut::Pq, "pq", "HDR, PQ"), (HdrOut::Hlg, "hlg", "HDR, HLG")];
 const COLORS: [(ColorSpace, &str); 4] = [(ColorSpace::Srgb, "srgb"), (ColorSpace::DisplayP3, "p3"), (ColorSpace::AdobeRgb, "adobergb"), (ColorSpace::ProPhoto, "prophoto")];
 const COMPRESSIONS: [(TiffCompression, &str, &str); 3] = [(TiffCompression::None, "none", "None"), (TiffCompression::Deflate, "deflate", "ZIP (Deflate)"), (TiffCompression::Lzw, "lzw", "LZW")];
 const SIZE_MODES: [(SizeMode, &str, &str); 6] = [
@@ -211,6 +229,9 @@ impl ExportSettings {
                 "wm_pos" => s.wm_pos = POSITIONS.iter().position(|p| *p == v).map_or(s.wm_pos, |i| WatermarkPos::ALL[i]),
                 "wm_padding" => s.wm_padding = f(3.0),
                 "show_after" => s.show_after = v == "1",
+                "hdr" => s.hdr = from_key(&HDRS, v).unwrap_or(s.hdr),
+                "lossless" => s.lossless = v == "1",
+                "dng_edits" => s.dng_edits = v == "1",
                 // Settings from before presets: a fixed long edge, a name suffix, overwrite.
                 "long_edge" => {
                     if let Ok(n @ 1..) = v.parse::<u32>() {
@@ -266,6 +287,9 @@ impl ExportSettings {
             format!("wm_pos={}", POSITIONS[pos]),
             format!("wm_padding={}", self.wm_padding),
             format!("show_after={}", b(self.show_after)),
+            format!("hdr={}", key_of(&HDRS, self.hdr)),
+            format!("lossless={}", b(self.lossless)),
+            format!("dng_edits={}", b(self.dng_edits)),
         ]
         .join("\n")
             + "\n"
@@ -307,7 +331,7 @@ impl ExportSettings {
             format: self.format,
             quality: self.quality,
             max_kb: if self.limit_size { self.max_kb } else { 0 },
-            bits16: self.bits16 && matches!(self.format, Format::Tiff | Format::Png),
+            bits16: self.bits16 && matches!(self.format, Format::Tiff | Format::Png | Format::Avif | Format::Jxl),
             tiff_compression: self.tiff_compression,
             color: self.color,
             resize,
@@ -328,6 +352,9 @@ impl ExportSettings {
                 padding: self.wm_padding,
             }),
             font,
+            hdr: if matches!(self.format, Format::Avif | Format::Jxl | Format::Jpeg) { self.hdr } else { HdrOut::Off },
+            lossless: self.lossless,
+            dng_edits: self.dng_edits,
         }
     }
 
@@ -361,8 +388,14 @@ impl ExportSettings {
 
     fn summary(&self) -> String {
         let fmt = match self.format {
+            Format::Jpeg if self.hdr != HdrOut::Off => format!("JPEG with HDR gain map, quality {}", self.quality),
             Format::Jpeg => format!("JPEG quality {}", self.quality),
             Format::Original => "Original".into(),
+            Format::Dng => format!("Linear DNG, {}", if self.dng_edits { "edits applied" } else { "unedited" }),
+            Format::Avif | Format::Jxl if self.hdr != HdrOut::Off => format!("{} {}", label_of(&FORMATS, self.format), label_of(&HDRS, self.hdr)),
+            Format::Jxl if self.lossless => format!("JPEG XL lossless {}-bit", if self.bits16 { 16 } else { 8 }),
+            Format::Avif => format!("AVIF quality {} {}-bit", self.quality, if self.bits16 { 10 } else { 8 }),
+            Format::Jxl => format!("JPEG XL quality {} {}-bit", self.quality, if self.bits16 { 16 } else { 8 }),
             f => format!("{} {}-bit", label_of(&FORMATS, f), if self.bits16 { 16 } else { 8 }),
         };
         let size = match self.size_mode {
@@ -382,6 +415,12 @@ impl ExportSettings {
             return format!("Original files, to {place}");
         }
         format!("{fmt}, {size}, {}, to {place}", self.color.name())
+    }
+}
+
+impl ExportSettings {
+    fn hdr_on(&self) -> bool {
+        self.hdr != HdrOut::Off && matches!(self.format, Format::Avif | Format::Jxl | Format::Jpeg)
     }
 }
 
@@ -831,9 +870,41 @@ fn settings_ui(ui: &mut egui::Ui, dlg: &mut ExportDialog, shown: usize, picked: 
                         ui.end_row();
                     }
                 }
+                Format::Avif | Format::Jxl => {
+                    if !(s.format == Format::Jxl && s.lossless) {
+                        ui.label("Quality");
+                        ui.add(egui::Slider::new(&mut s.quality, 10..=100));
+                        ui.end_row();
+                    }
+                    if s.format == Format::Jxl {
+                        ui.label("");
+                        ui.checkbox(&mut s.lossless, "Lossless");
+                        ui.end_row();
+                    }
+                    ui.label("Bit depth");
+                    let mut i = usize::from(s.bits16);
+                    let deep = if s.format == Format::Avif { "10 bits" } else { "16 bits" };
+                    if widgets::segmented(ui, &mut i, &["8 bits", deep]) {
+                        s.bits16 = i == 1;
+                    }
+                    ui.end_row();
+                }
+                Format::Dng => {
+                    ui.label("Contents");
+                    let mut i = usize::from(!s.dng_edits);
+                    if widgets::segmented(ui, &mut i, &["With edits", "Unedited"]) {
+                        s.dng_edits = i == 0;
+                    }
+                    ui.end_row();
+                }
                 Format::Original => {}
             }
-            if s.format != Format::Original {
+            if matches!(s.format, Format::Avif | Format::Jxl | Format::Jpeg) {
+                ui.label("HDR");
+                combo(ui, "exp_hdr", 200.0, &mut s.hdr, &HDRS);
+                ui.end_row();
+            }
+            if !matches!(s.format, Format::Original | Format::Dng) && !(s.hdr != HdrOut::Off && matches!(s.format, Format::Avif | Format::Jxl | Format::Jpeg)) {
                 ui.label("Color space");
                 egui::ComboBox::from_id_salt("exp_color").width(200.0).selected_text(s.color.name()).show_ui(ui, |ui| {
                     for (c, _) in COLORS {
@@ -843,14 +914,32 @@ fn settings_ui(ui: &mut egui::Ui, dlg: &mut ExportDialog, shown: usize, picked: 
                 ui.end_row();
             }
         });
-        if s.format != Format::Original && s.color == ColorSpace::ProPhoto && !(s.bits16 && s.format != Format::Jpeg) {
+        if !matches!(s.format, Format::Original | Format::Dng) && !s.hdr_on() && s.color == ColorSpace::ProPhoto && !(s.bits16 && s.format != Format::Jpeg) {
             widgets::dim_text(ui, "ProPhoto RGB is best with 16 bits: in 8 bits smooth skies can show steps.");
         }
-        if s.format != Format::Original && s.color != ColorSpace::Srgb {
+        if !matches!(s.format, Format::Original | Format::Dng) && !s.hdr_on() && s.color != ColorSpace::Srgb {
             widgets::dim_text(ui, "For the web and phones, sRGB shows the same everywhere.");
         }
         if s.format == Format::Original {
             widgets::dim_text(ui, "Copies the RAW file unchanged; edits, size and watermark don't apply.");
+        }
+        if s.format == Format::Dng {
+            widgets::dim_text(ui, "A 16-bit linear raw file (wide gamut) that Lightroom, Camera Raw and darktable open.");
+            if !s.dng_edits {
+                widgets::dim_text(ui, "Unedited: the whole photo before any edit; size and watermark don't apply.");
+            }
+        }
+        if s.format == Format::Avif && !s.hdr_on() && matches!(s.color, ColorSpace::AdobeRgb | ColorSpace::ProPhoto) {
+            widgets::dim_text(ui, "AVIF is written in sRGB or Display P3 (Adobe RGB and ProPhoto become Display P3).");
+        }
+        if s.hdr_on() {
+            widgets::dim_text(
+                ui,
+                match s.format {
+                    Format::Jpeg => "An SDR JPEG with a gain map (Ultra HDR): HDR screens show the HDR rendition, others the SDR one.",
+                    _ => "BT.2020 colour; photos edited in HDR keep their highlights, others are written as SDR inside the HDR file.",
+                },
+            );
         }
         ui.add_space(4.0);
     }

@@ -32,6 +32,7 @@ mod lens_defaults;
 mod library;
 mod organize;
 mod folders;
+mod proof_view;
 
 /// GPU memory guard: ~384x256 RGBA thumbnails, about 400 KB each.
 const MAX_THUMB_TEXTURES: usize = 1200;
@@ -519,6 +520,11 @@ impl LumenApp {
         }
         if mode == "import-cull" && self.importer.as_ref().is_some_and(|i| !i.busy() && !i.files.is_empty() && !i.culled()) {
             self.import_cull();
+        }
+        if let (true, Some(d)) = (mode.starts_with("develop-proof") || mode.starts_with("develop-hdr"), self.dev.as_mut()) {
+            if d.img.is_some() {
+                proof_view::screenshot_setup(&mode, d);
+            }
         }
         let develop_ready = if mode.starts_with("develop") && self.shot.as_ref().is_some_and(|s| s.1 >= 5) && self.selected.is_some() {
             if self.view != View::Develop {
@@ -1054,7 +1060,7 @@ impl LumenApp {
             Action::Stack => self.stack_selection(),
             Action::Unstack => self.unstack_selection(),
             Action::ToggleStack if self.view != View::Develop => self.toggle_stack(),
-            Action::ToggleStack => {}
+            Action::ToggleStack => proof_view::toggle_soft_proof(self.dev.as_mut()),
             Action::AllStacks(c) => self.set_all_stacks(c),
             Action::AutoStack(s) => self.auto_stack(s),
             Action::Lib(a) => self.run_lib_action(ctx, a),

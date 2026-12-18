@@ -16,4 +16,7 @@ kamadak-exif = "0.6"
 
 [target.'cfg(windows)'.dependencies]
 # HEIC / HEIF through Windows Imaging Component (needs the HEIF Image Extensions).
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Imaging", "Win32_System_Com", "Win32_System_Com_StructuredStorage"] }
+# Videos through Media Foundation (decoding on the graphics card via Direct3D 11 when it can).
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Imaging", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_Media_MediaFoundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi"] }
+# The #[implement] macro (the Media Engine's callback) refers to windows_core by name.
+windows-core = "0.62"

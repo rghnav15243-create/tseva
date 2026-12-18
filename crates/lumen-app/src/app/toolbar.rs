@@ -25,6 +25,7 @@ impl LumenApp {
         let was = mode;
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(centre).layout(egui::Layout::left_to_right(egui::Align::Center)));
         widgets::segmented(&mut child, &mut mode, &["Import", "View", "Edit"]);
+        self.video_edit_tab_hint(&child, child.min_rect());
         if mode != was {
             match mode {
                 0 => actions.push(Action::Import),

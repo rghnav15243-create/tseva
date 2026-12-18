@@ -499,7 +499,13 @@ impl LumenApp {
             return;
         }
         self.commit_develop();
-        let ids = self.export_ids(all);
+        let mut ids = self.export_ids(all);
+        // Videos go out only as Original (copied as they are).
+        let videos = ids.iter().filter(|id| self.is_video_id(**id)).count();
+        if settings.format != Format::Original && videos > 0 {
+            ids.retain(|id| !self.is_video_id(*id));
+            self.status = format!("{videos} video{} left out: export videos as Original", if videos == 1 { "" } else { "s" });
+        }
         let (tasks, skipped) = self.plan_export(&settings, &ids, policy);
         settings.save(&self.data_dir);
         self.export_settings = Some(settings.clone());

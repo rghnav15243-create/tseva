@@ -27,6 +27,7 @@ struct LumenRawInfo {
     int flip;
     float cam_mul[4];
     float pre_mul[4];
+    float crop_factor; // 0 = unknown
 };
 
 struct LumenImage {
@@ -49,6 +50,42 @@ struct LumenDevelopOpts {
 };
 
 const char *lumen_raw_version(void) { return LibRaw::version(); }
+
+// LibRaw's list of supported cameras ("Make Model").
+int lumen_raw_camera_count(void) { return LibRaw::cameraCount(); }
+const char *lumen_raw_camera_name(int i) {
+    if (i < 0 || i >= LibRaw::cameraCount()) return nullptr;
+    return LibRaw::cameraList()[i];
+}
+
+// Sensor crop factor: the 35 mm equivalent focal length when the file has it, else the
+// sensor format LibRaw identified from the camera. 0 when neither is known.
+static float crop_factor(const libraw_data_t &d) {
+    float f = d.other.focal_len;
+    float f35 = (float)d.lens.FocalLengthIn35mmFormat;
+    if (f35 <= 0.f) f35 = d.lens.makernotes.FocalLengthIn35mmFormat;
+    if (f > 0.f && f35 > 0.f) {
+        float c = f35 / f;
+        if (c > 0.45f && c < 12.f) return c;
+    }
+    bool canon = strncmp(d.idata.make, "Canon", 5) == 0;
+    switch (d.lens.makernotes.CameraFormat) {
+    case LIBRAW_FORMAT_FF: return 1.0f;
+    case LIBRAW_FORMAT_APSC: return canon ? 1.6f : 1.5f;
+    case LIBRAW_FORMAT_SigmaAPSC: case LIBRAW_FORMAT_SigmaMerrill: return 1.5f;
+    case LIBRAW_FORMAT_APSH: return 1.29f;
+    case LIBRAW_FORMAT_SigmaAPSH: return 1.35f;
+    case LIBRAW_FORMAT_1INCH: return 2.7f;
+    case LIBRAW_FORMAT_1div2p3INCH: return 5.6f;
+    case LIBRAW_FORMAT_1div1p7INCH: return 4.6f;
+    case LIBRAW_FORMAT_FT: return 2.0f;
+    case LIBRAW_FORMAT_CROP645: case LIBRAW_FORMAT_MF: case LIBRAW_FORMAT_3648: return 0.79f;
+    case LIBRAW_FORMAT_LeicaS: return 0.8f;
+    case LIBRAW_FORMAT_645: return 0.62f;
+    case LIBRAW_FORMAT_66: case LIBRAW_FORMAT_67: case LIBRAW_FORMAT_68: case LIBRAW_FORMAT_69: return 0.5f;
+    default: return 0.f;
+    }
+}
 
 const char *lumen_raw_strerror(int code) {
     if (code == LUMEN_ERR_OOM) return "out of memory";
@@ -114,6 +151,7 @@ int lumen_raw_info(void *h, LumenRawInfo *out) {
     out->flip = d.sizes.flip;
     for (int i = 0; i < 4; i++) out->cam_mul[i] = d.color.cam_mul[i];
     for (int i = 0; i < 4; i++) out->pre_mul[i] = d.color.pre_mul[i];
+    out->crop_factor = crop_factor(d);
     return LIBRAW_SUCCESS;
 }
 
@@ -175,6 +213,26 @@ unsigned lumen_raw_af(void *h, unsigned short sony[4], const unsigned char **dat
         return d.makernotes.common.afdata[0].AFInfoData_length;
     }
     return 0;
+}
+
+// More autofocus data from the maker notes: Fujifilm's focus pixel (x, y in the full-size
+// JPEG; 0xffff if none), Olympus/OM's selected AF area (index 1..4 = left, top, right,
+// bottom as fractions) and the Nikon AFInfo2 version (the block itself comes from
+// lumen_raw_af).
+struct LumenAfExtra {
+    unsigned short fuji[2];
+    double olympus[5];
+    unsigned nikon_version;
+};
+
+void lumen_raw_af_extra(void *h, LumenAfExtra *out) {
+    LibRaw *lr = static_cast<LibRaw *>(h);
+    const libraw_data_t &d = lr->imgdata;
+    std::memset(out, 0, sizeof(*out));
+    out->fuji[0] = d.makernotes.fuji.FocusPixel[0];
+    out->fuji[1] = d.makernotes.fuji.FocusPixel[1];
+    for (int i = 0; i < 5; i++) out->olympus[i] = d.makernotes.olympus.AFPointSelected[i];
+    if (d.makernotes.common.afcount > 0) out->nikon_version = d.makernotes.common.afdata[0].AFInfoData_version;
 }
 
 // Embedded previews LibRaw found: returns count, fills up to `cap` entries.

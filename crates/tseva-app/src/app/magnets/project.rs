@@ -1,0 +1,577 @@
+//! The magnet project: its magnets, settings, frames and the files they are saved in.
+//! Everything is plain JSON in `<data>/magnets/`, written to a temp file and renamed, so a
+//! crash or power cut never leaves half a file.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+pub const PRESETS: [(&str, f32, f32); 5] = [("5 × 5 cm", 50.0, 50.0), ("5 × 7 cm", 50.0, 70.0), ("6.5 × 9 cm", 65.0, 90.0), ("7 × 7 cm", 70.0, 70.0), ("8 × 8 cm", 80.0, 80.0)];
+
+/// Magnet size and print quality; the project's default, or one magnet's own.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Settings {
+    /// Width and height as typed (mm); `landscape` decides which is the long side.
+    pub w: f32,
+    pub h: f32,
+    pub landscape: bool,
+    pub aspect_lock: bool,
+    pub dpi: f32,
+    pub bleed: f32,
+    pub safe: f32,
+    pub radius: f32,
+    pub bg: [u8; 3],
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { w: 50.0, h: 70.0, landscape: false, aspect_lock: false, dpi: 300.0, bleed: 2.0, safe: 3.0, radius: 0.0, bg: [255, 255, 255] }
+    }
+}
+
+impl Settings {
+    /// Finished (trim) size in mm, turned to portrait or landscape.
+    pub fn size(&self) -> (f32, f32) {
+        let (a, b) = (self.w.max(1.0), self.h.max(1.0));
+        let (long, short) = (a.max(b), a.min(b));
+        if self.landscape { (long, short) } else { (short, long) }
+    }
+
+    /// Pixel size of the trim area at the DPI.
+    pub fn px(&self) -> (u32, u32) {
+        let (w, h) = self.size();
+        (mm_px(w, self.dpi), mm_px(h, self.dpi))
+    }
+
+    pub fn describe(&self) -> String {
+        let (w, h) = self.size();
+        let (pw, ph) = self.px();
+        format!("{:.1} × {:.1} cm, {pw} × {ph} px at {:.0} DPI", w / 10.0, h / 10.0, self.dpi)
+    }
+}
+
+pub fn mm_px(mm: f32, dpi: f32) -> u32 {
+    ((mm / 25.4 * dpi).round() as u32).max(1)
+}
+
+/// Where the picture sits in its photo area. The centre is a point of the (turned) photo,
+/// 0..1; zoom 1 fills the area, more zooms in.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(default)]
+pub struct Crop {
+    pub cx: f32,
+    pub cy: f32,
+    pub zoom: f32,
+    /// Quarter turns clockwise, 0..3.
+    pub rot: u8,
+    pub flip: bool,
+    /// Whole photo inside the area (bars show the background) instead of filling it.
+    pub fit: bool,
+    /// Still the automatic choice (face-centred): it is redone when the faces are known.
+    pub auto: bool,
+}
+
+impl Default for Crop {
+    fn default() -> Self {
+        Self { cx: 0.5, cy: 0.5, zoom: 1.0, rot: 0, flip: false, fit: false, auto: true }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Status {
+    #[default]
+    NeedsEditing,
+    Ready,
+    Approved,
+}
+
+impl Status {
+    pub fn label(self) -> &'static str {
+        match self {
+            Status::NeedsEditing => "Needs editing",
+            Status::Ready => "Ready",
+            Status::Approved => "Approved",
+        }
+    }
+    pub fn done(self) -> bool {
+        self != Status::NeedsEditing
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Magnet {
+    pub uid: u64,
+    pub path: String,
+    pub name: String,
+    /// Catalog id when the photo came from the library (0 = a loose file).
+    pub photo_id: i64,
+    /// The photo's Edit settings when it was added (as text), so the magnet uses its edits.
+    pub edit: String,
+    pub crop: Crop,
+    /// Library frame (by id); `None` = no frame, photo only.
+    pub frame: Option<u64>,
+    /// A private copy of a frame (after Detach).
+    pub detached: Option<Frame>,
+    pub settings: Option<Settings>,
+    /// Text for the {name} token; empty = the file name.
+    pub caption: String,
+    pub qty: u32,
+    pub status: Status,
+    pub printed: bool,
+    /// Warnings the user chose to ignore (their keys).
+    pub ignored: Vec<String>,
+}
+
+impl Default for Magnet {
+    fn default() -> Self {
+        Self {
+            uid: 0,
+            path: String::new(),
+            name: String::new(),
+            photo_id: 0,
+            edit: String::new(),
+            crop: Crop::default(),
+            frame: None,
+            detached: None,
+            settings: None,
+            caption: String::new(),
+            qty: 1,
+            status: Status::NeedsEditing,
+            printed: false,
+            ignored: Vec::new(),
+        }
+    }
+}
+
+impl Magnet {
+    pub fn new(uid: u64, path: &Path) -> Self {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        Self { uid, path: path.to_string_lossy().into_owned(), name, ..Default::default() }
+    }
+
+    pub fn stem(&self) -> String {
+        Path::new(&self.name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+    }
+
+    /// A key for everything that decides which pixels the photo has (not the crop).
+    pub fn photo_key(&self) -> PhotoKey {
+        PhotoKey { path: self.path.clone(), edit: self.edit.clone() }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PhotoKey {
+    pub path: String,
+    pub edit: String,
+}
+
+// ------------------------------------------------------------------ frames
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "t")]
+pub enum Kind {
+    /// Where the photo goes.
+    Photo { radius: f32 },
+    /// A PNG (with transparency) such as a logo or a whole frame overlay.
+    Image { path: String },
+    Text { text: String, size: f32, color: [u8; 3], align: u8, bold: bool },
+    /// Rectangle, rounded rectangle or border (no fill, a width).
+    Rect { fill: Option<[u8; 3]>, stroke: [u8; 3], width: f32, radius: f32, inside: bool },
+    Shadow { color: [u8; 3], blur: f32, dx: f32, dy: f32, radius: f32 },
+}
+
+impl Kind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Kind::Photo { .. } => "Photo",
+            Kind::Image { .. } => "Image",
+            Kind::Text { .. } => "Text",
+            Kind::Rect { .. } => "Rectangle",
+            Kind::Shadow { .. } => "Shadow",
+        }
+    }
+}
+
+/// One layer of a frame; positions are mm from the magnet's top-left trim corner.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Layer {
+    pub name: String,
+    pub kind: Kind,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub locked: bool,
+    pub visible: bool,
+    pub opacity: f32,
+}
+
+impl Layer {
+    pub fn new(name: &str, kind: Kind, x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { name: name.into(), kind, x, y, w, h, locked: false, visible: true, opacity: 1.0 }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Frame {
+    pub id: u64,
+    pub name: String,
+    pub category: String,
+    pub layers: Vec<Layer>,
+    /// Size (mm) the frame was drawn for; other sizes scale it.
+    pub design: (f32, f32),
+}
+
+impl Frame {
+    /// The first photo placeholder, if the frame has one.
+    pub fn photo_layer(&self) -> Option<&Layer> {
+        self.layers.iter().find(|l| l.visible && matches!(l.kind, Kind::Photo { .. }))
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct FrameLib {
+    pub frames: Vec<Frame>,
+    pub next_id: u64,
+}
+
+impl FrameLib {
+    pub fn get(&self, id: u64) -> Option<&Frame> {
+        self.frames.iter().find(|f| f.id == id)
+    }
+    pub fn get_mut(&mut self, id: u64) -> Option<&mut Frame> {
+        self.frames.iter_mut().find(|f| f.id == id)
+    }
+    pub fn add(&mut self, mut f: Frame) -> u64 {
+        self.next_id = self.next_id.max(self.frames.iter().map(|f| f.id).max().unwrap_or(0)) + 1;
+        f.id = self.next_id;
+        self.frames.push(f);
+        self.next_id
+    }
+    pub fn categories(&self) -> Vec<String> {
+        let mut c: Vec<String> = self.frames.iter().map(|f| f.category.clone()).collect();
+        c.sort();
+        c.dedup();
+        c
+    }
+
+    pub fn load(dir: &Path) -> Self {
+        let mut lib: FrameLib = read_json(&dir.join("frames.json")).unwrap_or_default();
+        if lib.frames.is_empty() {
+            lib = Self::builtin();
+        }
+        lib
+    }
+
+    pub fn save(&self, dir: &Path) {
+        write_json(&dir.join("frames.json"), self);
+    }
+
+    /// The frames every installation starts with.
+    pub fn builtin() -> Self {
+        let mut lib = FrameLib::default();
+        let design = (50.0, 70.0);
+        let photo = |x: f32, y: f32, w: f32, h: f32, r: f32| Layer::new("Photo", Kind::Photo { radius: r }, x, y, w, h);
+        let text = |s: &str, size: f32, color: [u8; 3], y: f32, h: f32| {
+            Layer::new("Caption", Kind::Text { text: s.into(), size, color, align: 1, bold: false }, 3.0, y, 44.0, h)
+        };
+        lib.add(Frame {
+            id: 0,
+            name: "White border".into(),
+            category: "Simple".into(),
+            design,
+            layers: vec![
+                Layer::new("Background", Kind::Rect { fill: Some([255, 255, 255]), stroke: [255, 255, 255], width: 0.0, radius: 0.0, inside: true }, -5.0, -5.0, 60.0, 80.0),
+                photo(3.0, 3.0, 44.0, 64.0, 0.0),
+            ],
+        });
+        lib.add(Frame {
+            id: 0,
+            name: "Polaroid".into(),
+            category: "Simple".into(),
+            design,
+            layers: vec![
+                Layer::new("Background", Kind::Rect { fill: Some([250, 250, 247]), stroke: [250, 250, 247], width: 0.0, radius: 0.0, inside: true }, -5.0, -5.0, 60.0, 80.0),
+                Layer::new("Shadow", Kind::Shadow { color: [0, 0, 0], blur: 1.5, dx: 0.0, dy: 0.5, radius: 0.0 }, 3.0, 3.0, 44.0, 50.0),
+                photo(3.0, 3.0, 44.0, 50.0, 0.0),
+                text("{name}", 4.0, [60, 60, 60], 56.0, 8.0),
+                text("{event}", 2.6, [120, 120, 120], 62.0, 5.0),
+            ],
+        });
+        lib.add(Frame {
+            id: 0,
+            name: "Rounded dark".into(),
+            category: "Modern".into(),
+            design,
+            layers: vec![
+                Layer::new("Background", Kind::Rect { fill: Some([28, 28, 30]), stroke: [28, 28, 30], width: 0.0, radius: 0.0, inside: true }, -5.0, -5.0, 60.0, 80.0),
+                photo(4.0, 4.0, 42.0, 54.0, 3.0),
+                text("{name}", 4.2, [240, 240, 240], 60.0, 6.0),
+                Layer::new("Border", Kind::Rect { fill: None, stroke: [200, 170, 90], width: 0.5, radius: 2.0, inside: true }, 1.5, 1.5, 47.0, 67.0),
+            ],
+        });
+        lib.add(Frame {
+            id: 0,
+            name: "Thin line".into(),
+            category: "Modern".into(),
+            design,
+            layers: vec![photo(0.0, 0.0, 50.0, 70.0, 0.0), Layer::new("Border", Kind::Rect { fill: None, stroke: [255, 255, 255], width: 0.8, radius: 0.0, inside: true }, 2.5, 2.5, 45.0, 65.0)],
+        });
+        lib
+    }
+}
+
+// ------------------------------------------------------------------ project
+
+/// Sheet layout choices kept with the project.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct LayoutCfg {
+    pub paper: String,
+    pub landscape: bool,
+    pub margins: [f32; 4],
+    pub spacing: f32,
+    pub allow_rotate: bool,
+    /// (rows, cols); (0, 0) = automatic.
+    pub grid: (u32, u32),
+    pub center: bool,
+    pub crop_marks: bool,
+    pub cut_lines: bool,
+    pub numbering: bool,
+}
+
+impl Default for LayoutCfg {
+    fn default() -> Self {
+        Self { paper: "A4".into(), landscape: false, margins: [8.0; 4], spacing: 1.0, allow_rotate: true, grid: (0, 0), center: true, crop_marks: false, cut_lines: false, numbering: false }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Project {
+    pub name: String,
+    pub settings: Settings,
+    pub default_frame: Option<u64>,
+    pub event: String,
+    pub date: String,
+    pub magnets: Vec<Magnet>,
+    pub next_uid: u64,
+    pub layout: LayoutCfg,
+    pub hot_folder: String,
+    pub auto_print: bool,
+}
+
+impl Default for Project {
+    fn default() -> Self {
+        Self {
+            name: "Untitled".into(),
+            settings: Settings::default(),
+            default_frame: None,
+            event: String::new(),
+            date: today(),
+            magnets: Vec::new(),
+            next_uid: 1,
+            layout: LayoutCfg::default(),
+            hot_folder: String::new(),
+            auto_print: false,
+        }
+    }
+}
+
+impl Project {
+    pub fn index(&self, uid: u64) -> Option<usize> {
+        self.magnets.iter().position(|m| m.uid == uid)
+    }
+    pub fn get(&self, uid: u64) -> Option<&Magnet> {
+        self.magnets.iter().find(|m| m.uid == uid)
+    }
+    pub fn get_mut(&mut self, uid: u64) -> Option<&mut Magnet> {
+        self.magnets.iter_mut().find(|m| m.uid == uid)
+    }
+    pub fn settings_of(&self, m: &Magnet) -> Settings {
+        m.settings.clone().unwrap_or_else(|| self.settings.clone())
+    }
+    /// Adds a photo with the project's default frame; returns its uid.
+    pub fn add(&mut self, path: &Path, photo_id: i64, edit: String) -> u64 {
+        let uid = self.next_uid.max(self.magnets.iter().map(|m| m.uid).max().unwrap_or(0) + 1);
+        self.next_uid = uid + 1;
+        let mut m = Magnet::new(uid, path);
+        m.photo_id = photo_id;
+        m.edit = edit;
+        m.frame = self.default_frame;
+        self.magnets.push(m);
+        uid
+    }
+    pub fn counts(&self) -> (usize, usize) {
+        let done = self.magnets.iter().filter(|m| m.status.done()).count();
+        (self.magnets.len(), done)
+    }
+}
+
+pub fn today() -> String {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as i64;
+    let (y, m, d) = civil(secs.div_euclid(86400));
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Date of a day number since 1970-01-01 (Gregorian).
+fn civil(z: i64) -> (i64, i64, i64) {
+    let z = z + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+// ------------------------------------------------------------------ files
+
+pub fn dir(data: &Path) -> PathBuf {
+    data.join("magnets")
+}
+
+fn safe_name(name: &str) -> String {
+    let s: String = name.chars().map(|c| if c.is_alphanumeric() || " -_().".contains(c) { c } else { '_' }).collect();
+    let s = s.trim().to_string();
+    if s.is_empty() { "Untitled".into() } else { s }
+}
+
+pub fn project_path(data: &Path, name: &str) -> PathBuf {
+    dir(data).join("projects").join(format!("{}.json", safe_name(name)))
+}
+
+pub fn template_path(data: &Path, name: &str) -> PathBuf {
+    dir(data).join("templates").join(format!("{}.json", safe_name(name)))
+}
+
+pub fn read_json<T: for<'a> Deserialize<'a>>(p: &Path) -> Option<T> {
+    serde_json::from_slice(&std::fs::read(p).ok()?).ok()
+}
+
+/// Writes next to the file, then renames: the old file stays whole until the new one is.
+pub fn write_json<T: Serialize>(p: &Path, v: &T) -> bool {
+    let Ok(text) = serde_json::to_vec_pretty(v) else { return false };
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let tmp = p.with_extension("json.tmp");
+    std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, p).is_ok()
+}
+
+pub fn save_project(data: &Path, p: &Project) -> bool {
+    write_json(&project_path(data, &p.name), p)
+}
+
+pub fn load_project(path: &Path) -> Option<Project> {
+    read_json(path)
+}
+
+/// Saved projects, newest first.
+pub fn list(data: &Path, sub: &str) -> Vec<(String, PathBuf)> {
+    let Ok(rd) = std::fs::read_dir(dir(data).join(sub)) else { return Vec::new() };
+    let mut v: Vec<(std::time::SystemTime, String, PathBuf)> = rd
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .map(|e| (e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH), e.path().file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(), e.path()))
+        .collect();
+    v.sort_by(|a, b| b.0.cmp(&a.0));
+    v.into_iter().map(|(_, n, p)| (n, p)).collect()
+}
+
+/// Print settings that outlive projects: calibration per printer, presets, histories.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Prefs {
+    pub last_project: String,
+    pub printer: String,
+    pub calibration: HashMap<String, [f32; 4]>,
+    pub copies: u32,
+    pub export_dir: String,
+    pub print_presets: Vec<(String, LayoutCfg)>,
+    pub history: Vec<HistoryEntry>,
+    pub exports: Vec<ExportEntry>,
+    pub thumb: f32,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct HistoryEntry {
+    pub when: String,
+    pub project: String,
+    pub printer: String,
+    pub sheets: Vec<usize>,
+    pub copies: u32,
+    pub ok: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ExportEntry {
+    pub when: String,
+    pub project: String,
+    pub what: String,
+    pub folder: String,
+}
+
+impl Prefs {
+    pub fn load(data: &Path) -> Self {
+        let mut p: Prefs = read_json(&dir(data).join("prefs.json")).unwrap_or_default();
+        if p.copies == 0 {
+            p.copies = 1;
+        }
+        if p.thumb < 80.0 {
+            p.thumb = 170.0;
+        }
+        p
+    }
+    pub fn save(&self, data: &Path) {
+        write_json(&dir(data).join("prefs.json"), self);
+    }
+}
+
+pub fn now_stamp() -> String {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    format!("{} {:02}:{:02}", today(), (secs / 3600 + local_offset_hours()) % 24, secs / 60 % 60)
+}
+
+fn local_offset_hours() -> u64 {
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn size_and_pixels() {
+        let s = Settings::default();
+        assert_eq!(s.size(), (50.0, 70.0));
+        assert_eq!(s.px(), (591, 827));
+        let l = Settings { landscape: true, ..s };
+        assert_eq!(l.size(), (70.0, 50.0));
+        assert_eq!(l.describe(), "7.0 × 5.0 cm, 827 × 591 px at 300 DPI");
+    }
+
+    #[test]
+    fn dates() {
+        assert_eq!(civil(0), (1970, 1, 1));
+        assert_eq!(civil(19723), (2024, 1, 1));
+    }
+
+    #[test]
+    fn project_round_trips_and_writes_safely() {
+        let dir = std::env::temp_dir().join(format!("tseva-mag-{}", std::process::id()));
+        let mut p = Project { name: "Test: day/1".into(), ..Default::default() };
+        p.add(Path::new("a.jpg"), 0, String::new());
+        assert!(save_project(&dir, &p));
+        let back = load_project(&project_path(&dir, &p.name)).unwrap();
+        assert_eq!(back, p);
+        assert!(!project_path(&dir, &p.name).with_extension("json.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

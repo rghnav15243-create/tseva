@@ -59,8 +59,6 @@ pub struct HdrPlan {
     pub frames: Vec<HdrFrame>,
     pub reference: usize,
     pub look: CameraLook,
-    /// Small size ÷ half size.
-    shrink: usize,
     half_w: usize,
     pub small_w: usize,
     pub small_h: usize,
@@ -297,7 +295,7 @@ impl HdrPlan {
             frames[i].gain = frames[i + 1].gain * 2f32.powf(r);
         }
         progress(1.0, "Ready");
-        Ok(HdrPlan { frames, reference, look: look.unwrap_or_else(CameraLook::model), shrink, half_w: hw, small_w: sw, small_h: sh, notes })
+        Ok(HdrPlan { frames, reference, look: look.unwrap_or_else(CameraLook::model), half_w: hw, small_w: sw, small_h: sh, notes })
     }
 
     /// Per frame, how much of it to use (0..1) on the reference's small grid, and where
@@ -491,7 +489,7 @@ mod tests {
         let scene: Vec<f32> = (0..w * h).map(|i| 2f32.powf((i % w) as f32 / w as f32 * 12.0 - 8.0)).collect();
         let shot = |gain: f32| Img { w, h, data: scene.iter().flat_map(|&v| [(v * gain).min(1.0); 3]).collect() };
         let frames = vec![frame(shot(0.25), 0.25, 1.0, geom::IDENTITY), frame(shot(1.0), 1.0, 1.0, geom::IDENTITY), frame(shot(4.0), 4.0, 1.0, geom::IDENTITY)];
-        let plan = HdrPlan { frames, reference: 1, look: CameraLook::model(), shrink: 1, half_w: w, small_w: w, small_h: h, notes: vec![] };
+        let plan = HdrPlan { frames, reference: 1, look: CameraLook::model(), half_w: w, small_w: w, small_h: h, notes: vec![] };
         let (out, _) = plan.preview(Deghost::None);
         for x in 0..w {
             let v = out.data[(10 * w + x) * 3];
@@ -520,7 +518,7 @@ mod tests {
             frame(Img { w, h, data: base.clone() }, 1.0, 1.0, geom::IDENTITY),
             frame(Img { w, h, data: moved.iter().map(|v| (v * 2.0).min(1.0)).collect() }, 2.0, 1.0, geom::IDENTITY),
         ];
-        let plan = HdrPlan { frames, reference: 1, look: CameraLook::model(), shrink: 1, half_w: w, small_w: w, small_h: h, notes: vec![] };
+        let plan = HdrPlan { frames, reference: 1, look: CameraLook::model(), half_w: w, small_w: w, small_h: h, notes: vec![] };
         let (ghosty, _) = plan.preview(Deghost::None);
         let (clean, overlay) = plan.preview(Deghost::High);
         let at = |img: &Img| img.data[(30 * w + 40) * 3];

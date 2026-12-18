@@ -14,6 +14,8 @@ pub const USAGE: &str = "\
   lumen-cli merge hdr <out.dng> <files…> [deghost=none|low|medium|high] [align=0]
   lumen-cli merge pano <out.dng> <files…> [proj=sph|cyl|persp|auto] [warp=0..100] [fill=1] [crop=1] [hdr=1]
   lumen-cli merge flat <flat-frame> <out-folder> <files…>
+  lumen-cli merge synth <photo> <out-folder>     (test sets from one photo: 3 brackets
+      shifted/rotated, 3 panorama views, a vignetted flat field and a vignetted photo)
       Each result is also read back and saved as <out>.png (default look).";
 
 fn opt<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
@@ -137,6 +139,89 @@ pub fn run(args: &[String]) -> Result<()> {
             }
             Ok(())
         }
+        Some("synth") if args.len() == 3 => synth(Path::new(&args[1]), Path::new(&args[2])),
         _ => Err(format!("usage:\n{USAGE}").into()),
     }
+}
+
+/// Writes test sets made from one real photo (the scene is the photo, sampled through
+/// known transforms), so alignment and stitching can be checked against the truth.
+fn synth(src_path: &Path, dir: &Path) -> Result<()> {
+    use lumen_merge::geom;
+    use lumen_merge::image::Img;
+    std::fs::create_dir_all(dir)?;
+    let src = lumen_merge::Source::read(src_path)?;
+    let (img, _) = lumen_merge::load_half(&src)?;
+    let white = img.data.iter().cloned().fold(0.0, f32::max);
+    let write = |name: &str, out: &Img, shutter: f32, flip_meta: bool| -> Result<()> {
+        let mut s = src.clone();
+        s.info.shutter = shutter;
+        let _ = flip_meta;
+        let (_, look) = (0, lumen_develop::CameraLook::model());
+        lumen_merge::write_result(out, &look, &s, "Test", &[], &dir.join(name), false)?;
+        Ok(())
+    };
+    // Brackets: -2, 0, +2 EV, clipped at the sensor white; the others shifted and turned.
+    let (w, h) = (img.w * 3 / 4, img.h * 3 / 4);
+    let (ox, oy) = ((img.w - w) as f64 / 2.0, (img.h - h) as f64 / 2.0);
+    for (i, (ev, dx, dy, rot)) in [(-2.0f32, 11.3, -6.6, 0.4f64), (0.0, 0.0, 0.0, 0.0), (2.0, -8.2, 9.7, -0.3)].into_iter().enumerate() {
+        let (c, s) = (rot.to_radians().cos(), rot.to_radians().sin());
+        let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
+        let g = 2f32.powf(ev);
+        let mut out = Img::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let (px, py) = (x as f64 - cx, y as f64 - cy);
+                let (sx, sy) = (c * px - s * py + cx + ox + dx, s * px + c * py + cy + oy + dy);
+                let v = img.sample(sx, sy).unwrap_or([0.0; 3]);
+                for k in 0..3 {
+                    out.data[(y * w + x) * 3 + k] = (v[k] * g).min(white);
+                }
+            }
+        }
+        write(&format!("bracket{i}.dng"), &out, src.info.shutter.max(1e-3) * g, false)?;
+    }
+    // Panorama: three cameras turned by 14 degrees, looking at the photo as a flat scene.
+    let f_src = img.w as f64 * 0.9;
+    let (vw, vh) = (img.w / 2, img.h * 2 / 3);
+    let f_view = vw as f64 * 1.1;
+    for (i, yaw) in [-14.0f64, 0.0, 14.0].into_iter().enumerate() {
+        let r = geom::rodrigues([0.0, yaw.to_radians(), 0.02 * i as f64]);
+        let rt = geom::transpose(&r);
+        let mut out = Img::new(vw, vh);
+        for y in 0..vh {
+            for x in 0..vw {
+                let d = geom::mv(&rt, [(x as f64 - vw as f64 / 2.0) / f_view, (y as f64 - vh as f64 / 2.0) / f_view, 1.0]);
+                if d[2] <= 0.0 {
+                    continue;
+                }
+                let (sx, sy) = (f_src * d[0] / d[2] + img.w as f64 / 2.0, f_src * d[1] / d[2] + img.h as f64 / 2.0);
+                let v = img.sample(sx, sy).unwrap_or([0.0; 3]);
+                out.data[(y * vw + x) * 3..(y * vw + x) * 3 + 3].copy_from_slice(&v);
+            }
+        }
+        write(&format!("pano{i}.dng"), &out, src.info.shutter, false)?;
+    }
+    // Flat field: an even grey card with strong vignetting and a magenta cast to the right.
+    let vig = |x: usize, y: usize, w: usize, h: usize| -> [f32; 3] {
+        let (u, v) = (x as f32 / w as f32 - 0.5, y as f32 / h as f32 - 0.5);
+        let l = 1.0 - 1.2 * (u * u + v * v);
+        [l * (1.0 + 0.15 * u), l, l * (1.0 + 0.1 * u)]
+    };
+    let (fw, fh) = (img.w, img.h);
+    let mut flat = Img::new(fw, fh);
+    let mut photo = Img::new(fw, fh);
+    for y in 0..fh {
+        for x in 0..fw {
+            let g = vig(x, y, fw, fh);
+            for k in 0..3 {
+                flat.data[(y * fw + x) * 3 + k] = 0.5 * white * g[k];
+                photo.data[(y * fw + x) * 3 + k] = img.data[(y * fw + x) * 3 + k] * g[k];
+            }
+        }
+    }
+    write("flat.dng", &flat, src.info.shutter, false)?;
+    write("vignetted.dng", &photo, src.info.shutter, false)?;
+    println!("test sets written to {}", dir.display());
+    Ok(())
 }

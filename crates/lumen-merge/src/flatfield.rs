@@ -93,8 +93,11 @@ impl FlatProfile {
         };
         let c: Vec<f32> = chans.iter().map(centre).collect();
         let white = img.data.par_iter().cloned().reduce(|| 0.0, f32::max).max(1e-6);
-        let clipped = img.data.par_chunks_exact(3).filter(|p| p.iter().cloned().fold(0.0, f32::max) >= 0.98 * white).count();
-        if c[1] <= 0.01 * white || clipped * 100 > img.w * img.h {
+        // Clipping leaves a plateau of the very same top value; a real flat field only
+        // touches its maximum at a few (noisy) pixels.
+        let top: [f32; 3] = std::array::from_fn(|k| img.data.iter().skip(k).step_by(3).cloned().fold(0.0, f32::max));
+        let clipped = img.data.par_chunks_exact(3).filter(|p| (0..3).any(|k| p[k] >= top[k] * 0.9995)).count();
+        if c[1] <= 0.01 * white || clipped * 200 > img.w * img.h {
             return Err("This photo can't be a flat field: it is too dark or clipped. Use an evenly lit white card or diffuser, exposed so it is bright but not clipped.".into());
         }
         let gains = (0..gw * gh).map(|i| std::array::from_fn(|k| (c[k] / chans[k].data[i].max(1e-6)).clamp(0.2, 8.0))).collect();

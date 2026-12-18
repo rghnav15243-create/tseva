@@ -123,6 +123,24 @@ pub struct Magnet {
     pub printed: bool,
     /// Warnings the user chose to ignore (their keys).
     pub ignored: Vec<String>,
+    /// Guest number (event mode); 0 = none.
+    pub num: u32,
+    /// When the photo was taken or arrived (ms since 1970).
+    pub shot_ms: u64,
+    /// 0 = not looked at, 1 = in the print queue, 2 = skipped.
+    pub decision: u8,
+    /// How many times it has been printed.
+    pub printed_n: u32,
+    /// When it was last printed (s since 1970).
+    pub printed_at: u64,
+    /// The guest has picked the magnet up.
+    pub collected: bool,
+    /// Photos of one burst share this number (0 = not in a burst).
+    pub burst: u32,
+    /// A burst photo that was not picked as the best (still reachable).
+    pub hidden: bool,
+    /// How good the photo looks (smiles, open eyes, sharp); 0 = unknown.
+    pub score: f32,
 }
 
 impl Default for Magnet {
@@ -142,6 +160,15 @@ impl Default for Magnet {
             status: Status::NeedsEditing,
             printed: false,
             ignored: Vec::new(),
+            num: 0,
+            shot_ms: 0,
+            decision: 0,
+            printed_n: 0,
+            printed_at: 0,
+            collected: false,
+            burst: 0,
+            hidden: false,
+            score: 0.0,
         }
     }
 }
@@ -355,6 +382,83 @@ pub struct Project {
     pub layout: LayoutCfg,
     pub hot_folder: String,
     pub auto_print: bool,
+    pub ev: EventCfg,
+}
+
+/// One printed batch, for the event report.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct PrintLog {
+    pub t: u64,
+    pub magnets: u32,
+    pub sheets: u32,
+    pub reprint: bool,
+}
+
+/// Everything about a live event that has to survive a crash.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct EventCfg {
+    /// The event is running (so it can be resumed after a restart).
+    pub on: bool,
+    pub folder: String,
+    /// Name and settings text of the look applied to every new photo.
+    pub look: String,
+    pub look_text: String,
+    pub paper_loaded: u32,
+    pub paper_used: u32,
+    pub next_num: u32,
+    pub low_power: bool,
+    pub big: bool,
+    pub price: f32,
+    pub show_price: bool,
+    pub cutter: String,
+    pub started: u64,
+    pub log: Vec<PrintLog>,
+    pub reprints: u32,
+    pub second: bool,
+    pub monitor: u32,
+    pub made: u32,
+}
+
+impl Default for EventCfg {
+    fn default() -> Self {
+        Self { on: false, folder: String::new(), look: String::new(), look_text: String::new(), paper_loaded: 0, paper_used: 0, next_num: 1, low_power: false, big: false, price: 0.0, show_price: false, cutter: String::new(), started: 0, log: Vec::new(), reprints: 0, second: false, monitor: 1, made: 0 }
+    }
+}
+
+/// A cutter: the size and shape of the cut-out magnet.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct Cutter {
+    pub name: String,
+    pub w: f32,
+    pub h: f32,
+    /// 0 = square, 1 = round, 2 = rounded corners.
+    pub shape: u8,
+    pub radius: f32,
+}
+
+impl Cutter {
+    pub fn builtin() -> Vec<Cutter> {
+        vec![
+            Cutter { name: "50 x 50 square, 3 mm corners".into(), w: 50.0, h: 50.0, shape: 2, radius: 3.0 },
+            Cutter { name: "58 mm round".into(), w: 58.0, h: 58.0, shape: 1, radius: 29.0 },
+            Cutter { name: "50 x 70".into(), w: 50.0, h: 70.0, shape: 0, radius: 0.0 },
+        ]
+    }
+}
+
+/// What the setup card remembers for the next event.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct EventSetup {
+    pub event: String,
+    pub frame: Option<u64>,
+    pub settings: Settings,
+    pub cfg: EventCfg,
+    pub printer: String,
+    pub auto_print: bool,
 }
 
 impl Default for Project {
@@ -370,6 +474,7 @@ impl Default for Project {
             layout: LayoutCfg::default(),
             hot_folder: String::new(),
             auto_print: false,
+            ev: EventCfg::default(),
         }
     }
 }
@@ -404,8 +509,61 @@ impl Project {
     }
 }
 
+pub fn unix_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+pub fn unix_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// Seconds to add to UTC to get local time.
+pub fn local_offset_secs() -> i64 {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct Tzi {
+            bias: i32,
+            _a: [u16; 32],
+            _b: [u16; 8],
+            std_bias: i32,
+            _c: [u16; 32],
+            _d: [u16; 8],
+            dl_bias: i32,
+        }
+        extern "system" {
+            fn GetTimeZoneInformation(p: *mut Tzi) -> u32;
+        }
+        // SAFETY: plain Win32 call that fills a struct of the documented layout.
+        unsafe {
+            let mut t: Tzi = std::mem::zeroed();
+            let r = GetTimeZoneInformation(&mut t);
+            let extra = match r {
+                1 => t.std_bias,
+                2 => t.dl_bias,
+                _ => 0,
+            };
+            -((t.bias + extra) as i64) * 60
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+/// Local clock seconds for a time since 1970.
+pub fn local_secs(t: u64) -> i64 {
+    t as i64 + local_offset_secs()
+}
+
+/// Hour of the day (0..23) of a time since 1970, local.
+pub fn local_hour(t: u64) -> u32 {
+    (local_secs(t).rem_euclid(86400) / 3600) as u32
+}
+
 pub fn today() -> String {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as i64;
+    let secs = local_secs(unix_secs());
     let (y, m, d) = civil(secs.div_euclid(86400));
     format!("{y:04}-{m:02}-{d:02}")
 }
@@ -491,6 +649,8 @@ pub struct Prefs {
     pub history: Vec<HistoryEntry>,
     pub exports: Vec<ExportEntry>,
     pub thumb: f32,
+    pub cutters: Vec<Cutter>,
+    pub last_event: Option<EventSetup>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -528,12 +688,8 @@ impl Prefs {
 }
 
 pub fn now_stamp() -> String {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    format!("{} {:02}:{:02}", today(), (secs / 3600 + local_offset_hours()) % 24, secs / 60 % 60)
-}
-
-fn local_offset_hours() -> u64 {
-    0
+    let secs = local_secs(unix_secs());
+    format!("{} {:02}:{:02}", today(), secs.rem_euclid(86400) / 3600, secs.rem_euclid(3600) / 60)
 }
 
 #[cfg(test)]
@@ -554,6 +710,22 @@ mod tests {
     fn dates() {
         assert_eq!(civil(0), (1970, 1, 1));
         assert_eq!(civil(19723), (2024, 1, 1));
+    }
+
+    #[test]
+    fn old_projects_without_event_fields_still_load() {
+        let json = r#"{"name":"Old","magnets":[{"uid":3,"path":"a.jpg","name":"a.jpg","qty":2}]}"#;
+        let p: Project = serde_json::from_str(json).unwrap();
+        assert_eq!(p.magnets[0].qty, 2);
+        assert_eq!(p.magnets[0].num, 0);
+        assert!(!p.ev.on);
+        assert_eq!(p.ev.next_num, 1);
+    }
+
+    #[test]
+    fn local_hour_is_a_valid_hour() {
+        assert!(local_hour(unix_secs()) < 24);
+        assert_eq!(Cutter::builtin().len(), 3);
     }
 
     #[test]

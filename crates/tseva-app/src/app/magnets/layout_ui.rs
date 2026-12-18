@@ -78,6 +78,21 @@ pub struct LayoutState {
     preset_name: String,
     pub utilisation: Vec<f32>,
     pub capacity: (u32, bool),
+    /// Print with a layout made from just the chosen magnets (event mode).
+    pub force_auto: bool,
+    /// Copies to print per magnet, instead of its own quantity (smart fill).
+    pub qty_override: HashMap<u64, u32>,
+    /// How the last print job ended; the event screen takes it.
+    pub done: Option<PrintDone>,
+    last_sheets: usize,
+}
+
+/// The end of a print job.
+pub struct PrintDone {
+    pub ok: bool,
+    pub text: String,
+    pub printed: Vec<u64>,
+    pub sheets: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -107,6 +122,10 @@ impl Default for LayoutState {
             preset_name: String::new(),
             utilisation: Vec::new(),
             capacity: (0, false),
+            force_auto: false,
+            qty_override: HashMap::new(),
+            done: None,
+            last_sheets: 0,
         }
     }
 }
@@ -137,6 +156,9 @@ pub struct MagnetArt {
     cache: Mutex<HashMap<(u64, u32, u32), Arc<image::RgbImage>>>,
     gate: Gate,
     cancel: Arc<AtomicBool>,
+    /// Guest numbers to print in the bleed strip.
+    nums: HashMap<u64, u32>,
+    bleed_px_per_mm: f32,
 }
 
 impl tp::ArtSource for MagnetArt {
@@ -152,7 +174,11 @@ impl tp::ArtSource for MagnetArt {
         self.gate.enter();
         let r = engine::render_full(spec, photo.as_ref(), w_px, h_px);
         self.gate.leave();
-        let img = r.ok().unwrap_or_else(|| image::RgbImage::from_pixel(w_px, h_px, image::Rgb([235, 235, 235])));
+        let mut img = r.ok().unwrap_or_else(|| image::RgbImage::from_pixel(w_px, h_px, image::Rgb([235, 235, 235])));
+        if let (Some(n), true) = (self.nums.get(&item), spec.with_bleed) {
+            let k = w_px as f32 / (spec.size.0 + 2.0 * spec.bleed).max(1.0);
+            super::render::stamp_number(&mut img, *n, spec.bleed * k * self.bleed_px_per_mm);
+        }
         let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         if c.len() > 48 {
             c.clear();
@@ -197,7 +223,7 @@ impl MagnetsUi {
             .filter(|m| m.qty > 0)
             .map(|m| {
                 let (w, h) = self.project.settings_of(m).size();
-                tp::Item { id: m.uid, size: tp::SizeMm { w, h }, quantity: m.qty }
+                tp::Item { id: m.uid, size: tp::SizeMm { w, h }, quantity: self.layout.qty_override.get(&m.uid).copied().unwrap_or(m.qty) }
             })
             .collect()
     }
@@ -259,18 +285,16 @@ impl MagnetsUi {
         let Some(job) = &self.layout.job else { return };
         if let Ok(Msg::Done { ok, text, printed, folder, history, export }) = job.rx.try_recv() {
             self.layout.job = None;
-            self.status = text;
-            for u in printed {
-                if let Some(m) = self.project.get_mut(u) {
+            self.status = text.clone();
+            for u in &printed {
+                if let Some(m) = self.project.get_mut(*u) {
                     m.printed = true;
                 }
             }
             if let Some(h) = history {
                 self.prefs.history.insert(0, h);
                 self.prefs.history.truncate(30);
-                if ok {
-                    self.event.sheets_printed += self.prefs.history[0].sheets.len().max(1) as u32;
-                }
+                self.layout.done = Some(PrintDone { ok, text, printed, sheets: self.layout.last_sheets });
             }
             if let Some(e) = export {
                 self.prefs.exports.insert(0, e);
@@ -307,14 +331,15 @@ impl MagnetsUi {
         }
     }
 
-    fn art_for(&self, uids: &[u64], with_bleed: bool, cancel: Arc<AtomicBool>) -> MagnetArt {
+    pub(super) fn art_for(&self, uids: &[u64], with_bleed: bool, cancel: Arc<AtomicBool>) -> MagnetArt {
         let mut items = HashMap::new();
         for u in uids {
             if let (Some(spec), Some(m)) = (self.spec(*u, with_bleed, Part::All), self.project.get(*u)) {
                 items.insert(*u, (spec, Some(m.photo_key())));
             }
         }
-        MagnetArt { items, cache: Default::default(), gate: Gate { n: Mutex::new(2), cv: Condvar::new() }, cancel }
+        let nums = if self.project.ev.on && with_bleed { uids.iter().filter_map(|u| self.project.get(*u)).filter(|m| m.num > 0).map(|m| (m.uid, m.num)).collect() } else { HashMap::new() };
+        MagnetArt { items, cache: Default::default(), gate: Gate { n: Mutex::new(2), cv: Condvar::new() }, cancel, nums, bleed_px_per_mm: 1.0 }
     }
 
     fn calibration(&self) -> tp::Calibration {
@@ -350,12 +375,18 @@ impl MagnetsUi {
 
     /// Prints these magnets (all copies) on sheets laid out just for them.
     pub fn start_print(&mut self, uids: Vec<u64>, sheets: Vec<usize>, copies: u32, mark_printed: bool) {
+        let mark = if mark_printed { uids.clone() } else { Vec::new() };
+        self.start_print_with(uids, sheets, copies, mark);
+    }
+
+    /// Prints `uids`; only those in `mark` count as printed afterwards.
+    pub fn start_print_with(&mut self, uids: Vec<u64>, sheets: Vec<usize>, copies: u32, mark: Vec<u64>) {
         if self.layout.job.is_some() {
             return;
         }
         let o = self.opts();
         let items = self.items_of(&uids);
-        let layout = if sheets.is_empty() && uids.len() != self.project.magnets.len() {
+        let layout = if sheets.is_empty() && (self.layout.force_auto || uids.len() != self.project.magnets.len()) {
             tp::auto_layout(&items, &o)
         } else {
             self.layout.layout.clone()
@@ -375,7 +406,10 @@ impl MagnetsUi {
         let (tx, rx) = channel();
         let (done, total) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(1)));
         let (d2, t2, ctx) = (done.clone(), total.clone(), self.ctx.clone());
-        let marked = if mark_printed { uids.clone() } else { Vec::new() };
+        let marked = mark;
+        self.layout.last_sheets = if sheets.is_empty() { layout.sheets.len() } else { sheets.len() };
+        self.layout.qty_override.clear();
+        self.layout.force_auto = false;
         std::thread::spawn(move || {
             let progress = |d: usize, t: usize| {
                 d2.store(d, Ordering::Relaxed);

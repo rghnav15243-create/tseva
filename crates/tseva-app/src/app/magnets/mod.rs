@@ -17,6 +17,7 @@ use crate::widgets;
 mod crop;
 pub mod engine;
 mod event;
+mod event_extra;
 mod frame;
 mod grid;
 mod layout_ui;
@@ -182,6 +183,9 @@ impl MagnetsUi {
             sigs: HashMap::new(),
         };
         m.event.sync_from(&m.project);
+        if m.project.ev.on {
+            m.tab = Tab::Event;
+        }
         m
     }
 
@@ -477,9 +481,19 @@ impl MagnetsUi {
 
     /// The picture of a magnet if it is up to date at roughly this width, else asks for it.
     pub fn preview(&mut self, uid: u64, w_px: u32, prio: Prio) -> Option<&Tex> {
+        self.preview_with(uid, w_px, prio, false)
+    }
+
+    /// Like `preview`, but a bigger picture is fine too (several small views of one magnet
+    /// next to a big one must not make the picture flip between sizes).
+    pub fn preview_min(&mut self, uid: u64, w_px: u32, prio: Prio) -> Option<&Tex> {
+        self.preview_with(uid, w_px, prio, true)
+    }
+
+    fn preview_with(&mut self, uid: u64, w_px: u32, prio: Prio, bigger_ok: bool) -> Option<&Tex> {
         let rev = self.rev(uid);
         let w = w_px.div_ceil(32) * 32;
-        let fresh = self.tex.get(&uid).is_some_and(|t| t.rev >= rev && t.w >= w_px && t.w <= w * 2);
+        let fresh = self.tex.get(&uid).is_some_and(|t| t.rev >= rev && t.w >= w_px && (bigger_ok || t.w <= w * 2));
         if !fresh && !self.failed.contains(&uid) {
             if let (Some(spec), Some(m)) = (self.spec(uid, false, Part::All), self.project.get(uid)) {
                 let aspect = spec.size.1 / spec.size.0;
@@ -916,6 +930,9 @@ impl TsevaApp {
     pub(super) fn magnets_frame(&mut self, ctx: &egui::Context, root: &mut egui::Ui) {
         let Some(mut m) = self.mag.take() else { return };
         let n = self.selection().len();
+        if m.event.presets.is_empty() {
+            m.event.presets = self.presets().iter().map(|p| (p.name.clone(), p.apply_iso(&tseva_develop::Params::default(), 0.0).to_text())).collect();
+        }
         let reqs = m.ui(ctx, root, n);
         self.mag = Some(m);
         for r in reqs {
@@ -972,7 +989,8 @@ impl MagnetsUi {
         p.default_frame = self.lib.frames.get(1).map(|f| f.id);
         // The same few photos again and again, as a real event would have many.
         let n = files.len().max(1);
-        let total = if mode == "magnets-event" { 8 } else { 14 };
+        let event = mode.starts_with("magnets-event");
+        let total = if event { 12 } else { 14 };
         for i in 0..total {
             let (path, id, edit) = files[i % n].clone();
             let uid = p.add(&path, id, edit);
@@ -991,19 +1009,67 @@ impl MagnetsUi {
             "magnets-frame" => Tab::Frames,
             "magnets-crop" => Tab::Crop,
             "magnets-layout" => Tab::Print,
-            "magnets-event" => Tab::Event,
+            m if m.starts_with("magnets-event") => Tab::Event,
             _ => Tab::Grid,
         };
         self.sel = self.project.magnets.iter().take(2).map(|m| m.uid).collect();
         self.cur = self.project.magnets.get(1).map(|m| m.uid);
-        if mode == "magnets-event" {
-            self.event.demo = true;
+        if event {
+            self.demo_event(mode);
         }
+    }
+
+    /// An event in full swing, for screenshots.
+    fn demo_event(&mut self, mode: &str) {
+        self.event.demo = true;
+        let now = project::unix_secs();
+        let e = &mut self.project.ev;
+        e.on = mode != "magnets-event-setup";
+        e.paper_loaded = 50;
+        e.paper_used = 46;
+        e.price = 4.0;
+        e.show_price = true;
+        e.started = now - 3 * 3600;
+        e.made = 12;
+        e.next_num = 13;
+        e.big = mode == "magnets-event-big";
+        e.folder = "D:/Event/incoming".into();
+        for h in 0..4u64 {
+            e.log.push(project::PrintLog { t: now - (3 - h) * 3600 + 120, magnets: 8 + (h as u32 * 5) % 9, sheets: 2 + (h as u32 % 3), reprint: false });
+        }
+        e.reprints = 2;
+        for (i, m) in self.project.magnets.iter_mut().enumerate() {
+            m.num = i as u32 + 1;
+            m.status = Status::Ready;
+            m.crop.auto = true;
+            match i {
+                0..=5 => {
+                    m.decision = 1;
+                    m.printed_n = 1;
+                    m.printed_at = now - (i as u64) * 240;
+                    m.collected = i < 2;
+                }
+                6 | 7 => m.decision = 1,
+                8 => m.decision = 2,
+                _ => {}
+            }
+        }
+        if mode == "magnets-event-report" {
+            self.event.screen = event::Screen::Report;
+        } else if mode == "magnets-event-setup" {
+            self.event.screen = event::Screen::Setup;
+            self.event.prefilled = true;
+        } else {
+            self.event.screen = event::Screen::Live;
+        }
+        self.cur = self.project.magnets.get(10).map(|m| m.uid);
     }
 
     fn demo_ready(&self, frames: u32) -> bool {
         let wanted: Vec<u64> = match self.tab {
             Tab::Crop => vec![],
+            Tab::Event if self.event.screen != event::Screen::Live => vec![],
+            Tab::Event => self.cur.into_iter().collect(),
             _ => self.project.magnets.iter().take(8).map(|m| m.uid).collect(),
         };
         frames > 40 && self.engine.pending() == 0 && wanted.iter().all(|u| self.tex.contains_key(u)) && (self.tab != Tab::Crop || self.crop.photo.is_some())

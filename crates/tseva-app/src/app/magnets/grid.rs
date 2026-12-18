@@ -30,7 +30,7 @@ impl MagnetsUi {
                 Filter::Warnings => !self.warnings(uid).is_empty(),
             };
             let m = self.project.get(uid).unwrap();
-            if pass && (q.is_empty() || m.name.to_lowercase().contains(&q) || m.caption.to_lowercase().contains(&q)) {
+            if pass && (!m.hidden || !q.is_empty()) && (q.is_empty() || m.name.to_lowercase().contains(&q) || m.caption.to_lowercase().contains(&q)) {
                 out.push((n, uid));
             }
         }

@@ -332,6 +332,49 @@ fn draw_text(img: &mut RgbaImage, m: Map, l: &Layer, spec: &Spec, text: &str, si
     }
 }
 
+/// Writes a small guest number into the bottom bleed strip of a print image: it is cut
+/// away with the bleed, so it never shows on the finished magnet.
+pub fn stamp_number(img: &mut image::RgbImage, n: u32, bleed_px: f32) {
+    let band = bleed_px.floor();
+    if band < 8.0 {
+        return;
+    }
+    let Some(f) = font() else { return };
+    let size = band * 0.8;
+    let text = n.to_string();
+    let w = line_width(&f, size, &text, false);
+    let sf = f.as_scaled(PxScale::from(size));
+    let (iw, ih) = img.dimensions();
+    let pad = size * 0.35;
+    let cx = iw as f32 / 2.0;
+    let (x0, x1) = (((cx - w / 2.0 - pad).max(0.0)) as u32, ((cx + w / 2.0 + pad) as u32).min(iw));
+    let y0 = ih.saturating_sub(band as u32);
+    for y in y0..ih {
+        for x in x0..x1 {
+            img.put_pixel(x, y, image::Rgb([255, 255, 255]));
+        }
+    }
+    let base = y0 as f32 + (band - sf.height()) / 2.0 + sf.ascent();
+    let mut gx = cx - w / 2.0;
+    for c in text.chars() {
+        let id = sf.glyph_id(c);
+        let g = id.with_scale_and_position(size, ab_glyph::point(gx, base));
+        if let Some(o) = f.outline_glyph(g) {
+            let b = o.px_bounds();
+            o.draw(|px, py, cov| {
+                let (x, y) = (b.min.x as i32 + px as i32, b.min.y as i32 + py as i32);
+                if x >= 0 && y >= 0 && (x as u32) < iw && (y as u32) < ih {
+                    let p = img.get_pixel_mut(x as u32, y as u32);
+                    for ch in p.0.iter_mut() {
+                        *ch = (*ch as f32 * (1.0 - cov) + 20.0 * cov) as u8;
+                    }
+                }
+            });
+        }
+        gx += sf.h_advance(id);
+    }
+}
+
 type ImgCache = Mutex<HashMap<String, Option<Arc<RgbaImage>>>>;
 static IMAGES: LazyLock<ImgCache> = LazyLock::new(Default::default);
 static SIZED: LazyLock<Mutex<HashMap<(String, u32, u32), Arc<RgbaImage>>>> = LazyLock::new(Default::default);

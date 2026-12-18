@@ -209,7 +209,14 @@ impl LumenApp {
     }
 
     fn flat_targets(d: &Dialog) -> Vec<usize> {
-        (0..d.paths.len()).filter(|&i| d.choice != Some(FlatChoice::From(i))).collect()
+        // The white-card frame itself (new or that made the saved profile) is not corrected.
+        let src = match d.choice {
+            Some(FlatChoice::Saved(s)) => d.profiles.get(s).map(|p| p.1.source.as_str()),
+            _ => None,
+        };
+        (0..d.paths.len())
+            .filter(|&i| d.choice != Some(FlatChoice::From(i)) && src != Some(lumen_merge::name(&d.paths[i]).as_str()))
+            .collect()
     }
 
     fn flat_choice_changed(d: &mut Dialog) {
@@ -576,6 +583,8 @@ impl LumenApp {
                     centre(&p, "Making the flat-field profile…", Color32::WHITE);
                 } else if d.kind == MergeKind::FlatField && Self::flat_profile(d).is_none() {
                     centre(&p, "Choose a profile, or make one from a photo of an evenly lit white card or diffuser", Color32::WHITE);
+                } else if d.kind == MergeKind::FlatField && Self::flat_targets(d).is_empty() {
+                    centre(&p, "Select the photos to correct as well (this one made the profile)", Color32::WHITE);
                 } else if d.preview.is_none() {
                     centre(&p, "Making the preview…", Color32::WHITE);
                 }
@@ -811,7 +820,7 @@ impl LumenApp {
         }
         let run = mode.ends_with("-run");
         let Some(d) = &self.merge.dialog else {
-            return run && frames > 7 && self.merge.jobs.is_empty() && self.merge.finished > 0;
+            return run && frames > 7 && self.merge.jobs.is_empty() && self.merge.finished > 0 && self.selected.is_some_and(|id| self.displays.contains_key(&id));
         };
         let ready = d.preview.is_some() && d.preview_rx.is_none() && !d.preview_dirty && d.error.is_none() || d.error.is_some();
         if ready && run && d.error.is_none() {

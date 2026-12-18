@@ -217,7 +217,7 @@ Status: **done** = in Lumen now · **next** = being built · **planned** = queue
 | AI masks follow the photo: "Update AI masks", batch apply via Sync / copy-paste | Sync done |
 | Remove / Heal / Clone (Q), Content-Aware Remove; Red Eye (incl. pet eye) | done (Remove, Heal, Clone, Red Eye; auto source) |
 | Generative Remove, distraction removal (people, reflections, dust) | later |
-| HDR merge, Panorama merge, Flat-field correction | later |
+| HDR merge, Panorama merge, Flat-field correction | done (Photo Merge menu and right-click: HDR Ctrl+H, Panorama Ctrl+M, HDR Panorama, Flat-Field Correction; see Photo Merge below) |
 
 ### Export and output
 | Feature | Lumen |
@@ -240,3 +240,5 @@ Lens profiles (2026-12-17): Enable Profile Corrections in Lens Corrections appli
 Point Color (2026-12-17): eyedropper in the Color Mixer picks a colour; Hue/Sat/Lum shift and Range change only that colour, mostly by hue. Render timings (lumen-cli renderbench): preview 10-40 ms, full 24 MP 0.17-0.63 s.
 
 Lens defaults: Lens Corrections > Save as Lens Default stores the manual Distortion, Vignetting, Midpoint and fringe values per lens name (data dir lens_defaults.txt). Never-edited photos and Reset start from them; meant for lenses with no profile in the RAW (Canon R10 CR3 with Yongnuo lenses).
+
+Photo Merge (2026-12-18, crate lumen-merge): HDR (2-9 brackets; Harris corners + steered BRIEF, RANSAC similarity, then sub-pixel patch matching at half size; exposures measured from the photos; weighted by exposure and how well exposed each pixel is; Deghost None/Low/Medium/High with overlay), Panorama (all-pairs matching, RANSAC homographies, focal length from them, rotations from a spanning tree + bundle adjustment, horizon straightened, exposure evened out; Spherical/Cylindrical/Perspective or Auto Select; feathered seams; Boundary Warp, Fill Edges (push-pull), Auto Crop), HDR Panorama (bracket sets found by exposure pattern), Flat-Field Correction (profile per camera/lens/focal length/aperture from a white-card photo, saved in <data>/flatfield, corrects vignetting and colour shading). Preview dialog, merges in the background with a progress card and Cancel. Results are linear 16-bit float DNGs (tiled, Deflate + floating-point predictor, sRGB primaries, ColorMatrix for other apps) next to the sources, added to the catalog, optionally stacked, Auto Settings optional; Lumen reads them itself (lumen-raw dng.rs) and edits them like RAWs. Timings: 3 x 24 MP HDR merge 2.9 s + 1.9 s to write; 3-frame pano at half size 0.4 s. Tested on synthetic sets made from real RAWs (lumen-cli merge synth); not yet tested on real brackets or real panoramas (none in samples/).

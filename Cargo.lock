@@ -4557,6 +4557,7 @@ version = "1.0.0"
 dependencies = [
  "image",
  "rayon",
+ "windows",
 ]
 
 [[package]]

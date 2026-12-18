@@ -13,6 +13,10 @@ cc = "1"
 # JPEG / PNG / TIFF photos (decoded here so every part of Lumen can open them like a RAW).
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff"] }
 kamadak-exif = "0.6"
+# Lumen's own linear DNGs (Photo Merge): 16-bit float tiles, Deflate, in parallel.
+half = "2"
+flate2 = "1"
+rayon = "1"
 
 [target.'cfg(windows)'.dependencies]
 # HEIC / HEIF through Windows Imaging Component (needs the HEIF Image Extensions).

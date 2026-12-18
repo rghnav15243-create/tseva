@@ -17,6 +17,7 @@ lumen-cull = { path = "../lumen-cull" }
 lumen-ai = { path = "../lumen-ai" }
 lumen-develop = { path = "../lumen-develop" }
 lumen-raw = { path = "../lumen-raw" }
+lumen-merge = { path = "../lumen-merge" }
 eframe = { version = "0.38", features = ["wgpu"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 rfd = "0.18"

@@ -3,7 +3,9 @@
 //! photo alike.
 
 mod bitmap;
+mod dng;
 pub use bitmap::HEIC_HELP;
+pub use dng::{write_linear_dng, DngMeta};
 
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use std::fmt;
@@ -255,6 +257,8 @@ pub struct RawFile {
     _buf: Option<Box<[u8]>>,
     /// Set for JPEG/PNG/TIFF/HEIC files (then `handle` is null).
     bitmap: Option<Box<bitmap::Bitmap>>,
+    /// Set for linear DNGs written by Lumen (Photo Merge): read here, not by LibRaw.
+    linear: Option<Box<dng::LinearDng>>,
 }
 
 unsafe impl Send for RawFile {}
@@ -272,7 +276,12 @@ impl RawFile {
         }
         if let Some(kind) = path.extension().and_then(|e| e.to_str()).and_then(bitmap::Kind::of) {
             let b = bitmap::Bitmap::open(path, kind)?;
-            return Ok(Self { handle: std::ptr::null_mut(), _buf: None, bitmap: Some(Box::new(b)) });
+            return Ok(Self { handle: std::ptr::null_mut(), _buf: None, bitmap: Some(Box::new(b)), linear: None });
+        }
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dng")) {
+            if let Some(d) = dng::sniff(path) {
+                return Ok(Self { handle: std::ptr::null_mut(), _buf: None, bitmap: None, linear: Some(Box::new(d)) });
+            }
         }
         #[cfg(windows)]
         let encoded: Vec<u16> = {
@@ -286,19 +295,36 @@ impl RawFile {
         };
         let mut handle = std::ptr::null_mut();
         check(unsafe { lumen_raw_open_path(encoded.as_ptr() as *const c_void, &mut handle) })?;
-        Ok(Self { handle, _buf: None, bitmap: None })
+        Ok(Self { handle, _buf: None, bitmap: None, linear: None })
     }
 
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, Error> {
         let buf = bytes.into_boxed_slice();
         let mut handle = std::ptr::null_mut();
         check(unsafe { lumen_raw_open_buffer(buf.as_ptr(), buf.len(), &mut handle) })?;
-        Ok(Self { handle, _buf: Some(buf), bitmap: None })
+        Ok(Self { handle, _buf: Some(buf), bitmap: None, linear: None })
     }
 
     /// True for JPEG/PNG/TIFF/HEIC files (no RAW data, no camera white balance).
     pub fn is_bitmap(&self) -> bool {
         self.bitmap.is_some()
+    }
+
+    /// For linear DNGs made by Lumen (merged photos): the pixels as linear sRGB floats,
+    /// white-balanced, 1.0 = white and more for HDR; `half` = half size. `None` for any
+    /// other file (use [`RawFile::develop`]).
+    pub fn linear_rgb(&self, half: bool) -> Option<Result<(u32, u32, Vec<f32>), Error>> {
+        self.linear.as_ref().map(|d| d.linear(half))
+    }
+
+    /// True for linear DNGs made by Lumen (see [`RawFile::linear_rgb`]).
+    pub fn is_linear(&self) -> bool {
+        self.linear.is_some()
+    }
+
+    /// The photos a Lumen-made DNG was merged from (file names), if it says.
+    pub fn merge_sources(&self) -> Vec<String> {
+        self.linear.as_ref().map(|d| d.sources.clone()).unwrap_or_default()
     }
 
     /// For JPEG/PNG/TIFF/HEIC files: the pixels in linear-light sRGB (0..1, interleaved RGB),
@@ -313,6 +339,9 @@ impl RawFile {
     pub fn info(&self) -> RawInfo {
         if let Some(b) = &self.bitmap {
             return b.info.clone();
+        }
+        if let Some(d) = &self.linear {
+            return d.info.clone();
         }
         let mut i: FfiInfo = unsafe { std::mem::zeroed() };
         unsafe { lumen_raw_info(self.handle, &mut i) };
@@ -340,6 +369,9 @@ impl RawFile {
         if let Some(b) = &self.bitmap {
             return b.meta.clone();
         }
+        if let Some(d) = &self.linear {
+            return d.meta.clone();
+        }
         let mut m: FfiMeta = unsafe { std::mem::zeroed() };
         unsafe { lumen_raw_meta(self.handle, &mut m) };
         RawMeta { artist: cstr_field(&m.artist), datetime: cstr_field(&m.datetime), gps: (m.has_gps != 0).then_some((m.lat, m.lon, m.alt)) }
@@ -349,7 +381,7 @@ impl RawFile {
     /// in `info().flip` is applied). Sony gives one point; Canon gives its AF areas, those
     /// in focus marked. Empty when the file doesn't say.
     pub fn focus_areas(&self) -> Vec<FocusArea> {
-        if self.bitmap.is_some() {
+        if self.bitmap.is_some() || self.linear.is_some() {
             return Vec::new();
         }
         let mut sony = [0u16; 4];
@@ -374,6 +406,10 @@ impl RawFile {
             let jpeg = b.kind == bitmap::Kind::Jpeg;
             return vec![ThumbEntry { format: if jpeg { 4 } else { 0 }, width: b.info.width, height: b.info.height, bytes: 0 }];
         }
+        if let Some(d) = &self.linear {
+            let (width, height) = d.preview_size();
+            return vec![ThumbEntry { format: 4, width, height, bytes: 0 }];
+        }
         const CAP: usize = 8;
         let (mut f, mut w, mut h, mut l) = ([0; CAP], [0; CAP], [0; CAP], [0; CAP]);
         let n = unsafe {
@@ -389,6 +425,9 @@ impl RawFile {
         if let Some(b) = &self.bitmap {
             return b.preview();
         }
+        if let Some(d) = &self.linear {
+            return Ok(Preview::Jpeg(d.preview_jpeg()?));
+        }
         let mut img: FfiImage = unsafe { std::mem::zeroed() };
         check(unsafe { lumen_raw_preview(self.handle, &mut img) })?;
         Ok(to_preview(OwnedImage(img)))
@@ -396,7 +435,7 @@ impl RawFile {
 
     /// A specific embedded preview, by index in [`RawFile::thumbnails`].
     pub fn preview_at(&mut self, index: usize) -> Result<Preview, Error> {
-        if self.bitmap.is_some() {
+        if self.bitmap.is_some() || self.linear.is_some() {
             return self.preview();
         }
         let mut img: FfiImage = unsafe { std::mem::zeroed() };
@@ -407,7 +446,7 @@ impl RawFile {
     /// Cheapest preview that is still at least `min_width` wide (falls back to the largest).
     /// Used for grid thumbnails: the ~1620x1080 preview decodes ~20x faster than full size.
     pub fn preview_for_width(&mut self, min_width: u32) -> Result<Preview, Error> {
-        if self.bitmap.is_some() {
+        if self.bitmap.is_some() || self.linear.is_some() {
             return self.preview();
         }
         let thumbs = self.thumbnails();
@@ -429,6 +468,12 @@ impl RawFile {
             // Always sRGB primaries (the file's own colour profile is not read).
             let (width, height, lin) = b.linear(opts.half_size)?;
             let enc = |v: f32| if opts.linear { v.clamp(0.0, 1.0) } else { bitmap::linear_to_srgb(v) };
+            let data = lin.iter().map(|&v| (enc(v) * 65535.0 + 0.5) as u16).collect();
+            return Ok(Image16 { width, height, data });
+        }
+        if let Some(d) = &self.linear {
+            let (width, height, lin) = d.linear(opts.half_size)?;
+            let enc = |v: f32| if opts.linear { v.clamp(0.0, 1.0) } else { bitmap::linear_to_srgb(v.clamp(0.0, 1.0)) };
             let data = lin.iter().map(|&v| (enc(v) * 65535.0 + 0.5) as u16).collect();
             return Ok(Image16 { width, height, data });
         }

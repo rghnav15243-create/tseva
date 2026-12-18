@@ -8,6 +8,8 @@ use std::time::Instant;
 
 use lumen_raw::{is_photo_extension, DevelopOptions, Preview, RawFile};
 
+mod merge;
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const USAGE: &str = "\
@@ -40,6 +42,7 @@ fn main() -> ExitCode {
     }
     lumen_develop::set_ai_denoise_dir(std::env::var_os("LUMEN_AI_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("lumen-denoise")));
     let result = match args.first().map(String::as_str) {
+        Some("merge") => merge::run(&args[1..]),
         Some("renderbench") if args.len() == 2 => render_bench(Path::new(&args[1])),
         Some("info") if args.len() == 2 => info(Path::new(&args[1])),
         Some("preview") if args.len() == 3 => preview(Path::new(&args[1]), Path::new(&args[2])),

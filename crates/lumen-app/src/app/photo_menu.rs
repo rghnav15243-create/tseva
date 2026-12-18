@@ -34,6 +34,7 @@ pub(super) enum PhotoCmd {
     ReadXmp,
     KeywordSlot(u8),
     CaptureTime,
+    Merge(super::merge::MergeKind),
 }
 
 /// Focus points: read in the background, kept per photo.
@@ -144,6 +145,13 @@ impl LumenApp {
                 ui.label(RichText::new("Select two or more photos to stack them").size(12.0).color(theme::text_dim()));
             }
         });
+        ui.menu_button("Photo Merge", |ui| {
+            use super::merge::MergeKind;
+            item(ui, "HDR…", "Ctrl+H", PhotoCmd::Merge(MergeKind::Hdr));
+            item(ui, "Panorama…", "Ctrl+M", PhotoCmd::Merge(MergeKind::Pano));
+            item(ui, "HDR Panorama…", "", PhotoCmd::Merge(MergeKind::HdrPano));
+            item(ui, "Flat-Field Correction…", "", PhotoCmd::Merge(MergeKind::FlatField));
+        });
         ui.menu_button("Metadata Files (XMP)", |ui| {
             item(ui, &format!("Save Metadata to File{many}"), "Ctrl+S", PhotoCmd::SaveXmp);
             item(ui, &format!("Read Metadata from File{many}"), "", PhotoCmd::ReadXmp);
@@ -236,6 +244,7 @@ impl LumenApp {
             PhotoCmd::ReadXmp => self.read_xmp(),
             PhotoCmd::KeywordSlot(n) => self.run_lib_action(ctx, super::organize::LibAction::KeywordSlot(n)),
             PhotoCmd::CaptureTime => self.run_lib_action(ctx, super::organize::LibAction::CaptureTime),
+            PhotoCmd::Merge(k) => self.apply(ctx, Action::Merge(k)),
         }
     }
 

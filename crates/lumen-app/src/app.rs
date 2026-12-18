@@ -32,6 +32,7 @@ mod lens_defaults;
 mod library;
 mod organize;
 mod folders;
+mod merge;
 
 /// GPU memory guard: ~384x256 RGBA thumbnails, about 400 KB each.
 const MAX_THUMB_TEXTURES: usize = 1200;
@@ -159,6 +160,8 @@ enum Action {
     Reveal,
     /// Folders panel, keyword sets, capture time, auto-stack by similarity (organize.rs).
     Lib(organize::LibAction),
+    /// Photo Merge: HDR (Ctrl+H), Panorama (Ctrl+M), HDR Panorama, Flat-Field (merge.rs).
+    Merge(merge::MergeKind),
 }
 
 struct ImportJob {
@@ -285,6 +288,8 @@ pub struct LumenApp {
     /// The photo the filmstrip last scrolled to.
     film_centered: Option<i64>,
     film_offset: f32,
+    /// Photo Merge dialog and background merges.
+    merge: merge::MergeUi,
 }
 
 fn source(r: &ImageRecord) -> Source {
@@ -476,6 +481,7 @@ impl LumenApp {
             status_at: None,
             film_centered: None,
             film_offset: 0.0,
+            merge: Default::default(),
         };
         if let Some(f) = start_folder.or(last).filter(|f| f.is_dir()) {
             app.open_folder(&cc.egui_ctx, f);
@@ -686,6 +692,7 @@ impl LumenApp {
         } else {
             false
         };
+        let develop_ready = develop_ready || self.merge_screenshot(&mode);
         let Some((path, frames, requested)) = &mut self.shot else { return };
         if *frames == 5 && self.selected.is_some() && mode != "" {
             if mode == "cull" {
@@ -711,7 +718,7 @@ impl LumenApp {
             };
         let culling = mode == "cull" && (self.analyzer.is_some() || !self.best_only);
         let limit = if mode == "cull" { 60_000 } else { 600 };
-        let loaded = loaded || develop_ready;
+        let loaded = (loaded && !mode.starts_with("merge")) || develop_ready;
         // "view-menu" / "develop-menu": right-click the middle of the window once loaded.
         let wants_menu = mode.ends_with("-menu");
         if wants_menu && loaded && self.test_click == 0 {
@@ -919,6 +926,8 @@ impl LumenApp {
                 if modifiers.command {
                     match key {
                         Key::K => out.push(Action::Keywords),
+                        Key::H if !modifiers.shift => out.push(Action::Merge(merge::MergeKind::Hdr)),
+                        Key::M if !modifiers.shift => out.push(Action::Merge(merge::MergeKind::Pano)),
                         Key::G if modifiers.shift => out.push(Action::Unstack),
                         Key::G => out.push(Action::Stack),
                         Key::D => out.push(Action::DeselectAll),
@@ -1058,6 +1067,7 @@ impl LumenApp {
             Action::AllStacks(c) => self.set_all_stacks(c),
             Action::AutoStack(s) => self.auto_stack(s),
             Action::Lib(a) => self.run_lib_action(ctx, a),
+            Action::Merge(k) => self.open_merge(k),
             Action::ReadXmp => self.read_xmp(),
             Action::DeselectAll => {
                 self.also.clear();
@@ -1781,6 +1791,7 @@ impl eframe::App for LumenApp {
         self.prompt_ui(ctx);
         self.keyword_dialog_ui(ctx);
         self.organize_dialogs_ui(ctx);
+        self.merge_ui(ctx);
         self.screenshot_hook(ctx);
         // Keep polling while background work is running.
         if self.import.is_some() || self.analyzer.is_some() || self.export.is_some() || self.fingerprinting() || self.dev.as_ref().is_some_and(|d| d.is_loading()) {

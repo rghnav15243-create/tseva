@@ -638,6 +638,8 @@ mod tests {
             rating: 0,
             flag: Flag::None,
             color_label: lumen_catalog::ColorLabel::None,
+            duration: 0.0,
+            crop: 1.0,
         }
     }
 

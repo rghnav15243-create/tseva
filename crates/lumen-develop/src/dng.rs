@@ -155,7 +155,7 @@ mod tests {
         let (w, h) = (40u32, 30u32);
         let px: Vec<f32> = (0..w * h * 3).map(|i| (i % 97) as f32 / 96.0).collect();
         let o = ExportOptions { format: crate::Format::Dng, ..Default::default() };
-        let info = lumen_raw::RawInfo { make: "Sony".into(), model: "ILCE-7M4".into(), lens: String::new(), iso: 100.0, shutter: 0.01, aperture: 4.0, focal_len: 35.0, timestamp: 0, width: w, height: h, raw_width: w, raw_height: h, flip: 0, camera_wb: [0.0; 4], daylight_wb: [0.0; 4] };
+        let info = lumen_raw::RawInfo { make: "Sony".into(), model: "ILCE-7M4".into(), lens: String::new(), iso: 100.0, shutter: 0.01, aperture: 4.0, focal_len: 35.0, timestamp: 0, width: w, height: h, raw_width: w, raw_height: h, flip: 0, camera_wb: [0.0; 4], daylight_wb: [0.0; 4], duration: 0.0, crop_factor: 1.0 };
         let meta = lumen_raw::RawMeta { artist: String::new(), datetime: String::new(), gps: None };
         write_edited(&out, w, h, &px, &o, metadata(&o, &info, &meta, w, h)).unwrap();
         let tags = read_tags(&out).unwrap();

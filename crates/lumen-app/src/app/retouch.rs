@@ -16,11 +16,13 @@ pub(super) struct SpotUi {
     pub sel: Option<usize>,
     /// Dragging spot i: its cover (true) or the spot itself, and the grab offset.
     drag: Option<(usize, bool, [f32; 2])>,
+    /// Generative Remove and the distraction finders.
+    pub gen: super::gen_remove::GenUi,
 }
 
 impl Default for SpotUi {
     fn default() -> Self {
-        Self { tool: SpotKind::Remove, size: 0.012, feather: 0.5, opacity: 1.0, sel: None, drag: None }
+        Self { tool: SpotKind::Remove, size: 0.012, feather: 0.5, opacity: 1.0, sel: None, drag: None, gen: Default::default() }
     }
 }
 
@@ -33,7 +35,9 @@ pub(super) fn spots_panel(ui: &mut egui::Ui, d: &mut DevState) {
         d.spot.sel = None;
     }
     ui.add_space(8.0);
+    super::gen_remove::panel(ui, d);
     let hint = match d.spot.tool {
+        _ if d.spot.gen.on => "",
         SpotKind::Remove => "Click a spot, dust or small object to remove it. Lumen picks what to cover it with.",
         SpotKind::Heal => "Click a spot to heal it with texture from nearby, matched to its colour. Drag the second circle to pick another source.",
         SpotKind::Clone => "Click to copy a patch over the spot exactly. Drag the second circle to pick the source.",
@@ -93,6 +97,9 @@ pub(super) fn spots_panel(ui: &mut egui::Ui, d: &mut DevState) {
 /// Spots on the photo: draw them, add one on click, drag to move.
 pub(super) fn spots_view(ui: &egui::Ui, d: &mut DevState, resp: &egui::Response, img_rect: Rect) {
     if d.tab != 4 || d.before {
+        return;
+    }
+    if super::gen_remove::view(ui, d, resp, img_rect) {
         return;
     }
     let Some(img) = d.img.clone() else { return };

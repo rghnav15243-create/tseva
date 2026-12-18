@@ -277,7 +277,7 @@ mod tests {
 
     fn info() -> (lumen_raw::RawInfo, lumen_raw::RawMeta) {
         (
-            lumen_raw::RawInfo { make: "Canon".into(), model: "EOS R10".into(), lens: String::new(), iso: 100.0, shutter: 0.01, aperture: 4.0, focal_len: 35.0, timestamp: 0, width: 1, height: 1, raw_width: 1, raw_height: 1, flip: 0, camera_wb: [0.0; 4], daylight_wb: [0.0; 4] },
+            lumen_raw::RawInfo { make: "Canon".into(), model: "EOS R10".into(), lens: String::new(), iso: 100.0, shutter: 0.01, aperture: 4.0, focal_len: 35.0, timestamp: 0, width: 1, height: 1, raw_width: 1, raw_height: 1, flip: 0, camera_wb: [0.0; 4], daylight_wb: [0.0; 4], duration: 0.0, crop_factor: 1.0 },
             lumen_raw::RawMeta { artist: String::new(), datetime: String::new(), gps: None },
         )
     }

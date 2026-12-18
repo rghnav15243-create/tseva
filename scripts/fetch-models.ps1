@@ -15,7 +15,14 @@
 #   clip_vit_b32_text.onnx                 242 MB  MIT         OpenAI CLIP ViT-B/32 (ONNX by Xenova, HF)  Visual Search, text
 #   clip_merges.txt                        0.5 MB  MIT         CLIP tokenizer merges (openai/clip-vit-base-patch32)
 #   SHA-256 of the SFace and CLIP files are the git-LFS ids published by their repositories.
+#   depth_anything_v2_small.onnx            99 MB  Apache-2.0  Depth Anything V2 Small (ONNX by Hugging Face onnx-community)  depth map: Lens Blur, Depth Range mask
+#   lama_fp32.onnx                         208 MB  Apache-2.0  LaMa big-lama (Samsung AI; ONNX by Carve on Hugging Face)  Generative Remove
+#   detr_resnet50_panoptic.onnx            172 MB  Apache-2.0  DETR ResNet-50 panoptic (Facebook AI; ONNX by Xenova on Hugging Face)  Landscape masks
+#   migan_pipeline.onnx                     28 MB  MIT         MI-GAN (Picsart AI Research; ONNX by its author)  smaller, faster Generative Remove; only with -SmallInpaint (used instead of LaMa)
+#
+# SHA-256 values below are the ones Hugging Face lists for each file (LFS object ids).
 
+param([switch]$SmallInpaint)
 $ErrorActionPreference = 'Stop'
 $dir = Join-Path $PSScriptRoot '..\models'
 New-Item -ItemType Directory -Force $dir | Out-Null
@@ -31,7 +38,14 @@ $models = @(
     @{ name = 'clip_vit_b32_text.onnx'; url = 'https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/main/onnx/text_model.onnx'; algo = 'SHA256'; hash = '3f6571f5bad13a97c469c1622e1cfc4d9aef78b79fdbfcff804ca357bfada8cc' },
     @{ name = 'clip_merges.txt'; url = 'https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/main/merges.txt'; algo = 'SHA256'; hash = '9fd691f7c8039210e0fced15865466c65820d09b63988b0174bfe25de299051a' },
     @{ name = 'open_closed_eye.onnx'; url = 'https://storage.openvinotoolkit.org/repositories/open_model_zoo/public/2022.1/open-closed-eye-0001/open_closed_eye.onnx'; algo = 'SHA384'; hash = '2615bce53b55620c629db21b043057600ccc53466f053c0a8277c43577c2db21e48f330cf9b15213016d17cddb8cba27' }
+    @{ name = 'depth_anything_v2_small.onnx'; url = 'https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model.onnx'; algo = 'SHA256'; hash = 'afb6a5c28f3b6bf1618c6e43f02073ef9dfdc70e937502d51603e57b0a1df10c' },
+    @{ name = 'detr_resnet50_panoptic.onnx'; url = 'https://huggingface.co/Xenova/detr-resnet-50-panoptic/resolve/main/onnx/model.onnx'; algo = 'SHA256'; hash = 'f41a80cd659d1ae2e4981f2423955d983d28657d747e965ddc980b7768042de1' }
 )
+if ($SmallInpaint) {
+    $models += @{ name = 'migan_pipeline.onnx'; url = 'https://huggingface.co/andraniksargsyan/migan/resolve/main/migan.onnx'; algo = 'SHA256'; hash = '593eba0b7e04730f1b61c0a3cbca68d97d8d6a7ff5c6a44a7b9d7fcd880fc5ae' }
+} else {
+    $models += @{ name = 'lama_fp32.onnx'; url = 'https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx'; algo = 'SHA256'; hash = '1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6' }
+}
 foreach ($m in $models) {
     $out = Join-Path $dir $m.name
     if ((Test-Path $out) -and (Get-FileHash $out -Algorithm $m.algo).Hash -eq $m.hash) { Write-Host "ok    $($m.name)"; continue }

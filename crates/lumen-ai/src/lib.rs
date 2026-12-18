@@ -15,11 +15,17 @@ use image::RgbImage;
 use tract_onnx::prelude::*;
 
 mod denoise_model;
+mod depth;
+mod inpaint;
+mod landscape;
 mod segment;
 pub mod recognize;
 pub mod clip;
 pub use recognize::{FaceRecognizer, FoundFace};
 pub use clip::{ClipImage, ClipText};
+pub use depth::{DepthModel, DEPTH_FILE};
+pub use inpaint::{Inpainter, INPAINT_SIZE, LAMA_FILE, MIGAN_FILE};
+pub use landscape::{Landscape, LANDSCAPE_FILE, LANDSCAPE_KINDS};
 pub use denoise_model::{load_denoise_weights, DENOISE_FILE};
 /// The ONNX runtime, for checks against reference models.
 pub mod tract {

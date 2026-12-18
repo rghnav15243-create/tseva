@@ -11,7 +11,7 @@ use crate::{blur, hsv_to_rgb, rgb_to_hsv, Linear, HSL_CENTRES};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Every setting: (name in the text format, default). Defaults are Lightroom's.
-pub const LOOK_NAMES: [(&str, f32); 70] = [
+pub const LOOK_NAMES: [(&str, f32); 75] = [
     ("pc.highlights", 0.0),
     ("pc.lights", 0.0),
     ("pc.darks", 0.0),
@@ -88,11 +88,18 @@ pub const LOOK_NAMES: [(&str, f32); 70] = [
     ("hdr.headroom", 3.0),
     ("hdr.sdr_bright", 0.0),
     ("hdr.sdr_contrast", 0.0),
+    // Lens Blur: amount 0..100 (0 = off), bokeh shape (see `BOKEH_SHAPES`), the in-focus
+    // depth range 0 (far) .. 100 (near) with -1 = found automatically, and highlight boost.
+    ("lb.amount", 0.0),
+    ("lb.shape", 0.0),
+    ("lb.lo", -1.0),
+    ("lb.hi", -1.0),
+    ("lb.boost", 0.0),
 ];
 
 /// The values of [`LOOK_NAMES`], in the same order.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Look(pub [f32; 70]);
+pub struct Look(pub [f32; 75]);
 
 impl Default for Look {
     fn default() -> Self {

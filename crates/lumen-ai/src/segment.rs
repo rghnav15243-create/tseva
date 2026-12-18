@@ -17,6 +17,9 @@ pub struct Segmenter {
     person: OnceLock<Option<Plan>>,
     nanodet: OnceLock<Option<Plan>>,
     sam: OnceLock<Option<(Plan, Plan)>>,
+    /// The last image's SAM embedding (encoding is the slow half): a key for the image, the
+    /// embedding and its scale.
+    sam_emb: std::sync::Mutex<Option<(u64, TValue, f32)>>,
 }
 
 /// The SAM models with fixed input sizes: a 1024² image, and one box (two corner points).
@@ -43,29 +46,22 @@ fn load_sam(dir: &Path) -> Result<(Plan, Plan)> {
 
 impl Segmenter {
     pub fn new(dir: &Path) -> Self {
-        Self { dir: dir.to_path_buf(), subject: OnceLock::new(), person: OnceLock::new(), nanodet: OnceLock::new(), sam: OnceLock::new() }
+        Self { dir: dir.to_path_buf(), subject: OnceLock::new(), person: OnceLock::new(), nanodet: OnceLock::new(), sam: OnceLock::new(), sam_emb: Default::default() }
     }
 
     /// Each box's object, outlined by SAM: full-size maps (w×h, 0..1). None without SAM.
     fn sam_boxes(&self, img: &RgbImage, boxes: &[BBox]) -> Option<Vec<Vec<f32>>> {
         let (enc, dec) = self.sam.get_or_init(|| load_sam(&self.dir).map_err(|e| eprintln!("{e}")).ok()).as_ref()?;
         let (w, h) = (img.width() as usize, img.height() as usize);
-        let s = 1024.0 / w.max(h) as f32;
-        let (rw, rh) = (((w as f32 * s).round() as u32).clamp(1, 1024), ((h as f32 * s).round() as u32).clamp(1, 1024));
-        let small = image::imageops::resize(img, rw, rh, image::imageops::FilterType::Triangle);
-        // Padding with the mean colour: zero after the model's own normalising.
-        let mean = [123.675f32, 116.28, 103.53];
-        let mut data: Vec<f32> = (0..1024 * 1024).flat_map(|_| mean).collect();
-        for (x, y, p) in small.enumerate_pixels() {
-            let o = (y as usize * 1024 + x as usize) * 3;
-            data[o..o + 3].copy_from_slice(&p.0.map(|v| v as f32));
-        }
-        let input: Tensor = tract_ndarray::Array3::from_shape_vec((1024, 1024, 3), data).ok()?.into();
-        let emb = enc.run(tvec!(input.into())).map_err(|e| eprintln!("SAM: {e}")).ok()?.remove(0);
+        let (emb, s) = self.sam_embed(enc, img)?;
         let mut maps = Vec::new();
         for b in boxes {
-            let pts: Tensor = tract_ndarray::Array3::from_shape_vec((1, 2, 2), vec![b.x * s, b.y * s, (b.x + b.w) * s, (b.y + b.h) * s]).ok()?.into();
-            let labels: Tensor = tract_ndarray::Array2::from_shape_vec((1, 2), vec![2f32, 3.0]).ok()?.into();
+            // A box is its two corners (labels 2, 3); a click is one point (label 1) and the
+            // padding point (label -1).
+            let click = b.w < 1.0 && b.h < 1.0;
+            let pts = if click { vec![b.x * s, b.y * s, 0.0, 0.0] } else { vec![b.x * s, b.y * s, (b.x + b.w) * s, (b.y + b.h) * s] };
+            let pts: Tensor = tract_ndarray::Array3::from_shape_vec((1, 2, 2), pts).ok()?.into();
+            let labels: Tensor = tract_ndarray::Array2::from_shape_vec((1, 2), if click { vec![1f32, -1.0] } else { vec![2f32, 3.0] }).ok()?.into();
             let mask_in: Tensor = tract_ndarray::Array4::<f32>::zeros((1, 1, 256, 256)).into();
             let out = dec
                 .run(tvec!(emb.clone(), pts.into(), labels.into(), mask_in.into(), tensor1(&[0f32]).into(), tensor1(&[1024f32, 1024.0]).into()))
@@ -97,6 +93,42 @@ impl Segmenter {
             maps.push(map);
         }
         Some(maps)
+    }
+
+    /// The SAM image embedding, reused while the same image is asked about again.
+    fn sam_embed(&self, enc: &Plan, img: &RgbImage) -> Option<(TValue, f32)> {
+        let (w, h) = (img.width() as usize, img.height() as usize);
+        let mut key: u64 = 0xcbf29ce484222325 ^ ((w as u64) << 32 | h as u64);
+        for b in img.as_raw().iter().step_by(97) {
+            key = (key ^ *b as u64).wrapping_mul(0x100000001b3);
+        }
+        let s = 1024.0 / w.max(h) as f32;
+        if let Some((k, e, sc)) = self.sam_emb.lock().ok()?.as_ref() {
+            if *k == key {
+                return Some((e.clone(), *sc));
+            }
+        }
+        let (rw, rh) = (((w as f32 * s).round() as u32).clamp(1, 1024), ((h as f32 * s).round() as u32).clamp(1, 1024));
+        let small = image::imageops::resize(img, rw, rh, image::imageops::FilterType::Triangle);
+        // Padding with the mean colour: zero after the model's own normalising.
+        let mean = [123.675f32, 116.28, 103.53];
+        let mut data: Vec<f32> = (0..1024 * 1024).flat_map(|_| mean).collect();
+        for (x, y, p) in small.enumerate_pixels() {
+            let o = (y as usize * 1024 + x as usize) * 3;
+            data[o..o + 3].copy_from_slice(&p.0.map(|v| v as f32));
+        }
+        let input: Tensor = tract_ndarray::Array3::from_shape_vec((1024, 1024, 3), data).ok()?.into();
+        let emb = enc.run(tvec!(input.into())).map_err(|e| eprintln!("SAM: {e}")).ok()?.remove(0);
+        *self.sam_emb.lock().ok()? = Some((key, emb.clone(), s));
+        Some((emb, s))
+    }
+
+    /// Objects mask: the thing inside a box (or under a click: a box smaller than a pixel),
+    /// given in pixels of `rgb`. A full-size map (w×h, 0..1).
+    pub fn object(&self, rgb: &[u8], w: u32, h: u32, b: [f32; 4]) -> Option<Vec<f32>> {
+        let img = RgbImage::from_raw(w, h, rgb.to_vec())?;
+        let bb = BBox { x: b[0].min(b[2]), y: b[1].min(b[3]), w: (b[2] - b[0]).abs(), h: (b[3] - b[1]).abs() };
+        self.sam_boxes(&img, &[bb])?.into_iter().next()
     }
 
     /// For the editing engine: RGB8 bytes → maps (width, height, 0..1) for kind 0 (subject,
@@ -406,7 +438,7 @@ fn merge_parts(mut maps: Vec<Vec<f32>>) -> Vec<Vec<f32>> {
     }
 }
 
-fn rgb_tensor(img: &RgbImage, scale: f32, mean: [f32; 3], std: [f32; 3]) -> Tensor {
+pub(crate) fn rgb_tensor(img: &RgbImage, scale: f32, mean: [f32; 3], std: [f32; 3]) -> Tensor {
     let (w, h) = (img.width() as usize, img.height() as usize);
     let mut data = vec![0f32; 3 * w * h];
     for (i, p) in img.pixels().enumerate() {

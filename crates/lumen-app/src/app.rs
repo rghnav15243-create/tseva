@@ -37,6 +37,8 @@ mod video;
 mod find;
 mod people;
 mod duplicates;
+mod lens_blur;
+mod gen_remove;
 
 /// GPU memory guard: ~384x256 RGBA thumbnails, about 400 KB each.
 const MAX_THUMB_TEXTURES: usize = 1200;
@@ -391,6 +393,10 @@ impl LumenApp {
             let seg = lumen_ai::Segmenter::new(dir);
             lumen_develop::set_segmenter(Box::new(move |rgb, w, h, k| seg.run_rgb(rgb, w, h, k)));
         }
+        // Depth (Lens Blur, Depth Range), Landscape and Objects masks, Generative Remove.
+        if let Some(dir) = &model_dir {
+            register_edit_ai(dir);
+        }
         // AI Denoise: the model is read on first use; results are kept in the data folder.
         if let Some(m) = lumen_ai::model_dirs(Some(&data_dir)).into_iter().map(|d| d.join(lumen_ai::DENOISE_FILE)).find(|p| p.is_file()) {
             lumen_develop::set_denoise_model(move || lumen_ai::load_denoise_weights(&m).map_err(|e| eprintln!("AI Denoise: {e}")).ok());
@@ -546,7 +552,10 @@ impl LumenApp {
                 self.enter_develop();
             }
             let ready = self.dev_auto_when_ready();
-            if mode.starts_with("develop-masks") && ready {
+            let ai_shot = if ready { self.dev.as_mut().and_then(|d| lens_blur::shot_mode(d, ctx, &mode)) } else { None };
+            if let Some(r) = ai_shot {
+                r
+            } else if mode.starts_with("develop-masks") && ready {
                 let d = self.dev.as_mut().unwrap();
                 if d.params.masks.is_empty() {
                     masks::add_mask(d, 1);
@@ -733,7 +742,7 @@ impl LumenApp {
                 View::Import => self.importer.as_ref().is_some_and(|i| !i.busy() && !i.files.is_empty()) && *frames > 120,
             };
         let culling = mode == "cull" && (self.analyzer.is_some() || !self.best_only);
-        let limit = if mode == "cull" || find_ready.is_some() { 60_000 } else { 600 };
+        let limit = if mode == "cull" || find_ready.is_some() { 60_000 } else if mode.starts_with("develop-lensblur") || mode.starts_with("develop-remove-gen") || mode.starts_with("develop-masks-") { 6_000 } else { 600 };
         let loaded = (loaded && find_ready.is_none()) || develop_ready || find_ready == Some(true);
         // "view-menu" / "develop-menu": right-click the middle of the window once loaded.
         let wants_menu = mode.ends_with("-menu");
@@ -1839,6 +1848,21 @@ impl eframe::App for LumenApp {
 }
 
 /// A small rounded label on a photo (e.g. "Best of 3"). `right`: `at` is its top-right corner.
+/// The editing AI models (each loads on first use, so startup stays instant).
+fn register_edit_ai(dir: &std::path::Path) {
+    if let Some(m) = lumen_ai::DepthModel::new(dir) {
+        lumen_develop::set_depth_model(Box::new(move |rgb, w, h| m.run_rgb(rgb, w, h)));
+    }
+    if let Some(m) = lumen_ai::Landscape::new(dir) {
+        lumen_develop::set_landscape_model(Box::new(move |rgb, w, h| m.run_rgb(rgb, w, h)));
+    }
+    let seg = lumen_ai::Segmenter::new(dir);
+    lumen_develop::set_object_segmenter(Box::new(move |rgb, w, h, b| seg.object(rgb, w, h, b)));
+    if let Some(m) = lumen_ai::Inpainter::new(dir) {
+        lumen_develop::set_inpainter(Box::new(move |rgb, hole| m.run(rgb, hole)));
+    }
+}
+
 fn pill(p: &egui::Painter, at: egui::Pos2, right: bool, text: &str, fill: Color32) {
     let galley = p.layout_no_wrap(text.to_owned(), FontId::proportional(11.0), Color32::WHITE);
     let size = galley.size() + vec2(14.0, 5.0);

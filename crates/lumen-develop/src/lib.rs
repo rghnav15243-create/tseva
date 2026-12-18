@@ -18,6 +18,9 @@ use std::sync::OnceLock;
 mod geometry;
 pub mod lens;
 mod ai;
+mod depth;
+mod lensblur;
+mod genfill;
 mod masks;
 mod look;
 mod spots;
@@ -39,7 +42,10 @@ pub use gpu::{compute_gpu_name, use_gpu};
 pub use wgpu;
 pub use spots::{find_source, Spot, SpotKind};
 pub use look::{auto_noise, green_hue, purple_hue, Look, LOOK_NAMES};
-pub use ai::{set_ai_no_wait, set_segmenter, Person, Segmenter, AI_KINDS, INDIVIDUAL_COLORS};
+pub use ai::{set_ai_no_wait, set_landscape_model, set_object_segmenter, set_segmenter, Person, Segmenter, AI_KINDS, INDIVIDUAL_COLORS, LANDSCAPE_FIRST};
+pub use depth::{depth_model_available, set_depth_model, set_depth_view};
+pub use genfill::{find_dust, inpainter_available, set_inpainter, Fill};
+pub use lensblur::{auto_focus_range, BOKEH_SHAPES};
 pub use geometry::{upright, Geometry, Upright};
 pub use lens::LensProfile;
 pub use masks::{Dab, LocalAdj, Mask, MaskKind, Op, Part, LOCAL_NAMES};
@@ -216,6 +222,10 @@ pub struct Params {
     pub masks: Vec<Mask>,
     /// Remove / Heal / Clone / Red Eye spots.
     pub spots: Vec<Spot>,
+    /// Generative Remove: painted areas filled by the inpainting model.
+    pub fills: Vec<Fill>,
+    /// Lens Blur brush: dabs that keep an area sharp, or (erase) blur it fully.
+    pub lens_blur_dabs: Vec<masks::Dab>,
 }
 
 /// Names of the geometry settings, in the order used by the text format.
@@ -354,6 +364,12 @@ impl Params {
         for s in &self.spots {
             parts.push(format!("spot={}", s.to_text()));
         }
+        for f in &self.fills {
+            parts.push(format!("fill={}", f.to_text()));
+        }
+        if !self.lens_blur_dabs.is_empty() {
+            parts.push(format!("lbdabs={}", masks::dabs_to_text(&self.lens_blur_dabs)));
+        }
         parts.join(";")
     }
 
@@ -371,6 +387,12 @@ impl Params {
                 if let Some(s) = Spot::from_text(v) {
                     p.spots.push(s);
                 }
+            } else if k == "fill" {
+                if let Some(f) = Fill::from_text(v) {
+                    p.fills.push(f);
+                }
+            } else if k == "lbdabs" {
+                p.lens_blur_dabs = masks::dabs_from_text(v);
             } else if k.starts_with("curve") {
                 if let (Some(c), Some((_, slot))) = (Curve::from_text(v), p.curves_mut().into_iter().find(|(n, _)| *n == k)) {
                     *slot = c;
@@ -406,15 +428,21 @@ pub struct Linear {
     fine: OnceLock<Vec<f32>>,
     coarse: OnceLock<Grid>,
     haze: OnceLock<Haze>,
-    /// AI masks (Subject, People, Sky), made on first use.
-    ai: [OnceLock<Option<Grid>>; 4],
+    /// Long side of the full-size photo (0 when unknown), for Generative Remove's detail.
+    pub full_long: u32,
+    /// AI masks (Subject, People, Sky, Animals, the landscape kinds), made on first use.
+    ai: [OnceLock<Option<Grid>>; ai::N_KINDS],
+    /// Depth map (1 = near), made on first use.
+    depth: OnceLock<Option<Grid>>,
+    /// The photo after Generative Remove and Lens Blur, for the settings it was made with.
+    pre: std::sync::Mutex<Option<(u64, std::sync::Arc<Linear>)>>,
     extra: ai::AiExtra,
     look_cache: look::LookCache,
 }
 
 impl Linear {
     pub fn new(width: u32, height: u32, data: Vec<f32>, look: CameraLook) -> Self {
-        Self { width, height, data, look, wb_delta: None, source: None, lens: None, fine: OnceLock::new(), coarse: OnceLock::new(), haze: OnceLock::new(), ai: Default::default(), extra: Default::default(), look_cache: Default::default() }
+        Self { width, height, data, look, wb_delta: None, source: None, lens: None, full_long: 0, fine: OnceLock::new(), coarse: OnceLock::new(), haze: OnceLock::new(), ai: Default::default(), depth: OnceLock::new(), pre: Default::default(), extra: Default::default(), look_cache: Default::default() }
     }
 
     /// A copy without the cached effect maps.
@@ -423,6 +451,7 @@ impl Linear {
         c.wb_delta = self.wb_delta;
         c.source = self.source.clone();
         c.lens = self.lens.clone();
+        c.full_long = self.full_long;
         c
     }
 
@@ -638,6 +667,11 @@ pub(crate) fn ai_mask_path(img: &Linear, kind: u8) -> Option<std::path::PathBuf>
     Some(MASK_DIR.get()?.join(format!("{}-{kind}.lumai", file_key(img.source.as_ref()?)?)))
 }
 
+/// A saved AI result for this image's RAW, by name (depth map, objects, fills).
+pub(crate) fn ai_file(img: &Linear, name: &str) -> Option<std::path::PathBuf> {
+    Some(MASK_DIR.get()?.join(format!("{}-{name}.lumai", file_key(img.source.as_ref()?)?)))
+}
+
 /// True when this RAW already has an AI Denoise result.
 pub fn has_ai_denoise(raw: &Path) -> bool {
     ai_cache_path(raw).is_some_and(|p| p.is_file())
@@ -697,6 +731,7 @@ fn decode_with(path: &Path, half: impl FnOnce(&lumen_raw::RawInfo) -> bool) -> R
         let (w, h, data) = raw.bitmap_linear(half(&info))?;
         let mut lin = Linear::new(w, h, data, CameraLook::srgb());
         lin.source = Some(path.to_path_buf());
+        lin.full_long = info.width.max(info.height);
         return Ok((lin, info, meta));
     }
     let jpeg = embedded_rgb(&mut raw);
@@ -712,6 +747,7 @@ fn decode_with(path: &Path, half: impl FnOnce(&lumen_raw::RawInfo) -> bool) -> R
     let look = jpeg.and_then(|j| CameraLook::from_jpeg(&data, &j)).unwrap_or_else(CameraLook::model);
     let mut lin = Linear::new(img.width, img.height, data, look);
     lin.source = Some(path.to_path_buf());
+    lin.full_long = info.width.max(info.height);
     lin.lens = lens::LensProfile::from_raw(path).map(std::sync::Arc::new);
     let (c, d) = (info.camera_wb, info.daylight_wb);
     if c[0] > 0.0 && c[2] > 0.0 && d[0] > 0.0 && d[2] > 0.0 {
@@ -762,6 +798,7 @@ pub fn shrink(img: Linear, max_edge: u32) -> Linear {
     out.wb_delta = img.wb_delta;
     out.source = img.source.clone();
     out.lens = img.lens.clone();
+    out.full_long = img.full_long;
     out
 }
 
@@ -1225,6 +1262,8 @@ struct Prepared<'a> {
     overlay_mode: u8,
     /// People (1) or animals (3): each found one in its own colour.
     overlay_each: Option<u8>,
+    /// Lens Blur's Visualize Depth: the depth map and the in-focus range.
+    depth_view: Option<(&'a Grid, f32, f32)>,
     aw: f32,
     ah: f32,
 }
@@ -1359,6 +1398,12 @@ impl<'a> Prepared<'a> {
             overlay,
             overlay_mode: OVERLAY_MODE.with(|o| o.get()),
             overlay_each: OVERLAY_EACH.with(|o| o.get()),
+            depth_view: if depth::depth_view() {
+                let (lo, hi) = lensblur::focus_range(img, p);
+                img.depth_map().map(|g| (g, lo, hi))
+            } else {
+                None
+            },
             aw,
             ah,
             luts: channel_luts(look, &q),
@@ -1385,6 +1430,9 @@ impl<'a> Prepared<'a> {
     #[inline]
     #[allow(clippy::too_many_arguments)]
     fn shade(&self, px: &[f32], fx: f32, fy: f32, idx: usize, ox: f32, oy: f32) -> [f32; 3] {
+        if let Some((g, lo, hi)) = self.depth_view {
+            return depth::view_colour(g.at(fx, fy), lo, hi);
+        }
         let px = &match &self.spots {
             Some(s) => {
                 let (w, h) = (self.img.width as f32, self.img.height as f32);
@@ -1656,6 +1704,10 @@ pub fn render_canvas(img: &Linear, p: &Params, out: &mut Vec<u8>) -> (Geometry, 
 #[allow(clippy::too_many_arguments)]
 fn render_with<T: Copy + Send + Sync>(img: &Linear, p: &Params, g: &Geometry, x0: u32, y0: u32, w: u32, h: u32, out: &mut [T], n: usize, put: impl Fn([f32; 3], &mut [T]) + Sync, bg: &[T]) {
     debug_assert_eq!(out.len(), (w * h) as usize * n);
+    // Generative Remove and Lens Blur change the photo itself: render from that copy.
+    if let Some((src, q)) = prepass(img, p) {
+        return render_with(&src, &q, g, x0, y0, w, h, out, n, put, bg);
+    }
     let mut prep = Prepared::new(img, p);
     (prep.fx.out_w, prep.fx.out_h) = (g.out_w as f32, g.out_h as f32);
     let (ow, oh) = (1.0 / g.out_w as f32, 1.0 / g.out_h as f32);
@@ -1686,6 +1738,52 @@ fn render_with<T: Copy + Send + Sync>(img: &Linear, p: &Params, g: &Geometry, x0
             }
         }
     });
+}
+
+/// The photo with Generative Remove fills and Lens Blur applied (kept while the settings
+/// stay the same), and the settings without them. None when neither is on (or ready).
+fn prepass(img: &Linear, p: &Params) -> Option<(std::sync::Arc<Linear>, Params)> {
+    let blur = lensblur::active(img, p);
+    let fills: Vec<&Fill> = p.fills.iter().filter(|f| genfill::ready(img, f)).collect();
+    if !blur && fills.is_empty() {
+        return None;
+    }
+    let mut key: u64 = 0xcbf29ce484222325;
+    let mut mix = |b: &[u8]| {
+        for x in b {
+            key = (key ^ *x as u64).wrapping_mul(0x100000001b3);
+        }
+    };
+    for f in &fills {
+        mix(f.to_text().as_bytes());
+    }
+    if blur {
+        mix(lensblur::key_text(p).as_bytes());
+    }
+    let mut q = p.clone();
+    q.fills.clear();
+    q.lens_blur_dabs.clear();
+    for n in lensblur::NAMES {
+        if let Some(v) = q.look.get_mut(n) {
+            *v = look::Look::default_of(n);
+        }
+    }
+    let mut cache = img.pre.lock().ok()?;
+    if let Some((k, src)) = cache.as_ref() {
+        if *k == key {
+            src.copy_ai_masks(img);
+            return Some((src.clone(), q));
+        }
+    }
+    let mut src = img.copy();
+    timed("generative remove", || genfill::apply(img, &fills, &mut src.data));
+    if blur {
+        timed("lens blur", || lensblur::apply(img, p, &mut src.data));
+    }
+    let src = std::sync::Arc::new(src);
+    src.copy_ai_masks(img);
+    *cache = Some((key, src.clone()));
+    Some((src, q))
 }
 
 /// Linear colour (before white balance) around a point of the output (0..1).
@@ -1724,6 +1822,7 @@ pub fn small_copy(img: &Linear, max_edge: u32) -> Linear {
     out.wb_delta = img.wb_delta;
     out.source = img.source.clone();
     out.lens = img.lens.clone();
+    out.full_long = img.full_long;
     out
 }
 

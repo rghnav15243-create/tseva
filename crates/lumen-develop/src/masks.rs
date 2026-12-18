@@ -126,6 +126,11 @@ pub enum MaskKind {
     Ai { what: u8, exclude: Vec<[f32; 2]> },
     /// Drawn outline (photo fractions), filled, with a soft edge (feather 0..100).
     Lasso { pts: Vec<[f32; 2]>, feather: f32 },
+    /// Objects: the thing in a box from `a` to `b` (photo fractions), outlined by SAM; a
+    /// click when `a == b`.
+    Object { a: [f32; 2], b: [f32; 2] },
+    /// Depth Range: distances from the depth map (0 far .. 100 near), with smooth edges.
+    Depth { lo: f32, hi: f32, smooth: f32 },
 }
 
 impl MaskKind {
@@ -137,6 +142,8 @@ impl MaskKind {
             MaskKind::Luminance { .. } => "Luminance Range",
             MaskKind::Color { .. } => "Color Range",
             MaskKind::Lasso { .. } => "Lasso",
+            MaskKind::Object { .. } => "Object",
+            MaskKind::Depth { .. } => "Depth Range",
             MaskKind::Ai { what, .. } => crate::AI_KINDS.get(*what as usize).copied().unwrap_or("AI"),
         }
     }
@@ -157,6 +164,8 @@ impl MaskKind {
                 s
             }
             MaskKind::Lasso { feather, .. } => format!("lasso:feather={}", f(*feather)),
+            MaskKind::Object { a, b } => format!("object:ax={},ay={},bx={},by={}", f(a[0]), f(a[1]), f(b[0]), f(b[1])),
+            MaskKind::Depth { lo, hi, smooth } => format!("depth:lo={},hi={},smooth={}", f(*lo), f(*hi), f(*smooth)),
             MaskKind::Ai { what, exclude } => {
                 let mut s = format!("ai:what={what}");
                 for (i, p) in exclude.iter().enumerate() {
@@ -184,6 +193,8 @@ impl MaskKind {
             "radial" => MaskKind::Radial { c: [g("cx", 0.5), g("cy", 0.5)], r: [g("rx", 0.2), g("ry", 0.2)], angle: g("angle", 0.0), feather: g("feather", 50.0) },
             "brush" => MaskKind::Brush { dabs: Vec::new(), feather: g("feather", 50.0) },
             "lasso" => MaskKind::Lasso { pts: Vec::new(), feather: g("feather", 20.0) },
+            "object" => MaskKind::Object { a: [g("ax", 0.4), g("ay", 0.4)], b: [g("bx", 0.6), g("by", 0.6)] },
+            "depth" => MaskKind::Depth { lo: g("lo", 60.0), hi: g("hi", 100.0), smooth: g("smooth", 20.0) },
             "luminance" => MaskKind::Luminance { lo: g("lo", 50.0), hi: g("hi", 100.0), smooth: g("smooth", 20.0) },
             "color" => {
                 let mut samples = Vec::new();
@@ -258,8 +269,7 @@ impl Mask {
             };
             s += &format!("|part:{},op={op},invert={}", p.kind.to_text(), u8::from(p.invert));
             if let MaskKind::Brush { dabs, .. } = &p.kind {
-                let d: Vec<String> = dabs.iter().map(|d| format!("{} {} {} {} {} {} {}", round4(d.x), round4(d.y), round4(d.r), round4(d.flow), u8::from(d.erase), round4(d.density), u8::from(d.auto))).collect();
-                s += &format!("|dabs:{}", d.join("/"));
+                s += &format!("|dabs:{}", dabs_to_text(dabs));
             }
             if let MaskKind::Lasso { pts, .. } = &p.kind {
                 let d: Vec<String> = pts.iter().map(|q| format!("{} {}", round4(q[0]), round4(q[1]))).collect();
@@ -314,12 +324,7 @@ impl Mask {
                 }
             } else if let Some(d) = seg.strip_prefix("dabs:") {
                 if let Some(Part { kind: MaskKind::Brush { dabs, .. }, .. }) = m.parts.last_mut() {
-                    for one in d.split('/') {
-                        let v: Vec<f32> = one.split(' ').filter_map(|x| x.parse().ok()).collect();
-                        if v.len() >= 5 {
-                            dabs.push(Dab { x: v[0], y: v[1], r: v[2], flow: v[3], erase: v[4] != 0.0, density: v.get(5).copied().unwrap_or(1.0), auto: v.get(6).is_some_and(|a| *a != 0.0) });
-                        }
-                    }
+                    dabs.extend(dabs_from_text(d));
                 }
             }
         }
@@ -328,6 +333,21 @@ impl Mask {
         }
         (!m.parts.is_empty()).then_some(m)
     }
+}
+
+/// Dabs as text: `x y r flow erase density auto/…` (no ';', ',' or '|').
+pub(crate) fn dabs_to_text(dabs: &[Dab]) -> String {
+    let d: Vec<String> = dabs.iter().map(|d| format!("{} {} {} {} {} {} {}", round4(d.x), round4(d.y), round4(d.r), round4(d.flow), u8::from(d.erase), round4(d.density), u8::from(d.auto))).collect();
+    d.join("/")
+}
+
+pub(crate) fn dabs_from_text(t: &str) -> Vec<Dab> {
+    t.split('/')
+        .filter_map(|one| {
+            let v: Vec<f32> = one.split(' ').filter_map(|x| x.parse().ok()).collect();
+            (v.len() >= 5).then(|| Dab { x: v[0], y: v[1], r: v[2], flow: v[3], erase: v[4] != 0.0, density: v.get(5).copied().unwrap_or(1.0), auto: v.get(6).is_some_and(|a| *a != 0.0) })
+        })
+        .collect()
 }
 
 /// A mask ready for rendering: the shape part of its weight.
@@ -339,8 +359,10 @@ pub(crate) enum Shape<'a> {
     Color { samples: Vec<[f32; 2]>, tol: f32 },
     /// AI mask (None while not ready: no effect).
     Ai(Option<&'a crate::Grid>),
-    /// People mask without some people.
+    /// People mask without some people; an Objects mask.
     AiCut(Option<std::sync::Arc<crate::Grid>>),
+    /// Depth Range (0..1 of the depth map; None while it isn't ready).
+    Depth { g: Option<&'a crate::Grid>, lo: f32, hi: f32, s: f32 },
 }
 
 /// Photo fractions → square units (fractions of the long side), so circles stay round.
@@ -372,6 +394,8 @@ impl<'a> Shape<'a> {
             MaskKind::Lasso { pts, feather } => Shape::Brush(fill_outline(pts, *feather, aw, ah)),
             MaskKind::Luminance { lo, hi, smooth } => Shape::Luminance { lo: lo / 100.0, hi: hi / 100.0, s: (smooth / 100.0 * 0.3).max(0.005) },
             MaskKind::Color { samples, tolerance } => Shape::Color { samples: samples.clone(), tol: (tolerance / 100.0 * 60.0).max(2.0) },
+            MaskKind::Object { a, b } => Shape::AiCut(img.object_mask(*a, *b)),
+            MaskKind::Depth { lo, hi, smooth } => Shape::Depth { g: img.depth_map(), lo: lo / 100.0, hi: hi / 100.0, s: (smooth / 100.0 * 0.3).max(0.005) },
             MaskKind::Ai { what: w @ (1 | 3), exclude } if !exclude.is_empty() => Shape::AiCut(img.found_without(*w, exclude)),
             MaskKind::Ai { what, .. } => Shape::Ai(img.ai_mask(*what)),
         }
@@ -399,6 +423,14 @@ impl<'a> Shape<'a> {
             Shape::Brush(g) => g.at(fx, fy),
             Shape::Ai(g) => g.map_or(0.0, |g| g.at(fx, fy)),
             Shape::AiCut(g) => g.as_ref().map_or(0.0, |g| g.at(fx, fy)),
+            Shape::Depth { g, lo, hi, s } => {
+                let Some(g) = g else { return 0.0 };
+                let d = g.at(fx, fy);
+                let a = ((d - (lo - s)) / (2.0 * s)).clamp(0.0, 1.0);
+                let b = (((hi + s) - d) / (2.0 * s)).clamp(0.0, 1.0);
+                let t = a.min(b);
+                t * t * (3.0 - 2.0 * t)
+            }
             Shape::Luminance { lo, hi, s } => {
                 let y = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
                 let a = ((y - (lo - s)) / (2.0 * s)).clamp(0.0, 1.0);
@@ -477,7 +509,7 @@ fn colour_guide(img: &crate::Linear, w: usize, h: usize) -> Vec<[f32; 3]> {
         .collect()
 }
 
-fn rasterize(dabs: &[Dab], feather: f32, aw: f32, ah: f32, img: &crate::Linear) -> crate::Grid {
+pub(crate) fn rasterize(dabs: &[Dab], feather: f32, aw: f32, ah: f32, img: &crate::Linear) -> crate::Grid {
     const N: f32 = 1024.0;
     let (w, h) = (((aw * N).round() as usize).max(1), ((ah * N).round() as usize).max(1));
     let mut data = vec![0f32; w * h];

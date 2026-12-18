@@ -37,7 +37,9 @@ Working name: **Lumen** (can change later)
 | Quality score | **CLIP + LAION aesthetic predictor** | MIT | Optional tie-breaker |
 | Similar-shot grouping | CLIP embeddings / `image_hasher` crate | MIT | |
 | AI masks (subject, person, sky) | **MediaPipe segmentation**, **SAM / MobileSAM** | Apache-2.0 | Click-to-mask and auto masks |
-| Healing / object removal | **LaMa** inpainting, OpenCV inpaint | Apache-2.0 | |
+| Healing / object removal | **LaMa** big-lama inpainting (ONNX by Carve), MI-GAN as the small option | Apache-2.0 / MIT | Generative Remove |
+| Depth map (Lens Blur, Depth Range) | **Depth Anything V2 Small** (ONNX by Hugging Face onnx-community; Base/Large are non-commercial, not used) | Apache-2.0 | |
+| Landscape masks | **DETR ResNet-50 panoptic** (Facebook AI; ONNX by Xenova). SegFormer ADE20K was not used: NVIDIA's licence is non-commercial | Apache-2.0 | |
 | HEIC and other formats | `image` crate, **libheif** | MIT / LGPL | |
 
 Before any model ships, check its license. Some popular face models (for example InsightFace) are **non-commercial only**, so we avoid them.
@@ -202,7 +204,7 @@ Status: **done** = in Lumen now · **next** = being built · **planned** = queue
 | Transform: Upright (Auto, Level, Vertical, Full, Guided Shift+T), sliders | sliders done; Upright: planned |
 | Effects: post-crop vignette (style, midpoint, roundness, feather, highlights), grain (amount/size/roughness), glow | done (glow: planned) |
 | Calibration: shadows tint, R/G/B primary hue/sat | done |
-| Lens Blur (AI depth) | later |
+| Lens Blur (AI depth) | done: Amount, bokeh Circle / Bubble / 5-Blade / Ring, Boost, Focal Range over a depth histogram (Auto, drag, Pick Alt+F), Visualize Depth (Alt+D), Focus / Blur brush (Alt+B, X swaps) |
 | Before/After: \ (before only), Y left/right, Alt+Y top/bottom, Shift+Y split; copy before↔after | \ done; Y split with a draggable divider done; Alt+Y top/bottom: planned |
 | History panel, Snapshots (Ctrl+N), Reset (Ctrl+Shift+R), Previous (Ctrl+Alt+V) | done (Ctrl+N new snapshot) |
 | Presets: create (Ctrl+Shift+N), folders, import/export, update, ISO-adaptive; partial presets | done: folders, partial presets, hover preview, save/delete, Update with Current Settings, Import… (.lumenpreset and Lightroom .xmp: Basic, presence, HSL, B&W mix, tone curves, parametric curve, colour grading / split toning, detail, defringe, lens vignetting/distortion, transform, effects, calibration; settings without an equivalent are counted and reported), Export (one preset) and Export Folder; ISO adaptive: "Add Version for ISO N" stores this photo's settings as the version for its ISO, and applying blends the versions by each photo's ISO on a log scale (Lightroom's own ISO-adaptive .xmp presets are read as plain presets) |
@@ -215,7 +217,7 @@ Status: **done** = in Lumen now · **next** = being built · **planned** = queue
 |---|---|
 | Crop overlay (R): aspect presets (16 ratios + typed custom W × H, Free, Original) + lock (A), same aspect as last (Shift+A), X swap orientation (done), Alt-drag from centre, overlay grids cycled with O (thirds, grid, golden ratio, golden spiral, diagonals, triangle, aspect ratios), Shift+O rotates overlay, Ctrl+Alt+R reset | crop, aspects, angle, straighten, constrain done; lock/X/overlay cycle/Alt-drag: next |
 | Straighten tool, Angle slider, Auto straighten | done |
-| Masking (Shift+W): Subject, Sky, Background, People (+ body parts), Objects, Landscape, Brush (K), Linear (M), Radial (Shift+M), Color Range (Shift+J), Luminance Range (Shift+Q), Depth Range | done: Brush, Linear, Radial, Lasso (draw an outline, Alt cuts out, Shift+L), Color, Luminance, Subject, People, Sky, Background, Animals (birds and animals, detector + cut-out); Objects, Landscape, Depth: later |
+| Masking (Shift+W): Subject, Sky, Background, People (+ body parts), Objects, Landscape, Brush (K), Linear (M), Radial (Shift+M), Color Range (Shift+J), Luminance Range (Shift+Q), Depth Range | done: Brush, Linear, Radial, Lasso (draw an outline, Alt cuts out, Shift+L), Color, Luminance, Subject, People, Sky, Background, Animals (birds and animals, detector + cut-out), Objects (box or click, MobileSAM; Alt+O), Landscape (Sky, Water, Vegetation, Mountains, Natural Ground, Artificial Ground, Architecture), Depth Range (Alt+R) |
 | Mask components: Add, Subtract, Intersect; Invert, Duplicate and Invert, Rename, Hide, Delete, Delete empty masks; mask Amount (drag pin) | next |
 | Gradient editing: pins (H shows/hides), drag pin to move, drag centre line to rotate, drag outer lines to widen; radial: Shift = circle, 4 handles, Shift keeps ratio, Ctrl+double-click fills the crop | next |
 | Brush: A/B brushes (/), Erase (Alt), Size ([ ]), Feather (Shift+[ ]), Flow, Density, Auto Mask, Shift-drag straight line | size/feather/flow/erase done; Density, A/B, Shift-line: next; Auto Mask: planned |
@@ -225,7 +227,7 @@ Status: **done** = in Lumen now · **next** = being built · **planned** = queue
 | Color Range: click, drag an area, Shift+click up to 5 samples, Alt-click removes, Refine; Luminance: drag to sample, Show Luminance Mask | single sample done; multi-sample, area sampling: next |
 | AI masks follow the photo: "Update AI masks", batch apply via Sync / copy-paste | Sync done |
 | Remove / Heal / Clone (Q), Content-Aware Remove; Red Eye (incl. pet eye) | done (Remove, Heal, Clone, Red Eye; auto source) |
-| Generative Remove, distraction removal (people, reflections, dust) | later |
+| Generative Remove, distraction removal (people, reflections, dust) | done: Use Generative AI in Remove (Alt+G, LaMa), Detect distracting people (Alt+P), Detect dust spots (Alt+S) |
 | HDR merge, Panorama merge, Flat-field correction | later |
 
 ### Export and output
@@ -255,3 +257,5 @@ Finding photos (2026-12-18), catalog version 4 (people.rs in lumen-catalog: file
 - People (O, header button, Library menu): Find Faces in Photos Shown / All Photos, or new imports (option), in the background with progress and Stop. YuNet on the 1200 px preview plus 2x2 tiles, SFace (Apache-2.0, OpenCV zoo) 128-number descriptions, a 128 px face crop kept in the catalog. Unnamed faces grouped by average-linkage (cosine 0.45); type a name on a group (or open it and untick faces first). Faces like a named person's average (0.52) are suggested: Yes / No / Yes to All / None of These; No is remembered. A named person is a keyword on their photos; clicking a card shows their photos from every folder. Rename (merges with an existing name) and Forget. 46 R10 photos: 132 faces in ~6 s (6 threads, ~0.6 s per photo per thread). Faces never leave the PC.
 - Visual Search (Ctrl+F, header Search button): OpenAI CLIP ViT-B/32 (MIT; fp32 ONNX by Xenova; the 8-bit export ran 25x slower in tract) with our own BPE tokenizer; searches the photos shown, best match first (within 0.035 of the best score), Esc / Back to All Photos returns. Right-click > Find Similar Photos ranks by image description (cosine >= 0.82). Descriptions made once per photo from the cached thumbnail (~0.15 s each), kept in the catalog. Text ~0.12 s.
 - lumen-cli faces <folder> [n] and vsearch <folder> <text>... time and check both models.
+
+AI editing (2026-12-18): one depth map per photo (Depth Anything V2 Small, ~1.3-1.7 s on the CPU with tract, edges snapped to the photo, saved in aimasks/) feeds Lens Blur and the Depth Range mask. Lens Blur gathers over the bokeh shape on a copy whose biggest blur is ~14 px (the same for preview and export, so they match), with occlusion (what's behind a sharp subject can't spill over it), then blends back by each pixel's blur, so in-focus detail is full size; 1.5 MP preview ~150 ms the first time, then the cached result (CPU, rayon; no WGSL kernel needed so far). Generative Remove: LaMa big-lama (Apache-2.0) on a 512 square around each stroke, at least 512 full-size pixels wide (so small strokes are filled at full resolution), ~10-12 s per stroke on the CPU, run in the background from the full-size photo and saved (aimasks/*.lumfill); MI-GAN (MIT, ~1.8 s) is used instead when fetched with -SmallInpaint. Detect distracting people proposes the people under 40% of the biggest one's size; Detect dust spots finds small dark round blobs on smooth areas (no AI). Objects: MobileSAM from a box or a click (embedding reused per photo). Landscape: DETR panoptic, one run (~6 s) gives all seven kinds. Models: SHA-256 in scripts/fetch-models.ps1 (depth afb6a5c2…, LaMa 1faef530…, DETR f41a80cd…, MI-GAN 593eba0b…). Try them on one photo with `lumen-cli aitry <raw> <outdir>`.

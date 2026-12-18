@@ -29,8 +29,6 @@ pub(super) enum FindAction {
     VisualSearch,
     /// Right-click > Find Similar Photos.
     Similar(i64),
-    /// Back to the normal view (ends a search or a person's photos).
-    EndSearch,
     /// Find faces in newly imported photos automatically.
     FacesOnImport(bool),
 }
@@ -260,7 +258,6 @@ impl TsevaApp {
                 self.find.bar = true;
                 self.search(ctx, Pending::Similar(id.abs()));
             }
-            FindAction::EndSearch => self.end_search(),
             FindAction::FacesOnImport(on) => {
                 self.find.people.on_import = on;
                 let _ = self.catalog.set_setting("faces_on_import", if on { "1" } else { "0" });
@@ -479,18 +476,6 @@ impl TsevaApp {
         if end {
             self.end_search();
         }
-    }
-
-    /// Header buttons: People and Visual Search.
-    pub(super) fn find_header_buttons(&mut self, ui: &mut egui::Ui) -> Vec<super::Action> {
-        let mut out = Vec::new();
-        if ui.add(egui::Button::new("People").selected(self.find.people.open)).on_hover_text("Faces and the people in your photos (O)").clicked() {
-            out.push(super::Action::Find(FindAction::People));
-        }
-        if ui.add(egui::Button::new("Search").selected(self.find.bar)).on_hover_text("Visual Search: find photos by describing them (Ctrl+F)").clicked() {
-            out.push(if self.find.bar { super::Action::Find(FindAction::EndSearch) } else { super::Action::Find(FindAction::VisualSearch) });
-        }
-        out
     }
 
     /// The Library menu's Find section.

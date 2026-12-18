@@ -322,6 +322,13 @@ fn to_texture(ctx: &egui::Context, name: String, img: &image::RgbaImage) -> Text
     ctx.load_texture(name, color, TextureOptions::LINEAR)
 }
 
+/// The author's Buy Me a Coffee page.
+const COFFEE_URL: &str = "https://buymeacoffee.com/rghnav123r";
+
+fn open_coffee_page() {
+    let _ = std::process::Command::new("explorer").arg(COFFEE_URL).spawn();
+}
+
 fn stars(n: u8) -> String {
     (0..5).map(|i| if i < n { '★' } else { '☆' }).collect()
 }

@@ -1,0 +1,29 @@
+TSEVA (Tone · Saturation · Exposure · Vision · Adjustment) is free software under the
+GNU General Public License version 3 or later (see LICENSE.txt).
+
+It includes or uses the following third-party work:
+
+RAW decoding
+  LibRaw — LGPL 2.1 / CDDL 1.0 — https://www.libraw.org
+
+Application libraries (Rust crates, MIT and/or Apache-2.0 unless noted)
+  egui / eframe, wgpu, tract (ONNX inference), image, rusqlite / SQLite (public domain),
+  rayon, rav1e (BSD-2), avif-serialize (BSD-3), jixel (BSD-3 / Apache-2.0),
+  lcms2 / LittleCMS (MIT), kamadak-exif (BSD-2), blake3 (CC0 / Apache-2.0), windows-rs.
+  The full dependency list is in Cargo.lock in the source code.
+
+AI models (all run locally on this computer)
+  YuNet face detection ................. MIT ........ OpenCV Model Zoo
+  SFace face recognition ............... Apache-2.0 . OpenCV Model Zoo
+  Facial expression (MobileFaceNet) .... Apache-2.0 . OpenCV Model Zoo
+  NanoDet object detection ............. Apache-2.0 . OpenCV Model Zoo
+  PP-HumanSeg person segmentation ...... Apache-2.0 . OpenCV Model Zoo
+  Open/closed eye ...................... Apache-2.0 . Intel OpenVINO Model Zoo
+  MediaPipe Face Mesh V2 + Blendshapes . Apache-2.0 . Google (ONNX by PINTO model zoo)
+  U-2-Net (u2netp) subject mask ........ Apache-2.0 . Xuebin Qin et al. (ONNX by rembg)
+  MobileSAM ............................ Apache-2.0 . Chaoning Zhang et al.
+  NAFNet (SIDD) denoise ................ MIT ........ megvii-research
+  Depth Anything V2 Small .............. Apache-2.0 . Lihe Yang et al. (ONNX by onnx-community)
+  LaMa (big-lama) inpainting ........... Apache-2.0 . Samsung AI (ONNX by Carve)
+  DETR ResNet-50 panoptic .............. Apache-2.0 . Facebook AI (ONNX by Xenova)
+  CLIP ViT-B/32 ........................ MIT ........ OpenAI (ONNX by Xenova)

@@ -45,9 +45,7 @@ impl TsevaApp {
             if self.view != View::Develop && icon_button(ui, Icon::Folder, "Folders panel (F7)", self.lib.show_folders, None).clicked() {
                 actions.push(Action::Lib(super::organize::LibAction::FoldersPanel));
             }
-            if self.view != View::Develop {
-                actions.extend(self.find_header_buttons(ui));
-            }
+            // People (O) and Visual Search (Ctrl+F) live in the Library menu: the header stays uncluttered.
             if let Some(name) = self.shown_name() {
                 let count = if self.visible.len() == self.records.len() {
                     format!("{} photos", self.records.len())
@@ -310,6 +308,10 @@ impl TsevaApp {
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
+                if ui.add(egui::Button::new(RichText::new("Buy me a coffee").size(11.5).color(theme::text_dim())).frame(false)).on_hover_text("TSEVA is free. If it helps you, you can support it here (opens your browser)").clicked() {
+                    super::open_coffee_page();
+                }
+                widgets::vline(ui);
                 match self.view {
                     View::Grid => {
                         ui.spacing_mut().slider_width = 110.0;

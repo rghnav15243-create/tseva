@@ -766,7 +766,7 @@ impl TsevaApp {
     pub(super) fn merge_menu(&mut self, ui: &mut egui::Ui) -> Vec<Action> {
         let mut out = Vec::new();
         let n = self.selection().len();
-        ui.menu_button(RichText::new("Photo Merge  ▾").color(theme::text()), |ui| {
+        ui.menu_button(RichText::new("Merge  ▾").color(theme::text()), |ui| {
             ui.set_min_width(240.0);
             let mut item = |ui: &mut egui::Ui, on: bool, label: &str, key: &str, k: MergeKind| {
                 if ui.add_enabled(on, egui::Button::new(label).shortcut_text(key)).clicked() {

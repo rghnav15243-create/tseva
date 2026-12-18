@@ -366,6 +366,11 @@ impl TsevaApp {
             ui.label(egui::RichText::new("Tone · Saturation · Exposure · Vision · Adjustment").color(theme::text_dim()));
             ui.label(egui::RichText::new(format!("Supports {} cameras", camera_count())).color(theme::text_dim()));
             ui.label(egui::RichText::new("JPEG, PNG, TIFF, HEIC, DNG and video (MP4, MOV, AVI, MTS, MKV)").color(theme::text_dim()));
+            ui.separator();
+            if ui.button("Buy Me a Coffee…").on_hover_text("TSEVA is free. Support it (opens your browser)").clicked() {
+                super::open_coffee_page();
+                ui.close();
+            }
         });
     }
 }

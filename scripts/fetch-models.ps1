@@ -10,7 +10,14 @@
 #   face_blendshapes.onnx                  1.9 MB  Apache-2.0  Google MediaPipe (ONNX by PINTO model zoo)  blink + smile scores
 #   person_segmentation_pphumanseg.onnx    6.0 MB  Apache-2.0  OpenCV model zoo   Person mask (PP-HumanSeg)
 #   subject_u2netp.onnx                    4.4 MB  Apache-2.0  U-2-Net (ONNX by rembg, MD5 from its code)  Subject mask
+#   depth_anything_v2_small.onnx            99 MB  Apache-2.0  Depth Anything V2 Small (ONNX by Hugging Face onnx-community)  depth map: Lens Blur, Depth Range mask
+#   lama_fp32.onnx                         208 MB  Apache-2.0  LaMa big-lama (Samsung AI; ONNX by Carve on Hugging Face)  Generative Remove
+#   detr_resnet50_panoptic.onnx            172 MB  Apache-2.0  DETR ResNet-50 panoptic (Facebook AI; ONNX by Xenova on Hugging Face)  Landscape masks
+#   migan_pipeline.onnx                     28 MB  MIT         MI-GAN (Picsart AI Research; ONNX by its author)  smaller, faster Generative Remove; only with -SmallInpaint (used instead of LaMa)
+#
+# SHA-256 values below are the ones Hugging Face lists for each file (LFS object ids).
 
+param([switch]$SmallInpaint)
 $ErrorActionPreference = 'Stop'
 $dir = Join-Path $PSScriptRoot '..\models'
 New-Item -ItemType Directory -Force $dir | Out-Null
@@ -21,8 +28,15 @@ $models = @(
     @{ name = 'facial_expression_mobilefacenet.onnx'; url = "$zoo/facial_expression_recognition/facial_expression_recognition_mobilefacenet_2022july.onnx"; algo = 'SHA256'; hash = '4f61307602fc089ce20488a31d4e4614e3c9753a7d6c41578c854858b183e1a9' },
     @{ name = 'person_segmentation_pphumanseg.onnx'; url = "$zoo/human_segmentation_pphumanseg/human_segmentation_pphumanseg_2023mar.onnx"; algo = 'SHA256'; hash = '552d8a984054e59b5d773d24b9b12022b22046ceb2bbc4c9aaeaceb36a9ddf24' },
     @{ name = 'subject_u2netp.onnx'; url = 'https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx'; algo = 'MD5'; hash = '8e83ca70e441ab06c318d82300c84806' },
-    @{ name = 'open_closed_eye.onnx'; url = 'https://storage.openvinotoolkit.org/repositories/open_model_zoo/public/2022.1/open-closed-eye-0001/open_closed_eye.onnx'; algo = 'SHA384'; hash = '2615bce53b55620c629db21b043057600ccc53466f053c0a8277c43577c2db21e48f330cf9b15213016d17cddb8cba27' }
+    @{ name = 'open_closed_eye.onnx'; url = 'https://storage.openvinotoolkit.org/repositories/open_model_zoo/public/2022.1/open-closed-eye-0001/open_closed_eye.onnx'; algo = 'SHA384'; hash = '2615bce53b55620c629db21b043057600ccc53466f053c0a8277c43577c2db21e48f330cf9b15213016d17cddb8cba27' },
+    @{ name = 'depth_anything_v2_small.onnx'; url = 'https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model.onnx'; algo = 'SHA256'; hash = 'afb6a5c28f3b6bf1618c6e43f02073ef9dfdc70e937502d51603e57b0a1df10c' },
+    @{ name = 'detr_resnet50_panoptic.onnx'; url = 'https://huggingface.co/Xenova/detr-resnet-50-panoptic/resolve/main/onnx/model.onnx'; algo = 'SHA256'; hash = 'f41a80cd659d1ae2e4981f2423955d983d28657d747e965ddc980b7768042de1' }
 )
+if ($SmallInpaint) {
+    $models += @{ name = 'migan_pipeline.onnx'; url = 'https://huggingface.co/andraniksargsyan/migan/resolve/main/migan.onnx'; algo = 'SHA256'; hash = '593eba0b7e04730f1b61c0a3cbca68d97d8d6a7ff5c6a44a7b9d7fcd880fc5ae' }
+} else {
+    $models += @{ name = 'lama_fp32.onnx'; url = 'https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx'; algo = 'SHA256'; hash = '1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6' }
+}
 foreach ($m in $models) {
     $out = Join-Path $dir $m.name
     if ((Test-Path $out) -and (Get-FileHash $out -Algorithm $m.algo).Hash -eq $m.hash) { Write-Host "ok    $($m.name)"; continue }

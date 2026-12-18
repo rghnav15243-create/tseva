@@ -10,6 +10,11 @@ pub type DepthModel = Box<dyn Fn(&[u8], u32, u32) -> Option<(usize, usize, Vec<f
 
 static MODEL: OnceLock<DepthModel> = OnceLock::new();
 
+/// True when a depth model is registered.
+pub fn depth_model_available() -> bool {
+    MODEL.get().is_some()
+}
+
 /// Registers the depth model runner (once, at startup).
 pub fn set_depth_model(f: DepthModel) {
     let _ = MODEL.set(f);

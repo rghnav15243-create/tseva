@@ -25,6 +25,11 @@ const T_COLOR: usize = 7;
 const T_LUMA: usize = 8;
 const T_LASSO: usize = 9;
 const T_ANIMAL: usize = 10;
+/// Objects (drag a box or click a thing), Depth Range, then the seven Landscape kinds.
+const T_OBJECT: usize = 11;
+const T_DEPTH: usize = 12;
+const T_LAND: usize = 13;
+const N_AI: usize = lumen_develop::AI_KINDS.len();
 
 const OVERLAY_COLORS: [(&str, [f32; 3]); 3] = [("Red", [1.0, 0.18, 0.15]), ("Green", [0.2, 0.95, 0.35]), ("White", [1.0, 1.0, 1.0])];
 
@@ -107,8 +112,12 @@ pub(super) struct MaskUi {
     pub naming_preset: Option<String>,
     pub naming_saved: Option<String>,
     /// AI masks started in the background (Subject, People, Sky) and seen ready.
-    pub ai_started: [bool; 4],
-    pub ai_seen: [bool; 4],
+    pub ai_started: [bool; N_AI],
+    pub ai_seen: [bool; N_AI],
+    /// Objects masks being made in the background (their boxes).
+    pub obj_started: Vec<([f32; 2], [f32; 2])>,
+    /// Objects tool: where the box drag began (photo fractions).
+    pub obj_from: Option<[f32; 2]>,
     /// Lasso: the outline being drawn (photo fractions) and the edge softness for new ones.
     pub lasso: Vec<[f32; 2]>,
     pub lasso_feather: f32,
@@ -146,8 +155,10 @@ impl Default for MaskUi {
             renaming: None,
             naming_preset: None,
             naming_saved: None,
-            ai_started: [false; 4],
-            ai_seen: [false; 4],
+            ai_started: [false; N_AI],
+            ai_seen: [false; N_AI],
+            obj_started: Vec::new(),
+            obj_from: None,
             lasso: Vec::new(),
             lasso_feather: 20.0,
         }
@@ -219,6 +230,8 @@ fn tool_kind(tool: usize) -> (MaskKind, bool) {
         2 => (MaskKind::Ai { what: 1, exclude: Vec::new() }, false),
         3 => (MaskKind::Ai { what: 0, exclude: Vec::new() }, true),
         T_ANIMAL => (MaskKind::Ai { what: 3, exclude: Vec::new() }, false),
+        T_DEPTH => (MaskKind::Depth { lo: 60.0, hi: 100.0, smooth: 20.0 }, false),
+        t if (T_LAND..T_LAND + 7).contains(&t) => (MaskKind::Ai { what: lumen_develop::LANDSCAPE_FIRST + (t - T_LAND) as u8, exclude: Vec::new() }, false),
         T_BRUSH => (MaskKind::Brush { dabs: Vec::new(), feather: 50.0 }, false),
         T_LINEAR => (MaskKind::Linear { a: [0.5, 0.1], b: [0.5, 0.45] }, false),
         T_RADIAL => (MaskKind::Radial { c: [0.5, 0.5], r: [0.2, 0.25], angle: 0.0, feather: 50.0 }, false),
@@ -233,7 +246,7 @@ pub(super) fn use_tool(d: &mut DevState, tool: usize, target: Option<usize>, op:
     d.tab = 2;
     d.mask.picking_color = false;
     d.mask.erase = false;
-    if matches!(tool, T_BRUSH | T_LINEAR | T_RADIAL | T_LASSO) {
+    if matches!(tool, T_BRUSH | T_LINEAR | T_RADIAL | T_LASSO | T_OBJECT) {
         d.mask.armed = Some(Armed { tool, target, op });
         if matches!(tool, T_BRUSH | T_LASSO) && target.is_none() {
             // A new brush mask is made on the first dab.
@@ -342,6 +355,7 @@ fn part_text(p: &Part) -> String {
         MaskKind::Ai { what: 1, exclude } if !exclude.is_empty() => format!("People, {} taken out", exclude.len()),
         MaskKind::Ai { what: 3, exclude } if !exclude.is_empty() => format!("Animals, {} taken out", exclude.len()),
         MaskKind::Luminance { .. } => "Brightness range".to_string(),
+        MaskKind::Ai { what, .. } if *what >= lumen_develop::LANDSCAPE_FIRST => format!("Landscape: {}", p.kind.label()),
         k => k.label().to_string(),
     };
     if p.invert {
@@ -468,6 +482,15 @@ fn armed_banner(ui: &mut egui::Ui, d: &mut DevState) {
 /// The Masks tab: the list of masks, or the open mask.
 pub(super) fn masks_panel(ui: &mut egui::Ui, d: &mut DevState, lib: &mut MaskLibrary) {
     ui.spacing_mut().item_spacing.y = 6.0;
+    if !ui.ctx().egui_wants_keyboard_input() {
+        let (o, r) = ui.input(|i| (i.modifiers.alt && i.key_pressed(Key::O), i.modifiers.alt && i.key_pressed(Key::R)));
+        if o {
+            use_tool(d, T_OBJECT, None, Op::Add);
+        }
+        if r {
+            use_tool(d, T_DEPTH, None, Op::Add);
+        }
+    }
     if d.mask.sel.is_some_and(|s| s < d.params.masks.len()) {
         mask_detail(ui, d, lib);
     } else {
@@ -510,6 +533,12 @@ fn mask_list(ui: &mut egui::Ui, d: &mut DevState, lib: &mut MaskLibrary) {
     group_title(ui, "Find automatically");
     pick = pick.or(tile_row(ui, &[(0, "Subject", "The main subject"), (2, "People", "Every person in the photo"), (1, "Sky", "The sky")], armed));
     pick = pick.or(tile_row(ui, &[(3, "Background", "Everything but the main subject"), (T_ANIMAL, "Animals", "Birds and other animals, cut out one by one")], armed));
+    pick = pick.or(tile_row(ui, &[(T_OBJECT, "Objects", "Drag a box around a thing, or click it (Alt+O)"), (T_DEPTH, "Depth", "Near or far parts of the photo, from the depth map (Alt+R)")], armed));
+    group_title(ui, "Landscape");
+    let land: Vec<(usize, &str, &str)> = lumen_ai_kinds().into_iter().enumerate().map(|(i, n)| (T_LAND + i, n, "Found by the landscape model")).collect();
+    for row in land.chunks(3) {
+        pick = pick.or(tile_row(ui, row, armed));
+    }
     group_title(ui, "Draw");
     pick = pick.or(tile_row(ui, &[(T_BRUSH, "Brush", "Paint an area (K)"), (T_LINEAR, "Linear", "A straight fade, like a graduated filter (M)"), (T_RADIAL, "Radial", "An oval with a soft edge (Shift+M)")], armed));
     pick = pick.or(tile_row(ui, &[(T_LASSO, "Lasso", "Draw an outline: the inside is masked (Shift+L)")], armed));
@@ -556,11 +585,12 @@ fn mask_list(ui: &mut egui::Ui, d: &mut DevState, lib: &mut MaskLibrary) {
 /// The menu of tools for adding to / taking away from the open mask.
 fn refine_menu(ui: &mut egui::Ui) -> Option<(usize, Op)> {
     let mut out = None;
-    let names: [(usize, &str); 11] = [(0, "Subject"), (2, "People"), (1, "Sky"), (3, "Background"), (T_ANIMAL, "Animals"), (T_BRUSH, "Brush"), (T_LINEAR, "Linear"), (T_RADIAL, "Radial"), (T_LASSO, "Lasso"), (T_COLOR, "Color"), (T_LUMA, "Brightness")];
+    let mut names: Vec<(usize, &str)> = vec![(0, "Subject"), (2, "People"), (1, "Sky"), (3, "Background"), (T_ANIMAL, "Animals"), (T_OBJECT, "Objects"), (T_DEPTH, "Depth"), (T_BRUSH, "Brush"), (T_LINEAR, "Linear"), (T_RADIAL, "Radial"), (T_LASSO, "Lasso"), (T_COLOR, "Color"), (T_LUMA, "Brightness")];
+    names.extend(lumen_ai_kinds().into_iter().enumerate().map(|(i, n)| (T_LAND + i, n)));
     ui.menu_button("Add or Subtract…", |ui| {
         for (title, op) in [("Add to the area", Op::Add), ("Subtract from the area", Op::Subtract), ("Keep only the overlap with", Op::Intersect)] {
             ui.menu_button(title, |ui| {
-                for (t, n) in names {
+                for &(t, n) in &names {
                     if ui.button(n).clicked() {
                         out = Some((t, op));
                         ui.close();
@@ -823,6 +853,8 @@ fn mask_detail(ui: &mut egui::Ui, d: &mut DevState, lib: &mut MaskLibrary) {
     }
 
     // The selected part's own controls.
+    let img_ref = d.img.clone();
+    let depth_ready = d.img.as_ref().is_some_and(|i| i.depth_ready());
     let mu = &mut d.mask;
     let m = &mut d.params.masks[sel];
     match &mut m.parts[part].kind {
@@ -902,8 +934,22 @@ fn mask_detail(ui: &mut egui::Ui, d: &mut DevState, lib: &mut MaskLibrary) {
             }
             w::slider(ui, "Softness", smooth, 0.0..=100.0, 25.0, 0, Track::Plain);
         }
+        MaskKind::Object { a, b } => {
+            let ready = img_ref.as_ref().is_some_and(|i| i.object_ready(*a, *b));
+            w::dim_text(ui, if ready { "Outlined by AI. Add or subtract parts to refine it." } else { "Finding the object…" });
+        }
+        MaskKind::Depth { lo, hi, smooth } => {
+            w::dim_text(ui, if depth_ready { "0 is the farthest part of the photo, 100 the nearest." } else { "Making the depth map…" });
+            let track = [Color32::from_rgb(40, 90, 230), Color32::from_rgb(255, 140, 30)];
+            w::slider(ui, "From", lo, 0.0..=100.0, 60.0, 0, Track::Gradient(&track));
+            w::slider(ui, "To", hi, 0.0..=100.0, 100.0, 0, Track::Gradient(&track));
+            if *lo > *hi {
+                std::mem::swap(lo, hi);
+            }
+            w::slider(ui, "Softness", smooth, 0.0..=100.0, 20.0, 0, Track::Plain);
+        }
         MaskKind::Ai { what, .. } => {
-            let k = *what as usize % 4;
+            let k = *what as usize % N_AI;
             if mu.ai_started[k] && !mu.ai_seen[k] {
                 w::dim_text(ui, match k {
                     1 => "Finding the people in the photo…",
@@ -1052,16 +1098,39 @@ pub(super) fn mask_active(d: &DevState) -> bool {
 /// still being made.
 pub(super) fn poll_ai(d: &mut DevState, ctx: &egui::Context) -> bool {
     let Some(img) = d.img.clone() else { return false };
-    let mut wanted = [false; 4];
+    let mut wanted = [false; N_AI];
+    let mut objects = Vec::new();
     for m in &d.params.masks {
         for p in &m.parts {
             if let MaskKind::Ai { what, .. } = p.kind {
-                wanted[what as usize % 4] = true;
+                wanted[what as usize % N_AI] = true;
+            }
+            if let MaskKind::Object { a, b } = p.kind {
+                objects.push((a, b));
             }
         }
     }
     let mut busy = false;
-    for k in 0..4 {
+    for (a, b) in objects {
+        if img.object_ready(a, b) {
+            if let Some(i) = d.mask.obj_started.iter().position(|o| *o == (a, b)) {
+                d.mask.obj_started.remove(i);
+                d.dirty = true;
+                d.zkey = None;
+            }
+        } else {
+            busy = true;
+            if !d.mask.obj_started.contains(&(a, b)) {
+                d.mask.obj_started.push((a, b));
+                let (im, c) = (img.clone(), ctx.clone());
+                std::thread::spawn(move || {
+                    im.prepare_object(a, b);
+                    c.request_repaint();
+                });
+            }
+        }
+    }
+    for k in 0..N_AI {
         if !wanted[k] {
             continue;
         }
@@ -1326,6 +1395,37 @@ pub(super) fn mask_view(ui: &egui::Ui, d: &mut DevState, resp: &egui::Response, 
             }
         }
         finish(d, before, released);
+        return;
+    }
+
+    // Objects: drag a box around the thing, or click it.
+    if let Some(a) = d.mask.armed.filter(|a| a.tool == T_OBJECT) {
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+        if resp.drag_started() {
+            d.mask.obj_from = resp.interact_pointer_pos().map(|p| to_src(p));
+        }
+        if let (Some(f), Some(p), true) = (d.mask.obj_from, resp.interact_pointer_pos(), resp.dragged()) {
+            let r = Rect::from_two_pos(to_screen(f), p);
+            painter.rect_stroke(r, 0.0, Stroke::new(3.0, Color32::from_black_alpha(110)), egui::StrokeKind::Middle);
+            painter.rect_stroke(r, 0.0, Stroke::new(1.5, Color32::WHITE), egui::StrokeKind::Middle);
+        }
+        let done = if resp.drag_stopped() {
+            d.mask.obj_from.take().zip(resp.interact_pointer_pos().map(|p| to_src(p)))
+        } else if resp.clicked() {
+            resp.interact_pointer_pos().map(|p| (to_src(p), to_src(p)))
+        } else {
+            None
+        };
+        if let Some((f, t)) = done {
+            let (lo, hi) = ([f[0].min(t[0]), f[1].min(t[1])], [f[0].max(t[0]), f[1].max(t[1])]);
+            // A tiny drag is a click.
+            let (lo, hi) = if (hi[0] - lo[0]).max(hi[1] - lo[1]) < 0.01 { (t, t) } else { (lo, hi) };
+            add_part(d, MaskKind::Object { a: lo, b: hi }, false, a.target, a.op, Some("Object"));
+            d.mask.armed = None;
+        }
+        finish(d, before, true);
         return;
     }
 
@@ -1639,6 +1739,11 @@ fn brush_cursor(d: &DevState, at: Option<egui::Pos2>, painter: &egui::Painter, t
 }
 
 /// After on-photo edits: re-render, one undo step per drag, and end the drag on release.
+/// The Landscape kinds' names, in tool order.
+fn lumen_ai_kinds() -> Vec<&'static str> {
+    lumen_develop::AI_KINDS[lumen_develop::LANDSCAPE_FIRST as usize..].to_vec()
+}
+
 fn finish(d: &mut DevState, before: lumen_develop::Params, released: bool) {
     if d.params != before {
         d.dirty = true;

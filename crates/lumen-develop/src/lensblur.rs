@@ -52,8 +52,8 @@ pub fn auto_focus_range(img: &Linear) -> Option<(f32, f32)> {
         return None;
     }
     v.sort_by(f32::total_cmp);
-    let d = v[v.len() * 85 / 100];
-    Some(((d - 0.07).max(0.0), (d + 0.07).min(1.0)))
+    let d = v[v.len() * 95 / 100];
+    Some(((d - 0.12).max(0.0), (d + 0.12).min(1.0)))
 }
 
 /// The in-focus range (0..1) the settings ask for.

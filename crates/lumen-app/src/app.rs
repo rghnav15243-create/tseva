@@ -32,6 +32,8 @@ mod lens_defaults;
 mod library;
 mod organize;
 mod folders;
+mod lens_blur;
+mod gen_remove;
 
 /// GPU memory guard: ~384x256 RGBA thumbnails, about 400 KB each.
 const MAX_THUMB_TEXTURES: usize = 1200;
@@ -377,6 +379,10 @@ impl LumenApp {
         if let Some(dir) = &model_dir {
             let seg = lumen_ai::Segmenter::new(dir);
             lumen_develop::set_segmenter(Box::new(move |rgb, w, h, k| seg.run_rgb(rgb, w, h, k)));
+        }
+        // Depth (Lens Blur, Depth Range), Landscape and Objects masks, Generative Remove.
+        if let Some(dir) = &model_dir {
+            register_edit_ai(dir);
         }
         // AI Denoise: the model is read on first use; results are kept in the data folder.
         if let Some(m) = lumen_ai::model_dirs(Some(&data_dir)).into_iter().map(|d| d.join(lumen_ai::DENOISE_FILE)).find(|p| p.is_file()) {
@@ -1790,6 +1796,21 @@ impl eframe::App for LumenApp {
 }
 
 /// A small rounded label on a photo (e.g. "Best of 3"). `right`: `at` is its top-right corner.
+/// The editing AI models (each loads on first use, so startup stays instant).
+fn register_edit_ai(dir: &std::path::Path) {
+    if let Some(m) = lumen_ai::DepthModel::new(dir) {
+        lumen_develop::set_depth_model(Box::new(move |rgb, w, h| m.run_rgb(rgb, w, h)));
+    }
+    if let Some(m) = lumen_ai::Landscape::new(dir) {
+        lumen_develop::set_landscape_model(Box::new(move |rgb, w, h| m.run_rgb(rgb, w, h)));
+    }
+    let seg = lumen_ai::Segmenter::new(dir);
+    lumen_develop::set_object_segmenter(Box::new(move |rgb, w, h, b| seg.object(rgb, w, h, b)));
+    if let Some(m) = lumen_ai::Inpainter::new(dir) {
+        lumen_develop::set_inpainter(Box::new(move |rgb, hole| m.run(rgb, hole)));
+    }
+}
+
 fn pill(p: &egui::Painter, at: egui::Pos2, right: bool, text: &str, fill: Color32) {
     let galley = p.layout_no_wrap(text.to_owned(), FontId::proportional(11.0), Color32::WHITE);
     let size = galley.size() + vec2(14.0, 5.0);

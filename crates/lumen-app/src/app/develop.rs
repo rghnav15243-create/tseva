@@ -190,6 +190,8 @@ pub(super) struct DevState {
     pub(super) preview: Option<Params>,
     /// Remove tab (4): tool, size, selected spot.
     pub(super) spot: super::retouch::SpotUi,
+    /// Lens Blur: Visualize Depth, focus pick, brush.
+    pub(super) lb: super::lens_blur::LbUi,
 }
 
 impl DevState {
@@ -325,6 +327,7 @@ impl LumenApp {
             mask: Default::default(),
             preview: None,
             spot: Default::default(),
+            lb: Default::default(),
             tab,
             crop: tab == 1,
         });
@@ -434,6 +437,8 @@ impl LumenApp {
         lumen_develop::set_mask_overlay(overlay);
         // AI masks are made in the background; until then the photo renders without them.
         let ai_busy = super::masks::poll_ai(d, &ctx);
+        let depth_busy = super::lens_blur::poll(d, &ctx);
+        let fill_busy = super::gen_remove::poll(d, &ctx);
         lumen_develop::set_ai_no_wait(true);
         // Before/after: the original photo, without AI Denoise when that's on.
         let ai_on = d.params.look.get("nr.ai") > 0.0;
@@ -595,7 +600,7 @@ impl LumenApp {
             let f = (p - img_rect.min) / img_rect.size();
             ((0.0..=1.0).contains(&f.x) && (0.0..=1.0).contains(&f.y)).then_some(f)
         };
-        let mask_on = super::masks::mask_active(d) || (d.tab == 4 && !d.before && d.img.is_some());
+        let mask_on = super::masks::mask_active(d) || (d.tab == 4 && !d.before && d.img.is_some()) || super::lens_blur::active_tool(d);
         if resp.clicked() && d.img.is_some() && !mask_on {
             let at = resp.interact_pointer_pos().unwrap_or(area.center());
             if d.fringe_pick {
@@ -885,6 +890,7 @@ impl LumenApp {
         let shown_rect = cur_rect(self.zoomed, self.zoom_scale, self.pan);
         super::masks::mask_view(ui, d, &resp, shown_rect);
         super::retouch::spots_view(ui, d, &resp, shown_rect);
+        super::lens_blur::view(ui, d, &resp, shown_rect);
         // Right-click: the Edit menu.
         let state = super::view_menus::EditState {
             before: d.before,
@@ -933,6 +939,10 @@ impl LumenApp {
             Some("Before".to_string())
         } else if ai_busy {
             Some("Finding it in the photo…".to_string())
+        } else if depth_busy {
+            Some("Making the depth map…".to_string())
+        } else if fill_busy {
+            Some("Generative fill…".to_string())
         } else {
             None
         };
@@ -1409,6 +1419,7 @@ impl LumenApp {
                     ui.add_space(4.0);
                     ai_denoise_panel(ui, &mut d.ai, l);
                 }
+                super::lens_blur::section(ui, p, &mut d.lb, img.as_deref());
                 if w::section_with(ui, "Effects", false, |ui| {
                     if ui.small_button("Reset").clicked() {
                         p.look.reset("vig.");

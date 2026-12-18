@@ -38,7 +38,7 @@ pub use wgpu;
 pub use spots::{find_source, Spot, SpotKind};
 pub use look::{auto_noise, green_hue, purple_hue, Look, LOOK_NAMES};
 pub use ai::{set_ai_no_wait, set_landscape_model, set_object_segmenter, set_segmenter, Person, Segmenter, AI_KINDS, INDIVIDUAL_COLORS, LANDSCAPE_FIRST};
-pub use depth::{set_depth_model, set_depth_view};
+pub use depth::{depth_model_available, set_depth_model, set_depth_view};
 pub use genfill::{find_dust, inpainter_available, set_inpainter, Fill};
 pub use lensblur::{auto_focus_range, BOKEH_SHAPES};
 pub use geometry::{upright, Geometry, Upright};

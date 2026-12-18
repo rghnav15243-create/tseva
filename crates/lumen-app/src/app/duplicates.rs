@@ -132,38 +132,41 @@ fn group(recs: &[ImageRecord], hashes: &HashMap<i64, (u64, String)>, fps: &HashM
             }
         }
     }
-    if let Some(level) = level {
-        let f: Vec<Option<&Fingerprint>> = recs.iter().map(|r| fps.get(&r.id)).collect();
-        for i in 0..n {
-            if cancel.load(Ordering::Relaxed) {
-                return Vec::new();
-            }
-            let Some(a) = f[i] else { continue };
-            for j in i + 1..n {
-                let Some(b) = f[j] else { continue };
-                if lumen_cull::hash_distance(a.dhash, b.dhash) <= 18 && lumen_cull::similar(a, b, level) {
-                    let (x, y) = (root(&mut parent, i), root(&mut parent, j));
-                    if x != y {
-                        parent[x] = y;
-                    }
-                }
-            }
-        }
-    }
     let mut comps: HashMap<usize, Vec<usize>> = HashMap::new();
     for i in 0..n {
         let r = root(&mut parent, i);
         comps.entry(r).or_default().push(i);
     }
-    let mut out: Vec<(bool, Vec<i64>)> = comps
-        .into_values()
-        .filter(|c| c.len() > 1)
-        .map(|c| {
-            let h0 = hashes.get(&recs[c[0]].id);
-            let exact = h0.is_some() && c.iter().all(|&i| hashes.get(&recs[i].id) == h0);
-            (exact, c.into_iter().map(|i| recs[i].id).collect())
-        })
-        .collect();
+    // Exact copies, each group on its own.
+    let mut out: Vec<(bool, Vec<i64>)> = comps.values().filter(|c| c.len() > 1).map(|c| (true, c.iter().map(|&i| recs[i].id).collect())).collect();
+    // Look-alikes: one photo per exact group (its first) is compared with the others.
+    if let Some(level) = level {
+        let reps: Vec<usize> = (0..n).filter(|&i| comps.get(&root(&mut parent, i)).is_some_and(|c| c[0] == i)).collect();
+        let f: Vec<Option<&Fingerprint>> = reps.iter().map(|&i| fps.get(&recs[i].id)).collect();
+        let m = reps.len();
+        let mut near: Vec<usize> = (0..m).collect();
+        for i in 0..m {
+            if cancel.load(Ordering::Relaxed) {
+                return Vec::new();
+            }
+            let Some(a) = f[i] else { continue };
+            for j in i + 1..m {
+                let Some(b) = f[j] else { continue };
+                if lumen_cull::hash_distance(a.dhash, b.dhash) <= 18 && lumen_cull::similar(a, b, level) {
+                    let (x, y) = (root(&mut near, i), root(&mut near, j));
+                    if x != y {
+                        near[x] = y;
+                    }
+                }
+            }
+        }
+        let mut groups: HashMap<usize, Vec<i64>> = HashMap::new();
+        for i in 0..m {
+            let r = root(&mut near, i);
+            groups.entry(r).or_default().push(recs[reps[i]].id);
+        }
+        out.extend(groups.into_values().filter(|g| g.len() > 1).map(|g| (false, g)));
+    }
     out.sort_by_key(|(e, ids)| (!e, ids[0]));
     out
 }
@@ -643,7 +646,8 @@ mod tests {
         let recs = vec![rec(1, 10), rec(2, 10), rec(3, 10), rec(4, 20), rec(5, 30)];
         let hashes: HashMap<i64, (u64, String)> = [(1, (10, "a".into())), (2, (10, "a".into())), (3, (10, "b".into()))].into_iter().collect();
         let fp = |v: u8| Fingerprint { dhash: 0, look: [v; lumen_cull::LOOK_LEN], hist: [5; lumen_cull::HIST_LEN] };
-        let fps: HashMap<i64, Fingerprint> = [(4, fp(100)), (5, fp(101)), (3, fp(10))].into_iter().collect();
+        let far = Fingerprint { dhash: u64::MAX, look: [250; lumen_cull::LOOK_LEN], hist: [0; lumen_cull::HIST_LEN] };
+        let fps: HashMap<i64, Fingerprint> = [(4, fp(100)), (5, fp(101)), (3, far)].into_iter().collect();
         let stop = AtomicBool::new(false);
         let g = group(&recs, &hashes, &fps, None, &stop);
         assert_eq!(g, vec![(true, vec![1, 2])]);

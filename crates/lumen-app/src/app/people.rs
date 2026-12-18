@@ -21,7 +21,7 @@ const FACE_VERSION: i64 = 1;
 /// Unnamed faces this alike (cosine, SFace) are grouped as one person.
 const GROUP_MIN: f32 = 0.45;
 /// A face this alike to a named person's average face is suggested as them.
-const SUGGEST_MIN: f32 = 0.42;
+const SUGGEST_MIN: f32 = 0.52;
 /// Grouping looks at this many unnamed faces at most (memory grows with the square).
 const MAX_GROUPED: usize = 4000;
 const CARD: f32 = 116.0;

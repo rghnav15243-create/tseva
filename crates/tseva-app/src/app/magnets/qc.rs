@@ -178,7 +178,7 @@ mod tests {
         let m = Magnet::default();
         let s = Settings::default();
         let mut a = analysis(vec![]);
-        a.full = (900, 600);
+        a.full = (500, 330);
         let w = check(&Inputs { magnet: &m, settings: &s, analysis: Some(&a), area: (0.0, 0.0, 50.0, 70.0), has_frame: true, unreadable: false, duplicate: false });
         assert!(w.iter().any(|w| w.key == "dpi" && w.level == Level::Error), "{w:?}");
     }

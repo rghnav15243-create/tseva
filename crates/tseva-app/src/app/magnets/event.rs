@@ -250,7 +250,12 @@ impl MagnetsUi {
             ui.add_space((ui.available_width() - 3.0 * 250.0 - 24.0).max(0.0) / 2.0);
             stat(ui, "Magnets made", self.event.made.max(self.project.magnets.len() as u32).to_string());
             stat(ui, "Sheets printed", self.event.sheets_printed.to_string());
-            stat(ui, "On the next sheet", format!("{waiting} of {cap}"));
+            let full = waiting / cap.max(1);
+            if full > 0 {
+                stat(ui, "Waiting to print", format!("{waiting} ({full} full sheet{})", if full == 1 { "" } else { "s" }));
+            } else {
+                stat(ui, "On the next sheet", format!("{waiting} of {cap}"));
+            }
         });
         ui.add_space(14.0);
         let busy = self.layout.job.is_some();

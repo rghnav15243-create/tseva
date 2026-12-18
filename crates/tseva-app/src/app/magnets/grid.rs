@@ -12,7 +12,7 @@ use crate::theme;
 use crate::widgets;
 
 const PAD: f32 = 6.0;
-const LABEL_H: f32 = 34.0;
+const LABEL_H: f32 = 46.0;
 
 impl MagnetsUi {
     /// The magnets that pass the filter and the search, in project order, with their numbers.
@@ -401,7 +401,7 @@ impl MagnetsUi {
             Status::Ready => ("Ready", theme::GREEN),
             Status::Approved => ("Approved", theme::ACCENT),
         };
-        crate::app::pill(&p, pos2(cell.min.x + PAD, y + 17.0), false, label, col);
+        crate::app::pill(&p, pos2(cell.min.x + PAD, y + 19.0), false, label, col);
     }
 
     fn grid_keys(&mut self, ctx: &egui::Context, uids: &[u64], cols: usize) {

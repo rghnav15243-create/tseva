@@ -357,8 +357,8 @@ impl MagnetsUi {
                 if ui.checkbox(&mut vis, "").on_hover_text("Visible").changed() {
                     self.edit_frame("Show or hide layer", |f| f.layers[i].visible = vis);
                 }
-                let label = format!("{}  ·  {}", l.name, l.kind.label());
-                if ui.add(egui::Button::selectable(sel == Some(i), label)).clicked() {
+                let label = l.name.clone();
+                if ui.add(egui::Button::selectable(sel == Some(i), label)).on_hover_text(l.kind.label()).clicked() {
                     sel = Some(i);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -725,7 +725,7 @@ impl MagnetsUi {
         ui.horizontal(|ui| {
             widgets::dim_text(ui, "On other photos");
             ui.add_space(6.0);
-            let h = ui.available_height() - 6.0;
+            let h = 112.0;
             let w = h * frame.design.0 / frame.design.1;
             let ppp = ctx.pixels_per_point();
             for (n, uid) in samples.into_iter().enumerate() {

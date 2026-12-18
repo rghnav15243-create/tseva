@@ -642,6 +642,7 @@ impl MagnetsUi {
     // ------------------------------------------------------------ panel
 
     fn print_panel(&mut self, ui: &mut egui::Ui) {
+        ui.set_max_width(300.0);
         ui.add_space(4.0);
         if let Some(job) = &self.layout.job {
             let (d, t) = (job.done.load(Ordering::Relaxed), job.total.load(Ordering::Relaxed));
@@ -724,9 +725,9 @@ impl MagnetsUi {
         let sheets = self.layout.layout.sheets.len();
         let copies: usize = self.layout.layout.sheets.iter().map(|s| s.placements.len()).sum();
         let util = if self.layout.utilisation.is_empty() { 0.0 } else { self.layout.utilisation.iter().sum::<f32>() / self.layout.utilisation.len() as f32 };
-        ui.label(format!("{copies} magnets on {sheets} sheet{}, {:.0}% of the paper used", if sheets == 1 { "" } else { "s" }, util * 100.0));
+        ui.add(egui::Label::new(format!("{copies} magnets on {sheets} sheet{}, {:.0}% of the paper used", if sheets == 1 { "" } else { "s" }, util * 100.0)).wrap());
         if self.layout.capacity.0 > 0 {
-            widgets::dim_text(ui, format!("{} of the first size fit on one sheet{}", self.layout.capacity.0, if self.layout.capacity.1 { " (turned)" } else { "" }));
+            ui.add(egui::Label::new(RichText::new(format!("{} of the first size fit on one sheet{}", self.layout.capacity.0, if self.layout.capacity.1 { " (turned)" } else { "" })).color(theme::text_dim()).size(11.0)).wrap());
         }
         for u in self.layout.too_big.clone() {
             if let Some(i) = self.project.index(u) {
@@ -742,7 +743,7 @@ impl MagnetsUi {
             };
             ui.colored_label(Color32::from_rgb(220, 150, 20), t);
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button("Auto Layout").on_hover_text("Lay everything out again, forgetting hand placements").clicked() {
                 self.layout.layout = Default::default();
                 self.layout.sig = 0;
@@ -755,7 +756,7 @@ impl MagnetsUi {
                 self.move_sel_sheet(1);
             }
         });
-        widgets::dim_text(ui, "Drag a magnet on the preview to place it by hand.");
+        ui.add(egui::Label::new(RichText::new("Drag a magnet on the preview to place it by hand.").color(theme::text_dim()).size(11.0)).wrap());
         // Saved layout presets.
         ui.horizontal(|ui| {
             ui.menu_button("Presets ▾", |ui| {
@@ -828,7 +829,7 @@ impl MagnetsUi {
                     self.prefs.save(&self.data);
                 }
             }
-            widgets::dim_text(ui, format!("{}/{}/{}", base.display(), sanitize(&self.project.name), self.project.date));
+            ui.add(egui::Label::new(RichText::new(format!("{}/{}/{}", base.display(), sanitize(&self.project.name), self.project.date)).color(theme::text_dim()).size(11.0)).truncate());
         });
         let busy = self.layout.job.is_some();
         if ui.add_enabled(!busy && !self.project.magnets.is_empty(), egui::Button::new(RichText::new("Export").color(Color32::WHITE)).fill(theme::ACCENT)).clicked() {
@@ -838,7 +839,7 @@ impl MagnetsUi {
             widgets::dim_text(ui, "Recent exports");
             for e in self.prefs.exports.clone().iter().take(4) {
                 ui.horizontal(|ui| {
-                    widgets::dim_text(ui, format!("{} {}", e.when, e.what));
+                    ui.add(egui::Label::new(RichText::new(format!("{} {}", e.when, e.what)).color(theme::text_dim()).size(11.0)).truncate());
                     if ui.small_button("Open").clicked() {
                         let _ = std::process::Command::new("explorer").arg(&e.folder).spawn();
                     }
@@ -897,7 +898,7 @@ impl MagnetsUi {
             for h in hist.iter().take(5) {
                 ui.horizontal(|ui| {
                     let sheets = if h.sheets.is_empty() { "all sheets".to_string() } else { format!("{} sheets", h.sheets.len()) };
-                    widgets::dim_text(ui, format!("{} {} ×{}{}", h.when, sheets, h.copies, if h.ok { "" } else { " (failed)" }));
+                    ui.add(egui::Label::new(RichText::new(format!("{} {} ×{}{}", h.when, sheets, h.copies, if h.ok { "" } else { " (failed)" })).color(theme::text_dim()).size(11.0)).truncate());
                     if ui.add_enabled(!busy, egui::Button::new("Reprint").small()).clicked() {
                         self.prefs.printer = h.printer.clone();
                         let uids: Vec<u64> = self.project.magnets.iter().map(|m| m.uid).collect();
@@ -938,8 +939,9 @@ impl MagnetsUi {
         let paper = o.paper.oriented();
         let k = if self.layout.zoom > 0.0 { self.layout.zoom } else { ((area.width() - 24.0) / paper.w).min((area.height() - 24.0) / paper.h).max(0.2) };
         let size = vec2(paper.w * k, paper.h * k);
-        egui::ScrollArea::both().id_salt("sheet_scroll").auto_shrink([false, false]).show(ui, |ui| {
-            let (outer, _) = ui.allocate_exact_size(size.max(area.size() - vec2(8.0, 8.0)), Sense::hover());
+        let scroll = if self.layout.zoom > 0.0 { egui::scroll_area::ScrollBarVisibility::AlwaysVisible } else { egui::scroll_area::ScrollBarVisibility::AlwaysHidden };
+        egui::ScrollArea::both().id_salt("sheet_scroll").scroll_bar_visibility(scroll).auto_shrink([false, false]).show(ui, |ui| {
+            let (outer, _) = ui.allocate_exact_size(size.max(area.size() - vec2(24.0, 40.0)), Sense::hover());
             let page = Rect::from_center_size(outer.center(), size);
             let p = ui.painter();
             p.rect_filled(page.translate(vec2(2.0, 3.0)), 2.0, Color32::from_black_alpha(70));

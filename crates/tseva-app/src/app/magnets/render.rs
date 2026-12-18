@@ -546,7 +546,7 @@ mod tests {
             Layer::new("Photo", Kind::Photo { radius: 0.0 }, 5.0, 5.0, 40.0, 40.0),
         ];
         let s = spec(frame);
-        let (w, h) = s.canvas_px(100.0);
+        let (w, h) = (crate::app::magnets::project::mm_px(54.0, 100.0), crate::app::magnets::project::mm_px(74.0, 100.0));
         let img = render(&s, Some(&photo), w, h, Quality::Fast);
         let mid = img.get_pixel(w / 2, h * 3 / 10);
         assert_eq!([mid[0], mid[1], mid[2]], [200, 0, 0]);

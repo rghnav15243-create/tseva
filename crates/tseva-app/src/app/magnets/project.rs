@@ -269,7 +269,7 @@ impl FrameLib {
         let design = (50.0, 70.0);
         let photo = |x: f32, y: f32, w: f32, h: f32, r: f32| Layer::new("Photo", Kind::Photo { radius: r }, x, y, w, h);
         let text = |s: &str, size: f32, color: [u8; 3], y: f32, h: f32| {
-            Layer::new("Caption", Kind::Text { text: s.into(), size, color, align: 1, bold: false }, 3.0, y, 44.0, h)
+            Layer::new(&s.replace(['{', '}'], ""), Kind::Text { text: s.into(), size, color, align: 1, bold: false }, 3.0, y, 44.0, h)
         };
         lib.add(Frame {
             id: 0,

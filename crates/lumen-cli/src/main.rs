@@ -39,7 +39,11 @@ fn main() -> ExitCode {
         lumen_develop::set_denoise_model(move || lumen_ai::load_denoise_weights(&m).map_err(|e| eprintln!("{e}")).ok());
     }
     lumen_develop::set_ai_denoise_dir(std::env::var_os("LUMEN_AI_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("lumen-denoise")));
+    if let Some(dir) = lumen_ai::find_models(None) {
+        register_ai(&dir);
+    }
     let result = match args.first().map(String::as_str) {
+        Some("aitry") if args.len() >= 3 => ai_try(Path::new(&args[1]), Path::new(&args[2]), args.get(3).map(|s| s.as_str()).unwrap_or("")),
         Some("renderbench") if args.len() == 2 => render_bench(Path::new(&args[1])),
         Some("info") if args.len() == 2 => info(Path::new(&args[1])),
         Some("preview") if args.len() == 3 => preview(Path::new(&args[1]), Path::new(&args[2])),
@@ -704,5 +708,79 @@ fn render_bench(raw: &Path) -> Result<()> {
         t.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!("{name:>24}: {:6.1} ms", t[3]);
     }
+    Ok(())
+}
+
+/// Depth, Landscape, Objects and Generative Remove models for the editing engine.
+fn register_ai(dir: &Path) {
+    if let Some(m) = lumen_ai::DepthModel::new(dir) {
+        lumen_develop::set_depth_model(Box::new(move |rgb, w, h| m.run_rgb(rgb, w, h)));
+    }
+    if let Some(m) = lumen_ai::Landscape::new(dir) {
+        lumen_develop::set_landscape_model(Box::new(move |rgb, w, h| m.run_rgb(rgb, w, h)));
+    }
+    let seg = lumen_ai::Segmenter::new(dir);
+    lumen_develop::set_object_segmenter(Box::new(move |rgb, w, h, b| seg.object(rgb, w, h, b)));
+    if let Some(m) = lumen_ai::Inpainter::new(dir) {
+        lumen_develop::set_inpainter(Box::new(move |rgb, hole| m.run(rgb, hole)));
+    }
+}
+
+/// Tries the AI editing tools on one photo and writes PNGs into `out`: the depth map, Lens
+/// Blur, each Landscape mask, an Objects mask (box in the middle), a Generative Remove fill
+/// (middle) and the dust spots found. `extra`: more settings (text format) for the blur.
+fn ai_try(raw: &Path, out: &Path, extra: &str) -> Result<()> {
+    use lumen_develop::{Mask, MaskKind, Params};
+    std::fs::create_dir_all(out)?;
+    let img = lumen_develop::load(raw, 1600)?;
+    let save = |name: &str, p: &Params| -> Result<()> {
+        let (w, h) = lumen_develop::output_size(&img, p);
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        let t = Instant::now();
+        lumen_develop::render(&img, p, &mut px);
+        println!("{name}: render {:.0} ms", t.elapsed().as_secs_f64() * 1000.0);
+        image::save_buffer(out.join(format!("{name}.png")), &px, w, h, image::ColorType::Rgba8)?;
+        Ok(())
+    };
+    let t = Instant::now();
+    println!("depth ready: {} in {:?}", img.prepare_depth(), t.elapsed());
+    println!("auto focus: {:?}", lumen_develop::auto_focus_range(&img));
+    lumen_develop::set_depth_view(true);
+    save("depth", &Params::default())?;
+    lumen_develop::set_depth_view(false);
+    let mut p = Params::from_text(extra);
+    if p.look.get("lb.amount") == 0.0 {
+        *p.look.get_mut("lb.amount").unwrap() = 70.0;
+    }
+    save("lensblur", &p)?;
+    save("lensblur-again", &p)?;
+    let t = Instant::now();
+    for k in lumen_develop::LANDSCAPE_FIRST..lumen_develop::AI_KINDS.len() as u8 {
+        img.prepare_ai_mask(k);
+        let mut m = Mask::new(MaskKind::Ai { what: k, exclude: Vec::new() });
+        m.adj.exposure = 0.01;
+        let p = Params { masks: vec![m], ..Default::default() };
+        lumen_develop::set_mask_overlay(Some((0, [1.0, 0.2, 0.2])));
+        save(&format!("landscape-{}", lumen_develop::AI_KINDS[k as usize].replace(' ', "_")), &p)?;
+        lumen_develop::set_mask_overlay(None);
+    }
+    println!("landscape total {:?}", t.elapsed());
+    let t = Instant::now();
+    let (a, b) = ([0.35, 0.3], [0.65, 0.85]);
+    img.prepare_object(a, b);
+    println!("object in {:?}", t.elapsed());
+    let mut m = Mask::new(MaskKind::Object { a, b });
+    m.adj.exposure = 0.01;
+    lumen_develop::set_mask_overlay(Some((0, [1.0, 0.2, 0.2])));
+    save("object", &Params { masks: vec![m], ..Default::default() })?;
+    lumen_develop::set_mask_overlay(None);
+    let fill = lumen_develop::Fill { dabs: (0..12).map(|i| lumen_develop::Dab { x: 0.45 + i as f32 * 0.01, y: 0.5, r: 0.02, flow: 1.0, density: 1.0, erase: false, auto: false }).collect() };
+    let t = Instant::now();
+    println!("fill made: {} in {:?}", img.prepare_fill(&fill), t.elapsed());
+    save("fill-before", &Params::default())?;
+    save("fill", &Params { fills: vec![fill], ..Default::default() })?;
+    let t = Instant::now();
+    let dust = lumen_develop::find_dust(&img);
+    println!("dust: {} spots in {:?}: {:?}", dust.len(), t.elapsed(), &dust[..dust.len().min(5)]);
     Ok(())
 }

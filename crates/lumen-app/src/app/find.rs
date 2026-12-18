@@ -195,6 +195,8 @@ pub(super) struct FindState {
     // ---- Duplicates
     pub dup: Option<super::duplicates::DupDialog>,
     pub thumbs: Thumbs,
+    /// Screenshot test: the search or finding was started.
+    shot_started: bool,
 }
 
 impl FindState {
@@ -215,6 +217,7 @@ impl FindState {
             people: super::people::PeopleState::new(data_dir),
             dup: None,
             thumbs: Thumbs::default(),
+            shot_started: false,
         }
     }
 
@@ -320,8 +323,9 @@ impl LumenApp {
         if self.find.clip_job.is_some() {
             return;
         }
+        let scope = self.search_scope();
         let have = self.find.clip.get_or_insert_with(|| self.catalog.clip_embeddings().unwrap_or_default());
-        let todo: Vec<(i64, Source)> = self.search_scope().into_iter().filter(|(id, s)| have.get(id).is_none_or(|(m, _)| *m != s.mtime)).collect();
+        let todo: Vec<(i64, Source)> = scope.into_iter().filter(|(id, s)| have.get(id).is_none_or(|(m, _)| *m != s.mtime)).collect();
         if todo.is_empty() {
             return;
         }
@@ -425,7 +429,6 @@ impl LumenApp {
         }
         self.grid_scroll = 0.0;
         self.status = format!("{label}: {n} photo{}, best match first (Esc goes back)", plural(n));
-        let _ = ctx_noop();
     }
 
     /// The Visual Search bar under the header.
@@ -521,7 +524,11 @@ impl LumenApp {
         if !matches!(mode, "people" | "people-named" | "duplicates" | "vsearch" | "similar") {
             return None;
         }
-        if frame == 5 && self.import.is_none() && self.selected.is_some() {
+        if !self.find.shot_started {
+            if frame < 5 || self.import.is_some() || self.selected.is_none() {
+                return Some(false);
+            }
+            self.find.shot_started = true;
             match mode {
                 "people" | "people-named" => self.run_find_action(ctx, FindAction::FindFaces(false)),
                 "duplicates" => {
@@ -545,9 +552,6 @@ impl LumenApp {
             }
             return Some(false);
         }
-        if frame <= 5 {
-            return Some(false);
-        }
         Some(match mode {
             "people" | "people-named" => {
                 if self.find.people.busy() {
@@ -569,13 +573,11 @@ impl LumenApp {
     }
 }
 
-fn ctx_noop() {}
-
 /// Draws a thumbnail texture fitted into `r` (letterboxed), or a placeholder.
 pub(super) fn paint_thumb(p: &egui::Painter, r: egui::Rect, tex: Option<&TextureHandle>) {
     p.rect_filled(r, 4.0, theme::ui(Color32::from_rgb(40, 40, 42)));
     if let Some(t) = tex {
-        let fit = super::fit(t.size_vec2(), r.shrink(2.0));
+        let fit = super::fit(t.resolution_vec2(), r.shrink(2.0));
         p.image(t.id(), fit, super::UV, Color32::WHITE);
     }
 }

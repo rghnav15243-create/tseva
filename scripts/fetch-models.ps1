@@ -10,6 +10,11 @@
 #   face_blendshapes.onnx                  1.9 MB  Apache-2.0  Google MediaPipe (ONNX by PINTO model zoo)  blink + smile scores
 #   person_segmentation_pphumanseg.onnx    6.0 MB  Apache-2.0  OpenCV model zoo   Person mask (PP-HumanSeg)
 #   subject_u2netp.onnx                    4.4 MB  Apache-2.0  U-2-Net (ONNX by rembg, MD5 from its code)  Subject mask
+#   face_recognition_sface_2021dec.onnx     37 MB  Apache-2.0  OpenCV model zoo   face descriptions (People view)
+#   clip_vit_b32_vision.onnx               335 MB  MIT         OpenAI CLIP ViT-B/32 (ONNX by Xenova, HF)  Visual Search, photos
+#   clip_vit_b32_text.onnx                 242 MB  MIT         OpenAI CLIP ViT-B/32 (ONNX by Xenova, HF)  Visual Search, text
+#   clip_merges.txt                        0.5 MB  MIT         CLIP tokenizer merges (openai/clip-vit-base-patch32)
+#   SHA-256 of the SFace and CLIP files are the git-LFS ids published by their repositories.
 
 $ErrorActionPreference = 'Stop'
 $dir = Join-Path $PSScriptRoot '..\models'
@@ -21,6 +26,10 @@ $models = @(
     @{ name = 'facial_expression_mobilefacenet.onnx'; url = "$zoo/facial_expression_recognition/facial_expression_recognition_mobilefacenet_2022july.onnx"; algo = 'SHA256'; hash = '4f61307602fc089ce20488a31d4e4614e3c9753a7d6c41578c854858b183e1a9' },
     @{ name = 'person_segmentation_pphumanseg.onnx'; url = "$zoo/human_segmentation_pphumanseg/human_segmentation_pphumanseg_2023mar.onnx"; algo = 'SHA256'; hash = '552d8a984054e59b5d773d24b9b12022b22046ceb2bbc4c9aaeaceb36a9ddf24' },
     @{ name = 'subject_u2netp.onnx'; url = 'https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx'; algo = 'MD5'; hash = '8e83ca70e441ab06c318d82300c84806' },
+    @{ name = 'face_recognition_sface_2021dec.onnx'; url = "$zoo/face_recognition_sface/face_recognition_sface_2021dec.onnx"; algo = 'SHA256'; hash = '0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79' },
+    @{ name = 'clip_vit_b32_vision.onnx'; url = 'https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/main/onnx/vision_model.onnx'; algo = 'SHA256'; hash = 'fd6e1402a588279d1723c7534d4bcba5bc0b14b47dfab0e46f8c47b8270d7d40' },
+    @{ name = 'clip_vit_b32_text.onnx'; url = 'https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/main/onnx/text_model.onnx'; algo = 'SHA256'; hash = '3f6571f5bad13a97c469c1622e1cfc4d9aef78b79fdbfcff804ca357bfada8cc' },
+    @{ name = 'clip_merges.txt'; url = 'https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/main/merges.txt'; algo = 'SHA256'; hash = '9fd691f7c8039210e0fced15865466c65820d09b63988b0174bfe25de299051a' },
     @{ name = 'open_closed_eye.onnx'; url = 'https://storage.openvinotoolkit.org/repositories/open_model_zoo/public/2022.1/open-closed-eye-0001/open_closed_eye.onnx'; algo = 'SHA384'; hash = '2615bce53b55620c629db21b043057600ccc53466f053c0a8277c43577c2db21e48f330cf9b15213016d17cddb8cba27' }
 )
 foreach ($m in $models) {

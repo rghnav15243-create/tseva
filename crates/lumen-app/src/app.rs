@@ -32,6 +32,9 @@ mod lens_defaults;
 mod library;
 mod organize;
 mod folders;
+mod find;
+mod people;
+mod duplicates;
 
 /// GPU memory guard: ~384x256 RGBA thumbnails, about 400 KB each.
 const MAX_THUMB_TEXTURES: usize = 1200;
@@ -159,6 +162,8 @@ enum Action {
     Reveal,
     /// Folders panel, keyword sets, capture time, auto-stack by similarity (organize.rs).
     Lib(organize::LibAction),
+    /// Visual Search, People, Find Duplicates (find.rs).
+    Find(find::FindAction),
 }
 
 struct ImportJob {
@@ -285,6 +290,8 @@ pub struct LumenApp {
     /// The photo the filmstrip last scrolled to.
     film_centered: Option<i64>,
     film_offset: f32,
+    /// Visual Search, faces and people, duplicates.
+    find: find::FindState,
 }
 
 fn source(r: &ImageRecord) -> Source {
@@ -476,6 +483,7 @@ impl LumenApp {
             status_at: None,
             film_centered: None,
             film_offset: 0.0,
+            find: find::FindState::new(&data_dir),
         };
         if let Some(f) = start_folder.or(last).filter(|f| f.is_dir()) {
             app.open_folder(&cc.egui_ctx, f);
@@ -686,9 +694,11 @@ impl LumenApp {
         } else {
             false
         };
+        let frame_now = self.shot.as_ref().map_or(0, |s| s.1);
+        let find_ready = self.find_screenshot(ctx, &mode, frame_now);
         let Some((path, frames, requested)) = &mut self.shot else { return };
         if *frames == 5 && self.selected.is_some() && mode != "" {
-            if mode == "cull" {
+            if mode == "cull" || find_ready.is_some() {
             } else {
                 self.view = View::Loupe;
             }
@@ -710,8 +720,8 @@ impl LumenApp {
                 View::Import => self.importer.as_ref().is_some_and(|i| !i.busy() && !i.files.is_empty()) && *frames > 120,
             };
         let culling = mode == "cull" && (self.analyzer.is_some() || !self.best_only);
-        let limit = if mode == "cull" { 60_000 } else { 600 };
-        let loaded = loaded || develop_ready;
+        let limit = if mode == "cull" || find_ready.is_some() { 60_000 } else { 600 };
+        let loaded = (loaded && find_ready.is_none()) || develop_ready || find_ready == Some(true);
         // "view-menu" / "develop-menu": right-click the middle of the window once loaded.
         let wants_menu = mode.ends_with("-menu");
         if wants_menu && loaded && self.test_click == 0 {
@@ -748,6 +758,8 @@ impl LumenApp {
         )));
         self.folder = Some(folder.clone());
         self.shown = None;
+        self.find.people.source = None;
+        self.find.ranked = None;
         self.smart_filter = None;
         self.thumbs.clear();
         self.failed.clear();
@@ -811,6 +823,7 @@ impl LumenApp {
                 }
                 self.lib.reload_folders(&self.catalog);
                 self.reload_records();
+                self.faces_after_import(r.added);
                 if let Some(folder) = &self.folder {
                     self.analyses = self.catalog.analyses_in_folder(folder, self.ai_available).unwrap_or_default();
                 }
@@ -919,6 +932,7 @@ impl LumenApp {
                 if modifiers.command {
                     match key {
                         Key::K => out.push(Action::Keywords),
+                        Key::F => out.push(Action::Find(find::FindAction::VisualSearch)),
                         Key::G if modifiers.shift => out.push(Action::Unstack),
                         Key::G => out.push(Action::Stack),
                         Key::D => out.push(Action::DeselectAll),
@@ -993,6 +1007,7 @@ impl LumenApp {
                     Key::A => Action::AcceptSuggestion,
                     Key::Space => Action::ToggleView,
                     Key::Z => Action::Zoom(ZoomRequest::Toggle),
+                    Key::O => Action::Find(find::FindAction::People),
                     _ => continue,
                 };
                 out.push(a);
@@ -1028,6 +1043,9 @@ impl LumenApp {
 
     fn apply(&mut self, ctx: &egui::Context, a: Action) {
         match a {
+            Action::Find(f) => self.run_find_action(ctx, f),
+            // Esc in the grid ends a search or a person's photos.
+            Action::Grid if self.view == View::Grid && !self.find.people.open && (self.find.ranked.is_some() || self.find.bar || self.find.people.source.is_some()) => self.end_search(),
             Action::Next(inner) => {
                 let was = self.auto_advance;
                 self.auto_advance = true;
@@ -1696,6 +1714,7 @@ impl eframe::App for LumenApp {
         self.poll_export();
         self.poll_edited_thumbs();
         self.poll_fingerprints();
+        self.poll_find(ctx);
         self.recompute_groups();
         self.autosave(ctx);
         for a in Self::collect_actions(ctx) {
@@ -1715,6 +1734,11 @@ impl eframe::App for LumenApp {
             egui::Panel::top("filterbar")
                 .frame(egui::Frame::new().fill(theme::ui(Color32::from_rgb(34, 34, 36))).inner_margin(egui::Margin::symmetric(10, 5)))
                 .show(root, |ui| self.filter_bar(ui));
+        }
+        if matches!(self.view, View::Grid | View::Loupe) && !self.find.people.open && (self.find.bar || self.find.people.source.is_some()) {
+            egui::Panel::top("findbar")
+                .frame(egui::Frame::new().fill(theme::ui(Color32::from_rgb(34, 34, 36))).inner_margin(egui::Margin::symmetric(10, 5)))
+                .show(root, |ui| if self.find.bar { self.search_bar(ctx, ui) } else { self.person_bar(ui) });
         }
         if self.view == View::Import {
             egui::Panel::right("import")
@@ -1762,7 +1786,9 @@ impl eframe::App for LumenApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::bg()).inner_margin(8.0))
             .show(root, |ui| {
-                if self.visible.is_empty() {
+                if self.find.people.open && self.view == View::Grid {
+                    self.people_view(ctx, ui);
+                } else if self.visible.is_empty() {
                     self.empty_state(ctx, ui);
                 } else if self.view == View::Grid {
                     self.grid(ui);
@@ -1781,9 +1807,10 @@ impl eframe::App for LumenApp {
         self.prompt_ui(ctx);
         self.keyword_dialog_ui(ctx);
         self.organize_dialogs_ui(ctx);
+        self.duplicates_dialog_ui(ctx);
         self.screenshot_hook(ctx);
         // Keep polling while background work is running.
-        if self.import.is_some() || self.analyzer.is_some() || self.export.is_some() || self.fingerprinting() || self.dev.as_ref().is_some_and(|d| d.is_loading()) {
+        if self.import.is_some() || self.analyzer.is_some() || self.export.is_some() || self.fingerprinting() || self.find.busy() || self.dev.as_ref().is_some_and(|d| d.is_loading()) {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }

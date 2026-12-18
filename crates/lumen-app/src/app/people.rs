@@ -116,7 +116,7 @@ impl PeopleState {
                 .filter(|(p, _)| !rejects.contains(&(f.id, *p)))
                 .map(|(p, c)| (lumen_ai::recognize::cosine(c, &f.embedding), *p))
                 .max_by(|a, b| a.0.total_cmp(&b.0));
-            if let Some((s, p)) = best.filter(|b| b.0 >= SUGGEST_MIN) {
+            if let Some((_, p)) = best.filter(|b| b.0 >= SUGGEST_MIN) {
                 pairs.push((f.id, p));
             }
         }

@@ -541,6 +541,12 @@ impl LumenApp {
         let user = Matcher::new(&self.filter);
         let smart = self.smart_filter.as_ref().map(Matcher::new);
         let pass: Vec<usize> = (0..self.records.len()).filter(|&i| self.passes_with(i, &user, smart.as_ref())).collect();
+        // Visual Search results: only the matches, best first (virtual copies with their master).
+        if let Some(rank) = self.find.rank_of() {
+            let mut v: Vec<usize> = pass.into_iter().filter(|&i| rank.contains_key(&self.records[i].id.abs())).collect();
+            v.sort_by_key(|&i| (rank[&self.records[i].id.abs()], self.records[i].id < 0));
+            return v;
+        }
         if self.lib.stack_of.is_empty() {
             return pass;
         }
@@ -583,6 +589,8 @@ impl LumenApp {
         }
         self.shown = id;
         self.smart_filter = None;
+        self.find.people.source = None;
+        self.find.ranked = None;
         self.also.clear();
         self.selected = None;
         self.best_only = false;
@@ -602,6 +610,9 @@ impl LumenApp {
 
     /// The name of what's shown: the collection's, else the folder's.
     pub(super) fn shown_name(&self) -> Option<String> {
+        if let Some((_, n, _)) = &self.find.people.source {
+            return Some(n.clone());
+        }
         if let Some(c) = self.shown.and_then(|i| self.lib.collection(i)) {
             return Some(c.name.clone());
         }
@@ -611,6 +622,10 @@ impl LumenApp {
 
     /// The records of the collection shown, or None when a folder is shown.
     pub(super) fn collection_records(&mut self) -> Option<Result<Vec<lumen_catalog::ImageRecord>, lumen_catalog::DbError>> {
+        if let Some(r) = self.person_records() {
+            self.smart_filter = None;
+            return Some(r);
+        }
         let c = self.lib.collection(self.shown?)?.clone();
         if c.kind == CollectionKind::Smart {
             self.smart_filter = Some(LibraryFilter::from_text(&c.filter));
@@ -1335,6 +1350,8 @@ impl LumenApp {
                     }
                 }
             });
+            ui.separator();
+            out.extend(self.find_menu(ui));
             ui.separator();
             widgets::dim_text(ui, "XMP sidecars");
             let mut item = |ui: &mut egui::Ui, on: bool, label: &str, key: &str, a: Action| {

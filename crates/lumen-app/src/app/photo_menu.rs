@@ -34,6 +34,7 @@ pub(super) enum PhotoCmd {
     ReadXmp,
     KeywordSlot(u8),
     CaptureTime,
+    FindSimilar,
 }
 
 /// Focus points: read in the background, kept per photo.
@@ -157,6 +158,7 @@ impl LumenApp {
         ui.separator();
         let focus = if self.focus.on { "Hide Focus Point" } else { "Show Focus Point" };
         item(ui, focus, "Shift+F", PhotoCmd::Focus);
+        item(ui, "Find Similar Photos", "", PhotoCmd::FindSimilar);
         item(ui, "Show in Explorer", "", PhotoCmd::Explorer);
         item(ui, &format!("Export{many}…"), "Ctrl+Shift+E", PhotoCmd::Export);
         ui.separator();
@@ -236,6 +238,7 @@ impl LumenApp {
             PhotoCmd::ReadXmp => self.read_xmp(),
             PhotoCmd::KeywordSlot(n) => self.run_lib_action(ctx, super::organize::LibAction::KeywordSlot(n)),
             PhotoCmd::CaptureTime => self.run_lib_action(ctx, super::organize::LibAction::CaptureTime),
+            PhotoCmd::FindSimilar => self.run_find_action(ctx, super::find::FindAction::Similar(id)),
         }
     }
 

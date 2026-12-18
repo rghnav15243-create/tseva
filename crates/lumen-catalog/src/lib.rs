@@ -12,6 +12,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 pub use rusqlite::Error as DbError;
 
 mod library;
+mod people;
+pub use people::{FaceRow, NewFace, Person};
 pub mod xmp;
 pub use library::{format_capture_time, parse_capture_time, Collection, CollectionKind, FolderInfo, Meta, MetaField, Stack};
 
@@ -143,7 +145,7 @@ pub struct Catalog {
 
 /// The catalog's layout version (PRAGMA user_version). Older catalogs are brought up to
 /// date when opened; nothing in them is lost.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS images (
@@ -380,6 +382,8 @@ impl Catalog {
                 conn.execute_batch(&format!("ALTER TABLE meta ADD COLUMN {col} TEXT NOT NULL DEFAULT ''"))?;
             }
         }
+        // Version 4: duplicates, faces and Visual Search (people.rs).
+        people::migrate_v4(&conn)?;
         // Version 1 and 2 catalogs got the newer tables from SCHEMA above.
         let v: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if v < SCHEMA_VERSION {
@@ -393,6 +397,7 @@ impl Catalog {
     pub fn open_in_memory() -> Result<Self, DbError> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
+        people::migrate_v4(&conn)?;
         let c = Self { conn, edit_gen: Default::default(), subfolders: Default::default() };
         c.subfolders.set(c.setting(SUBFOLDERS_KEY)?.as_deref() == Some("1"));
         Ok(c)
@@ -966,7 +971,8 @@ mod tests {
         assert!(c.folder_infos().unwrap()[0].favorite);
         assert!(c.fingerprints().unwrap().is_empty());
         let v: i64 = c.conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(v, 3);
+        assert_eq!(v, SCHEMA_VERSION);
+        assert!(c.faces().unwrap().is_empty() && c.people().unwrap().is_empty());
         drop(c);
         // Opening again is a no-op.
         let c = Catalog::open(&path).unwrap();

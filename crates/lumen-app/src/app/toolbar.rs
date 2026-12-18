@@ -45,6 +45,9 @@ impl LumenApp {
             if self.view != View::Develop && icon_button(ui, Icon::Folder, "Folders panel (F7)", self.lib.show_folders, None).clicked() {
                 actions.push(Action::Lib(super::organize::LibAction::FoldersPanel));
             }
+            if self.view != View::Develop {
+                actions.extend(self.find_header_buttons(ui));
+            }
             if let Some(name) = self.shown_name() {
                 let count = if self.visible.len() == self.records.len() {
                     format!("{} photos", self.records.len())

@@ -16,6 +16,10 @@ use tract_onnx::prelude::*;
 
 mod denoise_model;
 mod segment;
+pub mod recognize;
+pub mod clip;
+pub use recognize::{FaceRecognizer, FoundFace};
+pub use clip::{ClipImage, ClipText};
 pub use denoise_model::{load_denoise_weights, DENOISE_FILE};
 /// The ONNX runtime, for checks against reference models.
 pub mod tract {
@@ -310,6 +314,41 @@ fn similarity(src: &[[f32; 2]], dst: &[[f32; 2]]) -> (f32, f32, f32, f32) {
     (a, b, dx - (a * sx - b * sy), dy - (b * sx + a * sy))
 }
 
+/// YuNet face boxes and 5 points (after NMS), scores at least `min_score`.
+pub(crate) fn yunet_detect(yunet: &Plan, img: &RgbImage, min_score: f32) -> Result<Vec<(BBox, f32, [[f32; 2]; 5])>> {
+    const SIZE: u32 = 640;
+    let (input, s) = fit_square(img, SIZE);
+    let out = yunet.run(tvec!(bgr_tensor(&input, [0.0; 3], [1.0; 3]).into()))?;
+    // Outputs: cls ×3, obj ×3, bbox ×3, kps ×3 for strides 8, 16, 32.
+    let mut found = Vec::new();
+    for (i, stride) in [8usize, 16, 32].into_iter().enumerate() {
+        let cls = f32s(&out[i])?;
+        let obj = f32s(&out[i + 3])?;
+        let bbox = f32s(&out[i + 6])?;
+        let kps = f32s(&out[i + 9])?;
+        let cols = SIZE as usize / stride;
+        let st = stride as f32;
+        for idx in 0..cls.len() {
+            let score = (cls[idx].clamp(0.0, 1.0) * obj[idx].clamp(0.0, 1.0)).sqrt();
+            if score < min_score {
+                continue;
+            }
+            let (r, c) = ((idx / cols) as f32, (idx % cols) as f32);
+            let cx = (c + bbox[idx * 4]) * st;
+            let cy = (r + bbox[idx * 4 + 1]) * st;
+            let w = bbox[idx * 4 + 2].exp() * st;
+            let h = bbox[idx * 4 + 3].exp() * st;
+            let mut pts = [[0f32; 2]; 5];
+            for (n, p) in pts.iter_mut().enumerate() {
+                *p = [(kps[idx * 10 + 2 * n] + c) * st / s, (kps[idx * 10 + 2 * n + 1] + r) * st / s];
+            }
+            let b = BBox { x: cx - w / 2.0, y: cy - h / 2.0, w, h }.scaled(1.0 / s, 0.0, 0.0);
+            found.push((b, score, pts));
+        }
+    }
+    Ok(nms(found, 0.3))
+}
+
 impl Models {
     pub fn load(dir: &Path) -> Result<Self> {
         Ok(Self {
@@ -327,38 +366,9 @@ impl Models {
     /// Finds faces and judges eyes and smile for each. Works best with faces at least
     /// ~1/60 of the image's long edge.
     pub fn faces(&self, img: &RgbImage) -> Result<Vec<Face>> {
-        const SIZE: u32 = 640;
-        let (input, s) = fit_square(img, SIZE);
-        let out = self.yunet.run(tvec!(bgr_tensor(&input, [0.0; 3], [1.0; 3]).into()))?;
-        // Outputs: cls ×3, obj ×3, bbox ×3, kps ×3 for strides 8, 16, 32.
-        let mut found = Vec::new();
-        for (i, stride) in [8usize, 16, 32].into_iter().enumerate() {
-            let cls = f32s(&out[i])?;
-            let obj = f32s(&out[i + 3])?;
-            let bbox = f32s(&out[i + 6])?;
-            let kps = f32s(&out[i + 9])?;
-            let cols = SIZE as usize / stride;
-            let st = stride as f32;
-            for idx in 0..cls.len() {
-                let score = (cls[idx].clamp(0.0, 1.0) * obj[idx].clamp(0.0, 1.0)).sqrt();
-                if score < 0.6 {
-                    continue;
-                }
-                let (r, c) = ((idx / cols) as f32, (idx % cols) as f32);
-                let cx = (c + bbox[idx * 4]) * st;
-                let cy = (r + bbox[idx * 4 + 1]) * st;
-                let w = bbox[idx * 4 + 2].exp() * st;
-                let h = bbox[idx * 4 + 3].exp() * st;
-                let mut pts = [[0f32; 2]; 5];
-                for (n, p) in pts.iter_mut().enumerate() {
-                    *p = [(kps[idx * 10 + 2 * n] + c) * st / s, (kps[idx * 10 + 2 * n + 1] + r) * st / s];
-                }
-                let b = BBox { x: cx - w / 2.0, y: cy - h / 2.0, w, h }.scaled(1.0 / s, 0.0, 0.0);
-                found.push((b, score, pts));
-            }
-        }
+        let found = yunet_detect(&self.yunet, img, 0.6)?;
         let mut faces = Vec::new();
-        for (bbox, score, points) in nms(found, 0.3) {
+        for (bbox, score, points) in found {
             let fer = self.smile(img, &points)?;
             let mesh = self.mesh_scores(img, &bbox, &points)?;
             let (eyes_open, smile) = match mesh {

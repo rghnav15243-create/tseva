@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/lumen-raw", "crates/lumen-catalog", "crates/lumen-preview", "crates/lumen-cull",
-    "crates/lumen-ai", "crates/lumen-develop", "crates/lumen-cli", "crates/lumen-app", "crates/tseva-setup"]
+    "crates/lumen-ai", "crates/lumen-develop", "crates/lumen-cli", "crates/lumen-app", "crates/tseva-setup", "crates/lumen-merge"]
 
 [workspace.package]
 version = "0.1.0"

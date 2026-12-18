@@ -734,6 +734,19 @@ fn decode_with(path: &Path, half: impl FnOnce(&lumen_raw::RawInfo) -> bool) -> R
         lin.full_long = info.width.max(info.height);
         return Ok((lin, info, meta));
     }
+    if raw.is_linear() {
+        // A merged photo (Lumen's linear DNG): already linear, white-balanced floats with
+        // highlights above 1.0 kept; its look is learned from its preview, like a RAW's.
+        let (w, h, data) = raw.linear_rgb(half(&info)).expect("linear DNG")?;
+        let look = embedded_rgb(&mut raw).and_then(|j| CameraLook::from_jpeg(&data, &j)).unwrap_or_else(CameraLook::model);
+        let mut lin = Linear::new(w, h, data, look);
+        lin.source = Some(path.to_path_buf());
+        let (c, d) = (info.camera_wb, info.daylight_wb);
+        if c[0] > 0.0 && c[2] > 0.0 && d[0] > 0.0 && d[2] > 0.0 {
+            lin.wb_delta = Some(((c[0] / c[2]) / (d[0] / d[2])).log2());
+        }
+        return Ok((lin, info, meta));
+    }
     let jpeg = embedded_rgb(&mut raw);
     let half = half(&info);
     let img = raw.develop(&lumen_raw::DevelopOptions {

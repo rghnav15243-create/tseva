@@ -113,6 +113,7 @@ impl LumenApp {
                 if self.view != View::Develop {
                     widgets::vline(ui);
                     actions.extend(self.library_menu(ui));
+                    actions.extend(self.merge_menu(ui));
                 }
             } else if ui.button("Add a Folder…").on_hover_text("Ctrl+O").clicked() {
                 actions.push(Action::OpenFolder);

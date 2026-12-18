@@ -2267,6 +2267,7 @@ dependencies = [
  "lumen-catalog",
  "lumen-cull",
  "lumen-develop",
+ "lumen-merge",
  "lumen-preview",
  "lumen-raw",
  "raw-window-handle",
@@ -2292,6 +2293,7 @@ dependencies = [
  "lumen-catalog",
  "lumen-cull",
  "lumen-develop",
+ "lumen-merge",
  "lumen-preview",
  "lumen-raw",
  "png 0.17.16",
@@ -2328,6 +2330,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lumen-merge"
+version = "0.1.0"
+dependencies = [
+ "jpeg-encoder",
+ "lumen-develop",
+ "lumen-raw",
+ "rayon",
+]
+
+[[package]]
 name = "lumen-preview"
 version = "0.1.0"
 dependencies = [
@@ -2340,8 +2352,11 @@ name = "lumen-raw"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "flate2",
+ "half",
  "image",
  "kamadak-exif",
+ "rayon",
  "windows",
  "windows-core",
 ]

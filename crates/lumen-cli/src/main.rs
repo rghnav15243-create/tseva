@@ -8,6 +8,8 @@ use std::time::Instant;
 
 use lumen_raw::{is_photo_extension, DevelopOptions, Preview, RawFile};
 
+mod merge;
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const USAGE: &str = "\
@@ -49,6 +51,7 @@ fn main() -> ExitCode {
     }
     let result = match args.first().map(String::as_str) {
         Some("aitry") if args.len() >= 3 => ai_try(Path::new(&args[1]), Path::new(&args[2]), args.get(3).map(|s| s.as_str()).unwrap_or("")),
+        Some("merge") => merge::run(&args[1..]),
         Some("renderbench") if args.len() == 2 => render_bench(Path::new(&args[1])),
         Some("info") if args.len() == 2 => info(Path::new(&args[1])),
         Some("cameras") => cameras(args.get(1).is_some_and(|a| a == "--list")),

@@ -19,6 +19,7 @@ tseva-ai = { path = "../tseva-ai" }
 tseva-develop = { path = "../tseva-develop" }
 tseva-raw = { path = "../tseva-raw" }
 tseva-merge = { path = "../tseva-merge" }
+tseva-print = { path = "../tseva-print" }
 eframe = { version = "0.38", features = ["wgpu"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 rfd = "0.18"

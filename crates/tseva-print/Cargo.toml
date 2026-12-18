@@ -1,0 +1,10 @@
+[package]
+name = "tseva-print"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Sheet layout (imposition), print-sheet rendering, PDF export and Windows printing for TSEVA magnets"
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tiff"] }
+rayon = "1"

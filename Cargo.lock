@@ -4474,6 +4474,7 @@ dependencies = [
  "tseva-develop",
  "tseva-merge",
  "tseva-preview",
+ "tseva-print",
  "tseva-raw",
 ]
 
@@ -4548,6 +4549,14 @@ version = "1.0.0"
 dependencies = [
  "image",
  "tseva-raw",
+]
+
+[[package]]
+name = "tseva-print"
+version = "1.0.0"
+dependencies = [
+ "image",
+ "rayon",
 ]
 
 [[package]]

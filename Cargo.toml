@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/tseva-raw", "crates/tseva-catalog", "crates/tseva-preview", "crates/tseva-cull",
-    "crates/tseva-ai", "crates/tseva-develop", "crates/tseva-cli", "crates/tseva-app", "crates/tseva-setup", "crates/tseva-merge"]
+    "crates/tseva-ai", "crates/tseva-develop", "crates/tseva-cli", "crates/tseva-app", "crates/tseva-setup", "crates/tseva-merge", "crates/tseva-print"]
 
 [workspace.package]
 version = "1.0.0"

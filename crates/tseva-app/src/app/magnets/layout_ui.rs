@@ -530,9 +530,12 @@ impl MagnetsUi {
         self.ensure_layout();
         egui::Panel::right("magnets_print_panel")
             .resizable(false)
-            .exact_size(330.0)
+            .exact_size(380.0)
             .frame(egui::Frame::new().fill(theme::panel()).inner_margin(egui::Margin { left: 14, right: 12, top: 8, bottom: 4 }))
-            .show(root, |ui| egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.print_panel(ui)));
+            .show(root, |ui| egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                ui.set_max_width(ui.available_width());
+                self.print_panel(ui)
+            }));
         egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::bg()).inner_margin(8.0)).show(root, |ui| self.sheet_view(ctx, ui));
         self.print_dialogs(ctx);
         if !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::P) && !i.modifiers.command) {

@@ -471,6 +471,7 @@ impl LumenApp {
                 all.insert(0, self.catalog_path.clone());
             }
             self.appearance_menu(ui);
+            self.about_menu(ui);
             ui.separator();
             widgets::dim_text(ui, "Your Catalogs");
             for p in all {

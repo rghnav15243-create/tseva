@@ -261,7 +261,7 @@ impl LumenApp {
         let label = format!("{} / {}", fmt_time(shown), fmt_time(duration));
         cui.add_sized(vec2(92.0, 20.0), egui::Label::new(egui::RichText::new(label).color(Color32::from_gray(225)).monospace()));
         // Scrubber.
-        let width = (cui.available_width() - 150.0).max(60.0);
+        let width = (cui.available_width() - 140.0).max(60.0);
         let (rect, sresp) = cui.allocate_exact_size(vec2(width, 24.0), Sense::click_and_drag());
         let sp = cui.painter_at(rect.expand(8.0));
         let track = Rect::from_center_size(rect.center(), vec2(rect.width(), 4.0));
@@ -305,7 +305,8 @@ impl LumenApp {
             cmds.push(VideoCmd::Mute);
         }
         let mut vv = vol;
-        let vs = cui.add_sized(vec2(90.0, 20.0), egui::Slider::new(&mut vv, 0.0..=1.0).show_value(false)).on_hover_text("Volume");
+        cui.spacing_mut().slider_width = 80.0;
+        let vs = cui.add(egui::Slider::new(&mut vv, 0.0..=1.0).show_value(false)).on_hover_text("Volume");
         if vs.changed() {
             set_sound(&ctx, (vv, false));
             v.player.send(Cmd::Volume(vv));
@@ -348,5 +349,22 @@ mod tests {
         assert_eq!(fmt_time(0.0), "0:00");
         assert_eq!(fmt_time(75.4), "1:15");
         assert_eq!(fmt_time(3723.0), "1:02:03");
+    }
+}
+
+/// Number of camera models LibRaw can decode (read once).
+pub fn camera_count() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| lumen_raw::supported_cameras().len())
+}
+
+impl LumenApp {
+    /// "About Lumen" submenu in the catalog menu: version and camera support.
+    pub(crate) fn about_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("About Lumen", |ui| {
+            ui.label(egui::RichText::new(format!("Lumen {}", env!("CARGO_PKG_VERSION"))).color(theme::text()));
+            ui.label(egui::RichText::new(format!("Supports {} cameras", camera_count())).color(theme::text_dim()));
+            ui.label(egui::RichText::new("JPEG, PNG, TIFF, HEIC, DNG and video (MP4, MOV, AVI, MTS, MKV)").color(theme::text_dim()));
+        });
     }
 }

@@ -8,3 +8,6 @@ description = "Sheet layout (imposition), print-sheet rendering, PDF export and 
 [dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tiff"] }
 rayon = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Printing", "Win32_Storage_Xps"] }

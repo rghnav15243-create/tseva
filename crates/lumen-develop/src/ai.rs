@@ -366,6 +366,12 @@ pub(crate) fn read_maps(path: &std::path::Path) -> Option<(Grid, Vec<Grid>)> {
 /// The Landscape kinds: one model run finds them all; each is refined and saved, and the one
 /// asked for returned.
 fn make_landscape(img: &Linear, kind: u8) -> Option<Grid> {
+    // One run at a time; a run that finished while this one waited has saved this kind.
+    static RUN: Mutex<()> = Mutex::new(());
+    let _one = RUN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((g, _)) = crate::ai_mask_path(img, kind).and_then(|p| read_maps(&p)) {
+        return Some(g);
+    }
     let (rgb, w, h) = display(img, 768);
     let maps = LANDSCAPE.get()?(&rgb, w as u32, h as u32)?;
     let mut mine = None;
@@ -377,11 +383,10 @@ fn make_landscape(img: &Linear, kind: u8) -> Option<Grid> {
             mine = Some(g);
             continue;
         }
+        // Saved only: the other kinds load from disk when asked for (setting their cells here
+        // could wait on a thread that is making one of them).
         if let Some(p) = crate::ai_mask_path(img, k as u8) {
             write_maps(&p, &g, &[]);
-        }
-        if let Some(cell) = img.ai.get(k) {
-            let _ = cell.set(Some(g));
         }
     }
     mine

@@ -531,7 +531,10 @@ impl LumenApp {
                 self.enter_develop();
             }
             let ready = self.dev_auto_when_ready();
-            if mode.starts_with("develop-masks") && ready {
+            let ai_shot = if ready { self.dev.as_mut().and_then(|d| lens_blur::shot_mode(d, ctx, &mode)) } else { None };
+            if let Some(r) = ai_shot {
+                r
+            } else if mode.starts_with("develop-masks") && ready {
                 let d = self.dev.as_mut().unwrap();
                 if d.params.masks.is_empty() {
                     masks::add_mask(d, 1);
@@ -716,7 +719,7 @@ impl LumenApp {
                 View::Import => self.importer.as_ref().is_some_and(|i| !i.busy() && !i.files.is_empty()) && *frames > 120,
             };
         let culling = mode == "cull" && (self.analyzer.is_some() || !self.best_only);
-        let limit = if mode == "cull" { 60_000 } else { 600 };
+        let limit = if mode == "cull" { 60_000 } else if mode.starts_with("develop-lensblur") || mode.starts_with("develop-remove-gen") || mode.starts_with("develop-masks-") { 6_000 } else { 600 };
         let loaded = loaded || develop_ready;
         // "view-menu" / "develop-menu": right-click the middle of the window once loaded.
         let wants_menu = mode.ends_with("-menu");

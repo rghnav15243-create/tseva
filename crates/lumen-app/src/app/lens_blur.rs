@@ -333,3 +333,65 @@ pub(super) fn view(ui: &egui::Ui, d: &mut DevState, resp: &egui::Response, img_r
         }
     }
 }
+
+/// Screenshot test modes for the AI editing screens: develop-lensblur (-depth shows
+/// Visualize Depth), develop-remove-gen, develop-masks-land, develop-masks-object,
+/// develop-masks-depth. None when `mode` isn't one of them; else whether it's ready.
+pub(super) fn shot_mode(d: &mut DevState, ctx: &egui::Context, mode: &str) -> Option<bool> {
+    let img = d.img.clone()?;
+    let first = d.params.look.get("lb.amount") == 0.0 && d.params.fills.is_empty() && d.params.masks.is_empty();
+    match mode {
+        "develop-lensblur" | "develop-lensblur-depth" => {
+            if first {
+                set_look(&mut d.params, "lb.amount", 70.0);
+                set_look(&mut d.params, "lb.boost", 40.0);
+                d.lb.visualize = mode.ends_with("depth");
+                ctx.data_mut(|m| {
+                    m.insert_persisted(egui::Id::unique(("section", "Lens Blur")), true);
+                    for t in ["White Balance", "Tone", "Presence", "Tone Curve", "Color Mixer", "Color Grading"] {
+                        m.insert_persisted(egui::Id::unique(("section", t)), false);
+                    }
+                });
+                d.dirty = true;
+                return Some(false);
+            }
+            Some(img.depth_ready() && !d.dirty)
+        }
+        "develop-remove-gen" => {
+            if d.tab != 4 {
+                d.tab = 4;
+                d.spot.gen.on = true;
+                let dabs = (0..12).map(|i| Dab { x: 0.15 + i as f32 * 0.01, y: 0.2, r: 0.02, flow: 1.0, density: 1.0, erase: false, auto: false }).collect();
+                d.params.fills.push(lumen_develop::Fill { dabs });
+                d.dirty = true;
+                return Some(false);
+            }
+            Some(d.params.fills.iter().all(|f| img.fill_done(f)) && !d.dirty)
+        }
+        "develop-masks-land" | "develop-masks-object" | "develop-masks-depth" => {
+            if first {
+                let kind = match mode {
+                    "develop-masks-land" => lumen_develop::MaskKind::Ai { what: lumen_develop::LANDSCAPE_FIRST + 2, exclude: Vec::new() },
+                    "develop-masks-object" => lumen_develop::MaskKind::Object { a: [0.3, 0.2], b: [0.7, 0.8] },
+                    _ => lumen_develop::MaskKind::Depth { lo: 60.0, hi: 100.0, smooth: 20.0 },
+                };
+                let mut m = lumen_develop::Mask::new(kind);
+                m.adj.exposure = 1.0;
+                m.adj.saturation = 30.0;
+                d.params.masks.push(m);
+                d.tab = 2;
+                d.mask.sel = Some(0);
+                d.mask.overlay = true;
+                d.dirty = true;
+                return Some(false);
+            }
+            let ready = match mode {
+                "develop-masks-land" => img.ai_mask_ready(lumen_develop::LANDSCAPE_FIRST + 2),
+                "develop-masks-object" => img.object_ready([0.3, 0.2], [0.7, 0.8]),
+                _ => img.depth_ready(),
+            };
+            Some(ready && !d.dirty)
+        }
+        _ => None,
+    }
+}

@@ -40,6 +40,7 @@ mod duplicates;
 mod lens_blur;
 mod gen_remove;
 mod merge;
+mod magnets;
 
 /// GPU memory guard: ~384x256 RGBA thumbnails, about 400 KB each.
 const MAX_THUMB_TEXTURES: usize = 1200;
@@ -65,6 +66,7 @@ enum View {
     Cull,
     Develop,
     Import,
+    Magnets,
 }
 
 #[derive(PartialEq, Clone, Copy, Debug)]
@@ -173,6 +175,8 @@ enum Action {
     Find(find::FindAction),
     /// Photo Merge: HDR (Ctrl+H), Panorama (Ctrl+M), HDR Panorama, Flat-Field (merge.rs).
     Merge(merge::MergeKind),
+    /// The Magnets tab.
+    Magnets,
 }
 
 struct ImportJob {
@@ -305,6 +309,8 @@ pub struct TsevaApp {
     find: find::FindState,
     /// Photo Merge dialog and background merges.
     merge: merge::MergeUi,
+    /// The Magnets tab, made when first opened.
+    mag: Option<magnets::MagnetsUi>,
 }
 
 fn source(r: &ImageRecord) -> Source {
@@ -510,6 +516,7 @@ impl TsevaApp {
             video: None,
             find: find::FindState::new(&data_dir),
             merge: Default::default(),
+            mag: None,
         };
         if let Some(f) = start_folder.or(last).filter(|f| f.is_dir()) {
             app.open_folder(&cc.egui_ctx, f);
@@ -732,9 +739,10 @@ impl TsevaApp {
         let frame_now = self.shot.as_ref().map_or(0, |s| s.1);
         let find_ready = self.find_screenshot(ctx, &mode, frame_now);
         let develop_ready = develop_ready || self.merge_screenshot(&mode);
+        let magnets_ready = self.magnets_screenshot(ctx, &mode, self.shot.as_ref().map_or(0, |s| s.1));
         let Some((path, frames, requested)) = &mut self.shot else { return };
         if *frames == 5 && self.selected.is_some() && mode != "" {
-            if mode == "cull" || find_ready.is_some() {
+            if mode == "cull" || find_ready.is_some() || mode.starts_with("magnets") {
             } else {
                 self.view = View::Loupe;
             }
@@ -754,6 +762,7 @@ impl TsevaApp {
                 View::Cull => self.analyzer.is_none() && !self.groups.is_empty() && *frames > 60,
                 View::Develop => false, // decided below
                 View::Import => self.importer.as_ref().is_some_and(|i| !i.busy() && !i.files.is_empty()) && *frames > 120,
+                View::Magnets => magnets_ready,
             };
         let culling = mode == "cull" && (self.analyzer.is_some() || !self.best_only);
         let limit = if mode == "cull" || find_ready.is_some() { 60_000 } else if mode.starts_with("develop-lensblur") || mode.starts_with("develop-remove-gen") || mode.starts_with("develop-masks-") { 6_000 } else { 600 };
@@ -1176,6 +1185,7 @@ impl TsevaApp {
             }
             Action::Develop => self.enter_develop(),
             Action::Import => self.open_import(),
+            Action::Magnets => self.open_magnets(),
             Action::DevAuto | Action::DevPrevious | Action::DevReset => {
                 let previous = self.last_edit.clone().filter(|(id, _)| Some(*id) != self.dev.as_ref().map(|d| d.id)).map(|(_, p)| p);
                 let (iso, crop) = self.selected_pos().and_then(|p| self.record_at(p)).map_or((100.0, 1.0), |r| (r.iso, r.crop_factor()));
@@ -1764,8 +1774,10 @@ impl eframe::App for TsevaApp {
         self.poll_find(ctx);
         self.recompute_groups();
         self.autosave(ctx);
-        for a in Self::collect_actions(ctx) {
-            self.apply(ctx, a);
+        if self.view != View::Magnets {
+            for a in Self::collect_actions(ctx) {
+                self.apply(ctx, a);
+            }
         }
         for a in std::mem::take(&mut self.menu_actions) {
             self.apply(ctx, a);
@@ -1787,6 +1799,11 @@ impl eframe::App for TsevaApp {
             egui::Panel::top("findbar")
                 .frame(egui::Frame::new().fill(theme::ui(Color32::from_rgb(34, 34, 36))).inner_margin(egui::Margin::symmetric(10, 5)))
                 .show(root, |ui| if self.find.bar { self.search_bar(ctx, ui) } else { self.person_bar(ui) });
+        }
+        if self.view == View::Magnets {
+            self.magnets_frame(ctx, root);
+            self.screenshot_hook(ctx);
+            return;
         }
         if self.view == View::Import {
             egui::Panel::right("import")

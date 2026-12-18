@@ -4461,13 +4461,17 @@ dependencies = [
 name = "tseva-app"
 version = "1.0.0"
 dependencies = [
+ "ab_glyph",
  "blake3",
  "dirs",
  "eframe",
  "embed-resource",
  "image",
  "raw-window-handle",
+ "rayon",
  "rfd",
+ "serde",
+ "serde_json",
  "tseva-ai",
  "tseva-catalog",
  "tseva-cull",

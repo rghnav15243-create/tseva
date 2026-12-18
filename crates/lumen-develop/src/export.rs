@@ -1190,7 +1190,7 @@ mod tests {
             }
         }
         let o = ExportOptions { copyright: "(c) Me".into(), rating: 4, keywords: vec!["a".into()], ..Default::default() };
-        let info = lumen_raw::RawInfo { make: "Sony".into(), model: "A7".into(), lens: "FE 50".into(), iso: 100.0, shutter: 1.0 / 250.0, aperture: 2.8, focal_len: 50.0, timestamp: 0, width: 10, height: 10, raw_width: 10, raw_height: 10, flip: 0, camera_wb: [0.0; 4], daylight_wb: [0.0; 4] };
+        let info = lumen_raw::RawInfo { make: "Sony".into(), model: "A7".into(), lens: "FE 50".into(), iso: 100.0, shutter: 1.0 / 250.0, aperture: 2.8, focal_len: 50.0, timestamp: 0, width: 10, height: 10, raw_width: 10, raw_height: 10, flip: 0, camera_wb: [0.0; 4], daylight_wb: [0.0; 4], duration: 0.0, crop_factor: 0.0 };
         let meta = lumen_raw::RawMeta { artist: String::new(), datetime: "2026:01:02 03:04:05".into(), gps: Some((51.5, -0.12, 20.0)) };
         let b = exif_block(metadata(&o, &info, &meta, 100, 50));
         assert_eq!(&b[0..4], b"II*\0");

@@ -16,6 +16,8 @@ pub(crate) enum Kind {
     Png,
     Tiff,
     Heif,
+    /// MP4, MOV, … (a frame stands in for the picture; see `video`).
+    Video,
 }
 
 impl Kind {
@@ -25,6 +27,7 @@ impl Kind {
             "png" => Kind::Png,
             "tif" | "tiff" => Kind::Tiff,
             "heic" | "heif" | "hif" => Kind::Heif,
+            e if crate::video::is_video_extension(e) => Kind::Video,
             _ => return None,
         })
     }
@@ -106,6 +109,9 @@ fn img_err(e: image::ImageError) -> Error {
 impl Bitmap {
     /// Reads only the header and EXIF; pixels are decoded when asked for.
     pub(crate) fn open(path: &Path, kind: Kind) -> Result<Self, Error> {
+        if kind == Kind::Video {
+            return Self::open_video(path);
+        }
         let exif = Exif::read(path);
         let (width, height) = match kind {
             Kind::Heif => heif_size(path).ok().or_else(|| {
@@ -131,6 +137,8 @@ impl Bitmap {
             // No camera multipliers: white balance on these is a relative shift.
             camera_wb: [0.0; 4],
             daylight_wb: [0.0; 4],
+            duration: 0.0,
+            crop_factor: 0.0,
         };
         let mut meta = RawMeta::default();
         if let Some(e) = &exif {
@@ -149,6 +157,12 @@ impl Bitmap {
             info.shutter = e.num(Tag::ExposureTime).unwrap_or(0.0) as f32;
             info.aperture = e.num(Tag::FNumber).unwrap_or(0.0) as f32;
             info.focal_len = e.num(Tag::FocalLength).unwrap_or(0.0) as f32;
+            // 35 mm equivalent focal length gives the sensor size (phones, compacts).
+            if let Some(f35) = e.num(Tag::FocalLengthIn35mmFilm).filter(|&v| v > 0.0) {
+                if info.focal_len > 0.0 {
+                    info.crop_factor = (f35 as f32 / info.focal_len).clamp(0.5, 12.0);
+                }
+            }
             info.flip = flip_of(e.num(Tag::Orientation).unwrap_or(1.0) as u32);
             let date = [Tag::DateTimeOriginal, Tag::DateTimeDigitized, Tag::DateTime].into_iter().map(|t| e.text(t)).find(|s| exif_time(s).is_some()).unwrap_or_default();
             info.timestamp = exif_time(&date).unwrap_or(0);
@@ -171,6 +185,39 @@ impl Bitmap {
         Ok(Self { path: path.to_path_buf(), kind, info, meta })
     }
 
+    /// A video: its length, size and capture time (the file's date when the header has none).
+    fn open_video(path: &Path) -> Result<Self, Error> {
+        let v = crate::video::probe(path)?;
+        let timestamp = if v.timestamp > 0 { v.timestamp } else { mtime(path) };
+        let info = RawInfo {
+            make: v.make,
+            model: v.model,
+            lens: String::new(),
+            iso: 0.0,
+            shutter: 0.0,
+            aperture: 0.0,
+            focal_len: 0.0,
+            timestamp,
+            width: v.width,
+            height: v.height,
+            raw_width: v.width,
+            raw_height: v.height,
+            flip: 0,
+            camera_wb: [0.0; 4],
+            daylight_wb: [0.0; 4],
+            duration: v.duration as f32,
+            crop_factor: 0.0,
+        };
+        Ok(Self { path: path.to_path_buf(), kind: Kind::Video, info, meta: RawMeta::default() })
+    }
+
+    /// A video's poster frame (10% in), RGB, at most `max_edge` pixels long.
+    pub(crate) fn video_frame(&self, max_edge: u32) -> Result<(u32, u32, Vec<u8>), Error> {
+        let f = crate::video::poster(&self.path, 0.1, max_edge)?;
+        let rgb = f.rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+        Ok((f.width, f.height, rgb))
+    }
+
     /// The file itself for JPEGs (decoded by whoever shows it), else 8-bit RGB. As stored:
     /// the orientation in `info.flip` is not applied, as with a RAW's embedded preview.
     pub(crate) fn preview(&self) -> Result<crate::Preview, Error> {
@@ -182,6 +229,9 @@ impl Bitmap {
     }
 
     fn rgb8(&self) -> Result<(u32, u32, Vec<u8>), Error> {
+        if self.kind == Kind::Video {
+            return self.video_frame(1920);
+        }
         if self.kind == Kind::Heif {
             return heif_decode(&self.path);
         }
@@ -192,8 +242,8 @@ impl Bitmap {
     /// Linear-light sRGB, interleaved RGB, 0..1, turned upright (like a developed RAW).
     /// `half`: half size (2×2 average), for fast previews.
     pub(crate) fn linear(&self, half: bool) -> Result<(u32, u32, Vec<f32>), Error> {
-        let (w, h, data) = if self.kind == Kind::Heif {
-            let (w, h, px) = heif_decode(&self.path)?;
+        let (w, h, data) = if matches!(self.kind, Kind::Heif | Kind::Video) {
+            let (w, h, px) = self.rgb8()?;
             let lut = srgb_lut8();
             (w, h, px.iter().map(|&v| lut[v as usize]).collect::<Vec<f32>>())
         } else {

@@ -55,13 +55,19 @@ pub(super) struct ViewState {
     pub flag: Flag,
     pub info: bool,
     pub focus: bool,
+    /// A video: Edit is off.
+    pub video: bool,
 }
 
 /// Right-click on the big photo in View.
 pub(super) fn view_menu(ui: &mut egui::Ui, s: &ViewState) -> Vec<Action> {
     let mut out = Vec::new();
     ui.set_min_width(230.0);
-    item(ui, &mut out, "Edit Photo", "D", Action::Develop);
+    if s.video {
+        ui.add_enabled(false, egui::Button::new("Edit Photo").shortcut_text("D")).on_disabled_hover_text(super::video::NO_EDIT);
+    } else {
+        item(ui, &mut out, "Edit Photo", "D", Action::Develop);
+    }
     item(ui, &mut out, "Back to Grid", "G", Action::Grid);
     ui.separator();
     zoom_items(ui, &mut out);

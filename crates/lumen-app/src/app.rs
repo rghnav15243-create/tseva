@@ -33,6 +33,7 @@ mod library;
 mod organize;
 mod folders;
 mod proof_view;
+mod video;
 
 /// GPU memory guard: ~384x256 RGBA thumbnails, about 400 KB each.
 const MAX_THUMB_TEXTURES: usize = 1200;
@@ -160,6 +161,8 @@ enum Action {
     Reveal,
     /// Folders panel, keyword sets, capture time, auto-stack by similarity (organize.rs).
     Lib(organize::LibAction),
+    /// Play/pause, frame step, mute for the video shown (video.rs).
+    Video(video::VideoCmd),
 }
 
 struct ImportJob {
@@ -286,6 +289,8 @@ pub struct LumenApp {
     /// The photo the filmstrip last scrolled to.
     film_centered: Option<i64>,
     film_offset: f32,
+    /// The video playing in the single-photo view.
+    video: Option<video::VideoView>,
 }
 
 fn source(r: &ImageRecord) -> Source {
@@ -477,6 +482,7 @@ impl LumenApp {
             status_at: None,
             film_centered: None,
             film_offset: 0.0,
+            video: None,
         };
         if let Some(f) = start_folder.or(last).filter(|f| f.is_dir()) {
             app.open_folder(&cc.egui_ctx, f);
@@ -486,6 +492,7 @@ impl LumenApp {
 
     fn screenshot_hook(&mut self, ctx: &egui::Context) {
         let mode = std::env::var("LUMEN_SCREENSHOT_VIEW").unwrap_or_default();
+        self.video_screenshot_setup(&mode, self.shot.as_ref().map_or(0, |s| s.1));
         if mode == "cull" && self.shot.as_ref().is_some_and(|s| s.1 == 5) && self.selected.is_some() {
             self.choose_best(); // as if the button was pressed
         }
@@ -999,6 +1006,9 @@ impl LumenApp {
                     Key::A => Action::AcceptSuggestion,
                     Key::Space => Action::ToggleView,
                     Key::Z => Action::Zoom(ZoomRequest::Toggle),
+                    Key::Comma => Action::Video(video::VideoCmd::Step(-1)),
+                    Key::Period => Action::Video(video::VideoCmd::Step(1)),
+                    Key::M => Action::Video(video::VideoCmd::Mute),
                     _ => continue,
                 };
                 out.push(a);
@@ -1064,6 +1074,7 @@ impl LumenApp {
             Action::AllStacks(c) => self.set_all_stacks(c),
             Action::AutoStack(s) => self.auto_stack(s),
             Action::Lib(a) => self.run_lib_action(ctx, a),
+            Action::Video(c) => self.video_command(c),
             Action::ReadXmp => self.read_xmp(),
             Action::DeselectAll => {
                 self.also.clear();
@@ -1123,10 +1134,7 @@ impl LumenApp {
             Action::Import => self.open_import(),
             Action::DevAuto | Action::DevPrevious | Action::DevReset => {
                 let previous = self.last_edit.clone().filter(|(id, _)| Some(*id) != self.dev.as_ref().map(|d| d.id)).map(|(_, p)| p);
-                let (iso, crop) = self.selected_pos().and_then(|p| self.record_at(p)).map_or((100.0, 1.0), |r| {
-                    let m = r.camera.to_ascii_uppercase();
-                    (r.iso, if m.contains("R10") || m.contains("R50") || m.contains("R7") || m.contains("90D") || m.contains("ILCE-6") { 1.6 } else { 1.0 })
-                });
+                let (iso, crop) = self.selected_pos().and_then(|p| self.record_at(p)).map_or((100.0, 1.0), |r| (r.iso, r.crop_factor()));
                 let lens_def = self.lens_default();
                 if let (View::Develop, Some(d)) = (self.view, &mut self.dev) {
                     let before = d.params.clone();
@@ -1277,6 +1285,7 @@ impl LumenApp {
                     self.view = View::Loupe;
                 }
             }
+            Action::ToggleView if self.view == View::Loupe && self.selected_is_video() => self.video_command(video::VideoCmd::PlayPause),
             Action::ToggleView => {
                 let next = if self.view == View::Grid { Action::Loupe } else { Action::Grid };
                 self.apply(ctx, next);
@@ -1339,7 +1348,7 @@ impl LumenApp {
         } else if self.import.is_some() {
             ("Reading photos…", "")
         } else if self.records.is_empty() {
-            ("No RAW photos here", "Lumen reads ARW, CR3, CR2, NEF, RAF and DNG files.")
+            ("No photos here", "Lumen reads RAW files from over 1,100 cameras, JPEG, PNG, TIFF, HEIC and videos.")
         } else {
             ("No photos match", "Change the filters (Filter menu or the filter bar, \\), or turn off Best Only.")
         };
@@ -1493,6 +1502,9 @@ impl LumenApp {
             let bar = Rect::from_min_max(pos2(rect.min.x + 2.0, rect.max.y - 4.0), pos2(rect.max.x - 2.0, rect.max.y - 1.0));
             p.rect_filled(bar, 1.0, c);
         }
+        if r.is_video() {
+            video::grid_badge(&p, photo, r);
+        }
         // Culling results: BEST on the chosen frame of a burst, EYES CLOSED where it applies.
         let verdict = self.verdicts.get(&r.id);
         if let Some((v, n)) = verdict {
@@ -1537,6 +1549,9 @@ impl LumenApp {
             return;
         };
         let r = self.records[self.visible[pos]].clone();
+        if r.is_video() {
+            return self.video_loupe(ui, &r);
+        }
 
         // Current image first, then neighbours so stepping through is instant.
         if !self.displays.contains_key(&r.id) {
@@ -1664,7 +1679,7 @@ impl LumenApp {
         let shown = cur_rect(self);
         self.focus_overlay(ui, &r, shown, area);
         // Right-click: the View menu (thumbnails have their own).
-        let state = view_menus::ViewState { rating: r.rating, flag: r.flag, info: self.show_info, focus: self.focus.on };
+        let state = view_menus::ViewState { rating: r.rating, flag: r.flag, info: self.show_info, focus: self.focus.on, video: false };
         resp.context_menu(|ui| self.menu_actions.extend(view_menus::view_menu(ui, &state)));
         if self.test_click > 0 {
             view_menus::test_show(ui.ctx(), area.min + vec2(450.0, 200.0), |ui| drop(view_menus::view_menu(ui, &state)));
@@ -1710,6 +1725,7 @@ impl eframe::App for LumenApp {
         for a in std::mem::take(&mut self.menu_actions) {
             self.apply(ctx, a);
         }
+        self.video_upkeep();
 
         if self.status != self.status_seen {
             self.status_seen = self.status.clone();

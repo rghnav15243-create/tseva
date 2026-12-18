@@ -62,7 +62,7 @@ impl LumenApp {
         let todo: Vec<(i64, std::path::PathBuf)> = self
             .records
             .iter()
-            .filter(|r| r.id > 0 && !self.analyses.contains_key(&r.id)) // not virtual copies
+            .filter(|r| r.id > 0 && !r.is_video() && !self.analyses.contains_key(&r.id)) // not virtual copies or videos
             .map(|r| (r.id, r.path.clone()))
             .collect();
         self.analyzer = None; // cancels a previous job

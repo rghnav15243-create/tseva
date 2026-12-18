@@ -223,6 +223,10 @@ impl DevState {
 impl LumenApp {
     /// Enters the Edit view for the selected photo.
     pub(super) fn enter_develop(&mut self) {
+        if self.selected_is_video() {
+            self.status = super::video::NO_EDIT.into();
+            return;
+        }
         if self.selected.is_some() {
             if self.view != View::Develop {
                 self.return_view = if self.view == View::Loupe { self.return_view } else { self.view };
@@ -953,10 +957,7 @@ impl LumenApp {
         });
         let previous = self.last_edit.clone().filter(|(id, _)| Some(*id) != self.dev.as_ref().map(|d| d.id)).map(|(_, p)| p);
         // ISO and sensor size, for Auto noise reduction.
-        let (iso, crop_factor) = self.selected_pos().and_then(|p| self.record_at(p)).map_or((100.0, 1.0), |r| {
-            let m = r.camera.to_ascii_uppercase();
-            (r.iso, if m.contains("R10") || m.contains("R50") || m.contains("R7") || m.contains("90D") || m.contains("ILCE-6") { 1.6 } else { 1.0 })
-        });
+        let (iso, crop_factor) = self.selected_pos().and_then(|p| self.record_at(p)).map_or((100.0, 1.0), |r| (r.iso, r.crop_factor()));
         let lens_name = self.selected_pos().and_then(|p| self.record_at(p)).map(|r| r.lens.trim().to_string()).unwrap_or_default();
         let lens_def = self.lens_defaults.get(&lens_name).copied();
         // Set in the Lens Corrections section: Some(Some(v)) saves, Some(None) removes.
@@ -1603,7 +1604,7 @@ impl LumenApp {
         if let Some(only) = only {
             edits.retain(|(id, _)| only.contains(id));
         }
-        let paths: HashMap<i64, PathBuf> = self.records.iter().map(|r| (r.id, r.path.clone())).collect();
+        let paths: HashMap<i64, PathBuf> = self.records.iter().filter(|r| !r.is_video()).map(|r| (r.id, r.path.clone())).collect();
         let jobs: Vec<(i64, PathBuf, Params)> =
             edits.into_iter().filter_map(|(id, t)| Some((id, paths.get(&id)?.clone(), Params::from_text(&t)))).collect();
         if jobs.is_empty() {

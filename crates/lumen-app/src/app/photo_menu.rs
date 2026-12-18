@@ -62,8 +62,9 @@ impl LumenApp {
                 ui.close();
             }
         };
+        let video = self.is_video_id(id);
         if self.view != View::Develop {
-            item(ui, "Edit", "D", PhotoCmd::Edit);
+            ui.add_enabled_ui(!video, |ui| item(ui, "Edit", "D", PhotoCmd::Edit)).response.on_disabled_hover_text(super::video::NO_EDIT);
             ui.separator();
         }
         ui.menu_button(format!("Rating{many}"), |ui| {
@@ -83,6 +84,7 @@ impl LumenApp {
             }
         });
         ui.separator();
+        ui.add_enabled_ui(!video, |ui| {
         item(ui, "Copy Settings…", "Ctrl+Shift+C", PhotoCmd::CopySettings);
         if self.copied.is_some() {
             item(ui, &format!("Paste Settings{many}"), "Ctrl+Shift+V", PhotoCmd::PasteSettings);
@@ -100,6 +102,7 @@ impl LumenApp {
             }
         });
         item(ui, &format!("Reset All Edits{many}"), "", PhotoCmd::Reset);
+        }).response.on_disabled_hover_text(super::video::NO_EDIT);
         ui.separator();
         // Library: collections, keywords, stacks.
         let in_b = self.lib.b_members().contains(&id);

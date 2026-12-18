@@ -216,7 +216,7 @@ impl LumenApp {
     /// Cull before importing: measure every photo, group the bursts, rank each one.
     pub(super) fn import_cull(&mut self) {
         let Some(imp) = &mut self.importer else { return };
-        let todo: Vec<(usize, PathBuf)> = imp.files.iter().enumerate().filter(|(i, _)| !imp.analyses.contains_key(i)).map(|(i, f)| (i, f.path.clone())).collect();
+        let todo: Vec<(usize, PathBuf)> = imp.files.iter().enumerate().filter(|(i, f)| !imp.analyses.contains_key(i) && !lumen_raw::is_video_path(&f.path)).map(|(i, f)| (i, f.path.clone())).collect();
         let total = todo.len();
         if total == 0 {
             Self::import_rank(imp);

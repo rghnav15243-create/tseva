@@ -15,6 +15,8 @@ lumen-cli: RAW file developer tool
 
 USAGE:
   lumen-cli info <file>
+  lumen-cli cameras [--list]    (how many cameras LibRaw decodes; --list prints them)
+  lumen-cli video <file> [out.png]  (length, size, poster frame, 3 s playback test)
   lumen-cli preview <file> <out.jpg|out.png>
   lumen-cli decode <file> <out.png> [--half]
   lumen-cli bench <folder> [--decode]
@@ -43,6 +45,8 @@ fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         Some("renderbench") if args.len() == 2 => render_bench(Path::new(&args[1])),
         Some("info") if args.len() == 2 => info(Path::new(&args[1])),
+        Some("cameras") => cameras(args.get(1).is_some_and(|a| a == "--list")),
+        Some("video") if args.len() >= 2 => video(Path::new(&args[1]), args.get(2).map(Path::new)),
         Some("preview") if args.len() == 3 => preview(Path::new(&args[1]), Path::new(&args[2])),
         Some("decode") if args.len() >= 3 => {
             decode(Path::new(&args[1]), Path::new(&args[2]), args.iter().any(|a| a == "--half"))
@@ -141,9 +145,53 @@ fn info(path: &Path) -> Result<()> {
     println!("Timestamp  {}", i.timestamp);
     println!("Image      {}x{} (raw {}x{}), flip {}", i.width, i.height, i.raw_width, i.raw_height, i.flip);
     println!("Camera WB  {:?}", i.camera_wb);
+    let cam = format!("{} {}", i.make, i.model);
+    println!("Crop       {:.2} (file), {:.2} (by name)", i.crop_factor, lumen_raw::crop_factor_guess(&cam));
+    if i.duration > 0.0 {
+        println!("Duration   {:.2} s", i.duration);
+    }
+    for a in raw.focus_areas() {
+        println!("Focus      x {:.3} y {:.3}  {:.3}x{:.3}{}", a.x, a.y, a.w, a.h, if a.in_focus { "  in focus" } else { "" });
+    }
+    match lumen_develop::lens::LensProfile::from_raw(path) {
+        Some(p) => println!("Lens prof. dist {:?}  vig {:?}  ca {}/{}", p.dist.iter().map(|v| (v * 1000.0).round() / 1000.0).collect::<Vec<_>>(), p.vig.iter().map(|v| (v * 100.0).round() / 100.0).collect::<Vec<_>>(), p.ca_r.len(), p.ca_b.len()),
+        None => println!("Lens prof. -"),
+    }
     for (n, t) in raw.thumbnails().iter().enumerate() {
         println!("Preview {n}  format {} {}x{} {} KB", t.format, t.width, t.height, t.bytes / 1024);
     }
+    Ok(())
+}
+
+fn cameras(list: bool) -> Result<()> {
+    let cams = lumen_raw::supported_cameras();
+    if list {
+        for c in &cams {
+            println!("{c}");
+        }
+    }
+    println!("Supports {} cameras (LibRaw {})", cams.len(), lumen_raw::libraw_version());
+    Ok(())
+}
+
+fn video(path: &Path, out: Option<&Path>) -> Result<()> {
+    use lumen_raw::video;
+    let t = Instant::now();
+    let info = video::probe(path)?;
+    println!("{info:?} (read in {:?})", t.elapsed());
+    let t = Instant::now();
+    let f = video::poster(path, 0.1, 1920)?;
+    println!("Poster     {}x{} at {:.2} s in {:?}", f.width, f.height, f.time, t.elapsed());
+    if let Some(out) = out {
+        image::RgbaImage::from_raw(f.width, f.height, f.rgba).ok_or("bad frame")?.save(out)?;
+    }
+    let p = video::Player::open(path, 1920, Box::new(|| {}));
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let seq0 = p.state.lock().unwrap().seq;
+    p.send(video::Cmd::Play);
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let s = p.state.lock().unwrap();
+    println!("Playback   {} frames in 3 s ({:.1} fps of {:.2}), at {:.2} s, gpu {}, sound {}, error {:?}", s.seq - seq0, (s.seq - seq0) as f64 / 3.0, s.fps, s.time, s.gpu, s.has_audio, s.error);
     Ok(())
 }
 

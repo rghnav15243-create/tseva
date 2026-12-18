@@ -101,6 +101,26 @@ pub struct ImageRecord {
     pub rating: u8,
     pub flag: Flag,
     pub color_label: ColorLabel,
+    /// Videos: length in seconds (0 for photos).
+    pub duration: f32,
+    /// Sensor crop factor as read from the file (0 = not known; see [`ImageRecord::crop_factor`]).
+    pub crop: f32,
+}
+
+impl ImageRecord {
+    /// True for videos (MP4, MOV, …), decided by the file's extension.
+    pub fn is_video(&self) -> bool {
+        lumen_raw::is_video_path(&self.path)
+    }
+
+    /// The sensor's crop factor: from the file when it said, else guessed from the camera.
+    pub fn crop_factor(&self) -> f32 {
+        if self.crop > 0.0 {
+            self.crop
+        } else {
+            lumen_raw::crop_factor_guess(&self.camera)
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -145,7 +165,9 @@ CREATE TABLE IF NOT EXISTS images (
     flip         INTEGER NOT NULL DEFAULT 0,
     rating       INTEGER NOT NULL DEFAULT 0,
     flag         INTEGER NOT NULL DEFAULT 0,
-    color_label  INTEGER NOT NULL DEFAULT 0
+    color_label  INTEGER NOT NULL DEFAULT 0,
+    duration     REAL NOT NULL DEFAULT 0,
+    crop         REAL NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS images_by_folder ON images(folder, capture_time, file_name);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -237,7 +259,7 @@ CREATE TABLE IF NOT EXISTS fingerprints (
 ";
 
 const SELECT_COLS: &str = "id, path, file_name, file_size, mtime, capture_time, camera, lens, iso, \
-    shutter, aperture, focal_len, width, height, flip, rating, flag, color_label";
+    shutter, aperture, focal_len, width, height, flip, rating, flag, color_label, duration, crop";
 
 fn row_to_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<ImageRecord> {
     Ok(ImageRecord {
@@ -259,6 +281,8 @@ fn row_to_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<ImageRecord> {
         rating: r.get::<_, i64>(15)?.clamp(0, 5) as u8,
         flag: Flag::from_i64(r.get(16)?),
         color_label: ColorLabel::from_i64(r.get(17)?),
+        duration: r.get::<_, f64>(18)? as f32,
+        crop: r.get::<_, f64>(19)? as f32,
     })
 }
 
@@ -340,6 +364,13 @@ impl Catalog {
                 .exists([col])?;
             if !exists {
                 conn.execute_batch(&format!("ALTER TABLE analysis ADD COLUMN {col} {def}"))?;
+            }
+        }
+        // Older catalogs: video length and sensor crop factor (older Lumen versions ignore them).
+        for (col, def) in [("duration", "REAL NOT NULL DEFAULT 0"), ("crop", "REAL NOT NULL DEFAULT 0")] {
+            let exists: bool = conn.prepare("SELECT 1 FROM pragma_table_info('images') WHERE name = ?1")?.exists([col])?;
+            if !exists {
+                conn.execute_batch(&format!("ALTER TABLE images ADD COLUMN {col} {def}"))?;
             }
         }
         // Version 2 catalogs: the IPTC fields of the metadata panel.
@@ -478,14 +509,14 @@ impl Catalog {
         {
             let mut upsert = tx.prepare(
                 "INSERT INTO images (path, folder, file_name, file_size, mtime, capture_time, camera, lens,
-                    iso, shutter, aperture, focal_len, width, height, flip)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                    iso, shutter, aperture, focal_len, width, height, flip, duration, crop)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
                  ON CONFLICT(path) DO UPDATE SET
                     file_size = excluded.file_size, mtime = excluded.mtime,
                     capture_time = excluded.capture_time, camera = excluded.camera, lens = excluded.lens,
                     iso = excluded.iso, shutter = excluded.shutter, aperture = excluded.aperture,
                     focal_len = excluded.focal_len, width = excluded.width, height = excluded.height,
-                    flip = excluded.flip",
+                    flip = excluded.flip, duration = excluded.duration, crop = excluded.crop",
             )?;
             for (i, res) in results.into_inner().unwrap() {
                 let (path, size, mtime) = &todo[i];
@@ -499,7 +530,7 @@ impl Catalog {
                         upsert.execute(params![
                             key, folder_key, name, *size as i64, mtime, info.timestamp, camera, info.lens,
                             info.iso, info.shutter, info.aperture, info.focal_len,
-                            info.width, info.height, info.flip
+                            info.width, info.height, info.flip, info.duration, info.crop_factor
                         ])?;
                         if let Some((id, _, _)) = known.get(&key) {
                             // The file changed: its old measurements are stale.

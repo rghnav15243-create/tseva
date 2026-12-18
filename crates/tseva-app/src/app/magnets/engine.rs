@@ -126,11 +126,6 @@ impl PhotoCache {
         Ok(if tier == 0 { small } else { big })
     }
 
-    pub fn forget(&self, key: &PhotoKey) {
-        for t in self.tiers.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
-            t.map.remove(key);
-        }
-    }
 }
 
 pub enum Task {
@@ -230,21 +225,9 @@ impl Engine {
         dropped
     }
 
-    pub fn clear_background(&self) {
-        self.shared.q.lock().unwrap_or_else(|e| e.into_inner()).tasks.retain(|e| e.prio != Prio::Background);
-    }
-
     pub fn pending(&self) -> usize {
         let q = self.shared.q.lock().unwrap_or_else(|e| e.into_inner());
         q.tasks.len() + q.inflight.len()
-    }
-
-    pub fn forget(&self, key: &PhotoKey) {
-        self.shared.cache.forget(key);
-    }
-
-    pub fn models_ready(&self) -> bool {
-        self.shared.models.get().is_some()
     }
 }
 

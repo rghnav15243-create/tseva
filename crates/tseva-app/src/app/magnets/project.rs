@@ -225,14 +225,7 @@ pub struct Frame {
     pub design: (f32, f32),
 }
 
-impl Frame {
-    /// The first photo placeholder, if the frame has one.
-    pub fn photo_layer(&self) -> Option<&Layer> {
-        self.layers.iter().find(|l| l.visible && matches!(l.kind, Kind::Photo { .. }))
-    }
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct FrameLib {
     pub frames: Vec<Frame>,
     pub next_id: u64,

@@ -1,0 +1,307 @@
+//! Crop and placement of the photo in one magnet: drag to move, wheel to zoom, turn, flip,
+//! fit or fill. The photo itself is drawn live on the graphics card; the frame around it
+//! comes from the background renderer, so dragging is instant.
+
+use std::sync::Arc;
+
+use eframe::egui::{self, pos2, vec2, Align2, Color32, ColorImage, FontId, Rect, Sense, Stroke, TextureOptions};
+
+use super::engine::{Photo, Prio, Task};
+use super::project::{Crop, PhotoKey};
+use super::render::{self, Part};
+use super::{MagnetsUi, Tab, EDITOR_SLOT};
+use crate::theme;
+use crate::widgets;
+
+#[derive(Default)]
+pub struct CropState {
+    pub photo: Option<(PhotoKey, Arc<Photo>)>,
+    pub asked: Option<PhotoKey>,
+    tex: Option<(PhotoKey, u8, bool, egui::TextureHandle)>,
+    pub show_faces: bool,
+}
+
+impl MagnetsUi {
+    /// The slot's render version: new whenever what it draws changed.
+    pub fn editor_rev(&mut self, slot: u64, sig: u64) -> u64 {
+        match self.sigs.get(&slot) {
+            Some((s, r)) if *s == sig => *r,
+            _ => {
+                let r = self.next();
+                self.sigs.insert(slot, (sig, r));
+                r
+            }
+        }
+    }
+
+    pub fn crop_tab(&mut self, ctx: &egui::Context, root: &mut egui::Ui) {
+        let order: Vec<u64> = self.visible().into_iter().map(|o| o.1).collect();
+        if self.cur.is_none() {
+            self.cur = order.first().copied();
+        }
+        egui::Panel::right("magnets_crop_panel")
+            .resizable(false)
+            .exact_size(300.0)
+            .frame(egui::Frame::new().fill(theme::panel()).inner_margin(egui::Margin { left: 14, right: 12, top: 8, bottom: 4 }))
+            .show(root, |ui| egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.crop_panel(ui, &order)));
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::bg()).inner_margin(8.0)).show(root, |ui| {
+            let Some(uid) = self.cur.filter(|u| self.project.index(*u).is_some()) else {
+                ui.centered_and_justified(|ui| widgets::dim_text(ui, "No magnet to crop. Add photos first."));
+                return;
+            };
+            self.crop_canvas(ctx, ui, uid, &order);
+        });
+        self.crop_keys(ctx, &order);
+    }
+
+    fn crop_keys(&mut self, ctx: &egui::Context, order: &[u64]) {
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        use egui::Key;
+        let (left, right, r, h, f, reset) = ctx.input(|i| {
+            let m = i.modifiers;
+            (
+                i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::ArrowUp),
+                i.key_pressed(Key::ArrowRight) || i.key_pressed(Key::ArrowDown),
+                !m.command && i.key_pressed(Key::R),
+                !m.command && i.key_pressed(Key::H),
+                !m.command && i.key_pressed(Key::F),
+                m.command && i.key_pressed(Key::Num0),
+            )
+        });
+        if left {
+            self.move_cur(-1, order, false);
+        }
+        if right {
+            self.move_cur(1, order, false);
+        }
+        let Some(uid) = self.cur else { return };
+        if r {
+            self.edit_crop(uid, "Rotate", |c| {
+                c.rot = (c.rot + 1) % 4;
+                (c.cx, c.cy) = (0.5, 0.5);
+            });
+        }
+        if h {
+            self.edit_crop(uid, "Flip", |c| c.flip = !c.flip);
+        }
+        if f {
+            self.edit_crop(uid, "Fit or fill", |c| c.fit = !c.fit);
+        }
+        if reset {
+            self.edit_crop(uid, "Reset crop", |c| *c = Crop { rot: c.rot, flip: c.flip, ..Crop::default() });
+        }
+    }
+
+    pub fn edit_crop(&mut self, uid: u64, label: &str, f: impl FnOnce(&mut Crop)) {
+        if let Some(m) = self.project.get_mut(uid) {
+            f(&mut m.crop);
+            m.crop.auto = false;
+        }
+        self.touch(uid);
+        self.changed(label);
+    }
+
+    fn crop_panel(&mut self, ui: &mut egui::Ui, order: &[u64]) {
+        ui.add_space(4.0);
+        let Some(uid) = self.cur else { return };
+        let Some(m) = self.project.get(uid) else { return };
+        let pos = order.iter().position(|u| *u == uid).map_or(0, |p| p + 1);
+        ui.label(egui::RichText::new(m.name.clone()).size(15.0).strong().color(theme::text()));
+        widgets::dim_text(ui, format!("Magnet {pos} of {}", order.len()));
+        ui.horizontal(|ui| {
+            if ui.button("◀ Previous").on_hover_text("Left arrow").clicked() {
+                self.move_cur(-1, order, false);
+            }
+            if ui.button("Next ▶").on_hover_text("Right arrow").clicked() {
+                self.move_cur(1, order, false);
+            }
+        });
+        ui.add_space(8.0);
+        let c = self.project.get(uid).map(|m| m.crop).unwrap_or_default();
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Rotate").on_hover_text("R: turn 90° clockwise").clicked() {
+                self.edit_crop(uid, "Rotate", |c| {
+                    c.rot = (c.rot + 1) % 4;
+                    (c.cx, c.cy) = (0.5, 0.5);
+                });
+            }
+            if ui.add(egui::Button::selectable(c.flip, "Flip")).on_hover_text("H: mirror").clicked() {
+                self.edit_crop(uid, "Flip", |c| c.flip = !c.flip);
+            }
+            if ui.add(egui::Button::selectable(c.fit, if c.fit { "Fit" } else { "Fill" })).on_hover_text("F: whole photo inside the area, or fill the area").clicked() {
+                self.edit_crop(uid, "Fit or fill", |c| c.fit = !c.fit);
+            }
+            if ui.button("Reset").on_hover_text("Ctrl+0").clicked() {
+                self.edit_crop(uid, "Reset crop", |c| *c = Crop { rot: c.rot, flip: c.flip, ..Crop::default() });
+            }
+        });
+        let mut z = c.zoom;
+        ui.horizontal(|ui| {
+            ui.label("Zoom");
+            if ui.add_enabled(!c.fit, egui::Slider::new(&mut z, 1.0..=6.0).logarithmic(true)).on_hover_text("Mouse wheel on the picture").changed() {
+                self.edit_crop(uid, "Zoom", |c| c.zoom = z);
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            if ui.add(egui::Button::selectable(c.auto, "Auto (faces)")).on_hover_text("Centre on the faces, keeping them inside the safe area").clicked() {
+                if let Some(m) = self.project.get_mut(uid) {
+                    m.crop.auto = true;
+                    m.crop.zoom = 1.0;
+                    m.crop.fit = false;
+                }
+                self.touch(uid);
+                self.changed("Auto crop");
+            }
+            if ui.add_enabled(self.sel.len() > 1, egui::Button::new("Sync zoom to selection")).on_hover_text("Gives the other selected magnets this zoom").clicked() {
+                let t = self.targets();
+                for u in t {
+                    if u != uid {
+                        self.edit_crop(u, "Sync zoom", |cc| cc.zoom = c.zoom);
+                    }
+                }
+            }
+        });
+        ui.checkbox(&mut self.crop.show_faces, "Show faces");
+        ui.add_space(8.0);
+        widgets::dim_text(ui, "Drag the picture to move it, wheel to zoom.");
+        widgets::dim_text(ui, "Red band: bleed (cut away). Dashed line: safe area.");
+        self.warnings_ui(ui, uid);
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let st = self.project.get(uid).map(|m| m.status).unwrap_or_default();
+            if ui.add(egui::Button::new(egui::RichText::new("Mark Ready and Next").color(Color32::WHITE)).fill(theme::ACCENT)).on_hover_text("Space").clicked() {
+                self.set_status(&[uid], super::Status::Ready);
+                self.move_cur(1, order, false);
+            }
+            let _ = st;
+        });
+        if ui.button("Back to all magnets").clicked() {
+            self.tab = Tab::Grid;
+        }
+    }
+
+    fn crop_canvas(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, uid: u64, order: &[u64]) {
+        let _ = order;
+        let Some(m) = self.project.get(uid) else { return };
+        let s = self.project.settings_of(m);
+        let (mw, mh) = s.size();
+        let b = s.bleed;
+        let area = ui.available_rect_before_wrap().shrink(16.0);
+        let k = (area.width() / (mw + 2.0 * b)).min(area.height() / (mh + 2.0 * b)).max(0.5);
+        let canvas = Rect::from_center_size(area.center(), vec2((mw + 2.0 * b) * k, (mh + 2.0 * b) * k));
+        let resp = ui.allocate_rect(area, Sense::click_and_drag());
+        let to_screen = |x: f32, y: f32| pos2(canvas.min.x + (x + b) * k, canvas.min.y + (y + b) * k);
+        // Load the big photo; the frame art comes in two pieces around it.
+        let key = m.photo_key();
+        if self.crop.photo.as_ref().map(|p| &p.0) != Some(&key) && self.crop.asked.as_ref() != Some(&key) {
+            self.crop.asked = Some(key.clone());
+            self.engine.push(Prio::Editor, Task::Load { photo: key.clone() });
+        }
+        let ppp = ctx.pixels_per_point();
+        let px = (((canvas.width() * ppp) as u32).clamp(200, 1600), ((canvas.height() * ppp) as u32).clamp(200, 2000));
+        if let Some(spec) = self.spec(uid, true, Part::All) {
+            let sig = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                format!("{:?}{:?}{:?}{:?}", spec.layers, spec.size, spec.bleed, (&spec.name, &spec.date, &spec.event, spec.bg)).hash(&mut h);
+                px.hash(&mut h);
+                self.rev_global.hash(&mut h);
+                h.finish()
+            };
+            let rev = self.editor_rev(EDITOR_SLOT, sig);
+            self.request(EDITOR_SLOT, rev, spec, None, px, vec![Part::Under, Part::Over], Prio::Editor);
+        }
+        let p = ui.painter_at(area);
+        p.rect_filled(canvas, 0.0, Color32::from_rgb(s.bg[0], s.bg[1], s.bg[2]));
+        let tex_ok = self.tex.get(&EDITOR_SLOT).filter(|t| t.hs.len() == 2);
+        if let Some(t) = tex_ok {
+            p.image(t.hs[0].id(), canvas, super::super::UV, Color32::WHITE);
+        }
+        // The live photo.
+        let a = self.area_of(self.project.get(uid).unwrap());
+        let crop = self.project.get(uid).map(|m| m.crop).unwrap_or_default();
+        let mut win = None;
+        if let Some((pk, ph)) = self.crop.photo.clone().filter(|(pk, _)| *pk == key) {
+            let stale = self.crop.tex.as_ref().is_none_or(|t| t.0 != pk || t.1 != crop.rot || t.2 != crop.flip);
+            if stale {
+                let img = render::orient(&ph.img, &crop);
+                let c = ColorImage::from_rgb([img.width() as usize, img.height() as usize], img.as_raw());
+                self.crop.tex = Some((pk, crop.rot, crop.flip, ctx.load_texture("magnet-crop-live", c, TextureOptions::LINEAR)));
+            }
+            if let Some((_, _, _, tex)) = &self.crop.tex {
+                let sz = tex.resolution_vec2();
+                let (iw, ih) = (sz.x, sz.y);
+                let r = Rect::from_min_max(to_screen(a.0, a.1), to_screen(a.0 + a.2, a.1 + a.3));
+                let (cx, cy, vw, vh) = render::window(iw, ih, a.2, a.3, &crop);
+                if crop.fit {
+                    let f = render::fit_rect(iw, ih, (r.min.x, r.min.y, r.width(), r.height()));
+                    p.image(tex.id(), Rect::from_min_size(pos2(f.0, f.1), vec2(f.2, f.3)), super::super::UV, Color32::WHITE);
+                } else {
+                    let uv = Rect::from_min_max(pos2(cx - vw / 2.0, cy - vh / 2.0), pos2(cx + vw / 2.0, cy + vh / 2.0));
+                    ui.painter_at(r.intersect(area)).image(tex.id(), r, uv, Color32::WHITE);
+                }
+                win = Some((r, vw, vh, cx, cy));
+            }
+        } else {
+            p.text(canvas.center(), Align2::CENTER_CENTER, "Loading the photo…", FontId::proportional(14.0), Color32::from_gray(150));
+        }
+        if let Some(t) = tex_ok {
+            p.image(t.hs[1].id(), canvas, super::super::UV, Color32::WHITE);
+        }
+        // Overlays: bleed tint, trim line, safe area, faces.
+        let trim = Rect::from_min_max(to_screen(0.0, 0.0), to_screen(mw, mh));
+        let tint = Color32::from_rgba_unmultiplied(220, 40, 40, 70);
+        for r in [
+            Rect::from_min_max(canvas.min, pos2(canvas.max.x, trim.min.y)),
+            Rect::from_min_max(pos2(canvas.min.x, trim.max.y), canvas.max),
+            Rect::from_min_max(pos2(canvas.min.x, trim.min.y), pos2(trim.min.x, trim.max.y)),
+            Rect::from_min_max(pos2(trim.max.x, trim.min.y), pos2(canvas.max.x, trim.max.y)),
+        ] {
+            p.rect_filled(r, 0.0, tint);
+        }
+        p.rect_stroke(trim, 0.0, Stroke::new(1.0, Color32::WHITE), egui::StrokeKind::Middle);
+        let safe = Rect::from_min_max(to_screen(s.safe, s.safe), to_screen(mw - s.safe, mh - s.safe));
+        p.add(egui::Shape::dashed_line(&[safe.left_top(), safe.right_top(), safe.right_bottom(), safe.left_bottom(), safe.left_top()], Stroke::new(1.2, Color32::from_rgb(90, 200, 250)), 6.0, 4.0));
+        if self.crop.show_faces {
+            if let (Some((r, vw, vh, cx, cy)), Some(an)) = (win, self.project.get(uid).and_then(|m| self.analysis_of(m)).cloned()) {
+                for f in &an.faces {
+                    let bx = render::orient_box(*f, &crop);
+                    let x0 = r.min.x + (bx[0] - (cx - vw / 2.0)) / vw * r.width();
+                    let y0 = r.min.y + (bx[1] - (cy - vh / 2.0)) / vh * r.height();
+                    let fr = Rect::from_min_size(pos2(x0, y0), vec2(bx[2] / vw * r.width(), bx[3] / vh * r.height()));
+                    ui.painter_at(area).rect_stroke(fr, 2.0, Stroke::new(1.5, Color32::from_rgb(80, 220, 120)), egui::StrokeKind::Middle);
+                }
+            }
+        }
+        // Moving and zooming.
+        if let Some((r, vw, vh, _, _)) = win {
+            if resp.dragged() && !crop.fit {
+                let d = resp.drag_delta();
+                self.edit_crop(uid, "Move photo", |c| {
+                    let (cx, cy, _, _) = (c.cx, c.cy, 0, 0);
+                    c.cx = cx - d.x / r.width() * vw;
+                    c.cy = cy - d.y / r.height() * vh;
+                });
+                // The window is clamped when drawn; keep the stored centre inside too.
+                if let Some(m) = self.project.get_mut(uid) {
+                    m.crop.cx = m.crop.cx.clamp(vw / 2.0, 1.0 - vw / 2.0);
+                    m.crop.cy = m.crop.cy.clamp(vh / 2.0, 1.0 - vh / 2.0);
+                }
+                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            } else if resp.hovered() {
+                ctx.set_cursor_icon(egui::CursorIcon::Grab);
+            }
+        }
+        if resp.hovered() {
+            let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+            let f = (1.0 + scroll * 0.0015) * pinch;
+            if (f - 1.0).abs() > 1e-4 && !crop.fit {
+                self.edit_crop(uid, "Zoom", |c| c.zoom = (c.zoom * f).clamp(1.0, 6.0));
+            }
+        }
+        // Where the picture's safe area and numbers are.
+        p.text(canvas.min + vec2(0.0, -2.0), Align2::LEFT_BOTTOM, format!("{}  ·  {}", self.project.get(uid).map(|m| m.name.clone()).unwrap_or_default(), s.describe()), FontId::proportional(12.0), theme::text_dim());
+    }
+}

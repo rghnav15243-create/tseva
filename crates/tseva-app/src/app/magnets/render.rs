@@ -26,7 +26,6 @@ pub enum Part {
 pub struct Spec {
     pub size: (f32, f32),
     pub bleed: f32,
-    pub safe: f32,
     pub bg: [u8; 3],
     pub radius: f32,
     pub layers: Vec<Layer>,
@@ -47,7 +46,6 @@ impl Spec {
         Self {
             size,
             bleed: s.bleed,
-            safe: s.safe,
             bg: s.bg,
             radius: s.radius,
             layers: frame.map(|f| scale_frame(f, size)).unwrap_or_default(),
@@ -68,11 +66,6 @@ impl Spec {
         }
     }
 
-    /// Pixel size of the canvas at `dpi`.
-    pub fn canvas_px(&self, dpi: f32) -> (u32, u32) {
-        let b = if self.with_bleed { 2.0 * self.bleed } else { 0.0 };
-        (super::project::mm_px(self.size.0 + b, dpi), super::project::mm_px(self.size.1 + b, dpi))
-    }
 }
 
 pub fn frame_of<'a>(m: &'a Magnet, lib: &'a FrameLib) -> Option<&'a Frame> {
@@ -139,7 +132,7 @@ pub fn fit_rect(iw: f32, ih: f32, area: (f32, f32, f32, f32)) -> (f32, f32, f32,
 }
 
 /// Turns and flips a photo as the crop says.
-pub fn orient(img: &RgbImage, crop: &Crop) -> std::borrow::Cow<'_, RgbImage> {
+pub fn orient<'a>(img: &'a RgbImage, crop: &Crop) -> std::borrow::Cow<'a, RgbImage> {
     if crop.rot % 4 == 0 && !crop.flip {
         return std::borrow::Cow::Borrowed(img);
     }
@@ -158,7 +151,7 @@ pub fn orient(img: &RgbImage, crop: &Crop) -> std::borrow::Cow<'_, RgbImage> {
 /// A box (0..1 of the unturned photo) as it lies after the crop's turn and flip.
 pub fn orient_box(b: [f32; 4], crop: &Crop) -> [f32; 4] {
     let [x, y, w, h] = b;
-    let (mut x, mut y, mut w, mut h) = match crop.rot % 4 {
+    let (mut x, y, w, h) = match crop.rot % 4 {
         1 => (1.0 - y - h, x, h, w),
         2 => (1.0 - x - w, 1.0 - y - h, w, h),
         3 => (y, 1.0 - x - w, h, w),
@@ -167,7 +160,6 @@ pub fn orient_box(b: [f32; 4], crop: &Crop) -> [f32; 4] {
     if crop.flip {
         x = 1.0 - x - w;
     }
-    let _ = (&mut y, &mut h);
     [x, y, w, h]
 }
 
@@ -355,11 +347,6 @@ pub fn load_png(path: &str) -> Option<Arc<RgbaImage>> {
     img
 }
 
-pub fn forget_png(path: &str) {
-    IMAGES.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
-    SIZED.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| k.0 != path);
-}
-
 fn draw_image(img: &mut RgbaImage, m: Map, l: &Layer, path: &str) {
     let Some(src) = load_png(path) else { return };
     let (x, y, w, h) = m.rect(l.x, l.y, l.w, l.h);
@@ -449,7 +436,7 @@ pub fn render(spec: &Spec, photo: Option<&RgbImage>, w_px: u32, h_px: u32, q: Qu
         Part::Under => i < split,
         Part::Over => i > split || (first_photo.is_none() && i >= split),
     };
-    if spec.part != Part::Over && first_photo.is_none() {
+    if spec.part == Part::All && first_photo.is_none() {
         let a = spec.photo_rect();
         draw_main(&mut img, a, 0.0, 1.0);
     }
@@ -539,7 +526,6 @@ mod tests {
         Spec {
             size: (50.0, 70.0),
             bleed: 2.0,
-            safe: 3.0,
             bg: [255, 255, 255],
             radius: 0.0,
             layers,

@@ -482,7 +482,7 @@ impl LumenApp {
             } else {
                 let (w, h) = lumen_develop::output_size(img, &p);
                 d.buf.resize((w * h * 4) as usize, 0);
-                lumen_develop::render(img, &p, &mut d.buf);
+                super::proof_view::render(img, &p, &mut d.buf);
                 d.buf_dims = (w, h);
                 d.canvas = None;
             }
@@ -687,6 +687,10 @@ impl LumenApp {
         }
 
         let p = ui.painter_at(area);
+        // Soft proofing: the paper behind the photo.
+        if let Some(paper) = super::proof_view::background() {
+            p.rect_filled(area, 0.0, paper);
+        }
         if self.zoomed && d.img.is_some() {
             if resp.dragged() && !mask_on {
                 self.pan += resp.drag_delta();
@@ -733,7 +737,7 @@ impl LumenApp {
             if d.zkey.as_ref() != Some(&key) {
                 let (w, h) = (fx1 - fx0, fy1 - fy0);
                 d.zbuf.resize((w * h * 4) as usize, 0);
-                lumen_develop::render_region(&src, &params, fx0, fy0, w, h, &mut d.zbuf);
+                super::proof_view::render_region(&src, &params, fx0, fy0, w, h, &mut d.zbuf);
                 let color = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &clip_marked(&d.zbuf, d.clipping && !d.before));
                 let opts = if self.zoom_scale >= 2.0 { TextureOptions::NEAREST } else { TextureOptions::LINEAR };
                 match &mut d.ztex {
@@ -966,6 +970,7 @@ impl LumenApp {
         let scope_id = egui::Id::unique("show_vectorscope");
         let scope = ui.data_mut(|m| *m.get_persisted_mut_or(scope_id, false));
         match &d.hist {
+            _ if !scope && super::proof_view::hdr_histogram(ui, &d.params) => {}
             Some(h) => {
                 let r = if scope { h.show_scope(ui, 120.0) } else { h.show(ui, 96.0) };
                 if r.on_hover_text(if scope { "Vectorscope. Click for the histogram" } else { "Click for the vectorscope" }).clicked() {
@@ -987,6 +992,8 @@ impl LumenApp {
             }
             _ => {}
         }
+        ui.add_space(4.0);
+        let proof_copy = super::proof_view::panel(ui, d);
         ui.add_space(8.0);
         // Tabs in Lightroom's tool order; the numbers stay (0 Edit, 1 Crop, 2 Masks, 3 History, 4 Remove).
         const ORDER: [usize; 5] = [0, 1, 4, 2, 3];
@@ -1567,6 +1574,10 @@ impl LumenApp {
         }
         if turn != 0 {
             self.rotate_quarter(turn);
+        }
+        if proof_copy {
+            self.create_virtual_copy();
+            self.status = "Made a proof copy: adjust it for this output".into();
         }
     }
 

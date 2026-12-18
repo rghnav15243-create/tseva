@@ -11,7 +11,7 @@ use crate::{blur, hsv_to_rgb, rgb_to_hsv, Linear, HSL_CENTRES};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Every setting: (name in the text format, default). Defaults are Lightroom's.
-pub const LOOK_NAMES: [(&str, f32); 66] = [
+pub const LOOK_NAMES: [(&str, f32); 70] = [
     ("pc.highlights", 0.0),
     ("pc.lights", 0.0),
     ("pc.darks", 0.0),
@@ -82,11 +82,17 @@ pub const LOOK_NAMES: [(&str, f32); 66] = [
     ("pt.dsat", 0.0),
     ("pt.dlum", 0.0),
     ("pt.range", 50.0),
+    // HDR editing (see `hdr`): on/off, the most headroom above SDR white (stops) and the SDR
+    // rendition's own brightness and contrast (-100..100).
+    ("hdr.on", 0.0),
+    ("hdr.headroom", 3.0),
+    ("hdr.sdr_bright", 0.0),
+    ("hdr.sdr_contrast", 0.0),
 ];
 
 /// The values of [`LOOK_NAMES`], in the same order.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Look(pub [f32; 66]);
+pub struct Look(pub [f32; 70]);
 
 impl Default for Look {
     fn default() -> Self {

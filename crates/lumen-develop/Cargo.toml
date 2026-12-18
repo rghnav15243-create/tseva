@@ -19,3 +19,9 @@ png = "0.18"
 flate2 = "1"
 weezl = "0.1"
 ab_glyph = "0.2"
+# AVIF (rav1e, pure Rust; no asm so no NASM is needed), JPEG XL (jixel, pure Rust) and
+# ICC colour management for soft proofing (LittleCMS, MIT, built from its bundled source).
+rav1e = { version = "0.8", default-features = false, features = ["threading"] }
+avif-serialize = "0.8"
+jixel = { version = "0.5", default-features = false, features = ["avx", "sse"] }
+lcms2 = "6"

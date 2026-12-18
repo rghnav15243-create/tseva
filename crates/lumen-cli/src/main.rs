@@ -22,7 +22,8 @@ USAGE:
                                  data in $LUMEN_DATA_DIR, default ./out/data)
   lumen-cli cull <folder>       (group bursts, rank shots, print suggestions)
   lumen-cli export <raw> <out> [key=value…]
-      format=jpeg|tiff|png|original  q=92  kb=500  bits=16  comp=none|deflate|lzw
+      format=jpeg|tiff|png|avif|jxl|dng|original  q=92  kb=500  bits=16 (AVIF: 10)  comp=none|deflate|lzw
+      hdr=pq|hlg (AVIF, JPEG XL; JPEG: gain map)  lossless=1 (JPEG XL)  dng=edited|unedited
       color=srgb|p3|adobe|prophoto  long=N  short=N  fit=WxH  mp=N  pct=N  enlarge=1  ppi=N
       sharpen=screen|matte|glossy  amount=0|1|2  meta=all|copyright  nogps=1
       copyright=TEXT  rating=N  wm=TEXT  wmsize=%  wmopacity=0..1  wmpos=0..8  auto=1  edit=name=v;name=v";
@@ -596,12 +597,15 @@ fn ai_check(raw: &Path, model: Option<&Path>) -> Result<()> {
 
 /// Export with all the options, as key=value arguments (see USAGE). Timed.
 fn export_cmd(raw: &Path, out: &Path, kv: &[String]) -> Result<()> {
-    use lumen_develop::{ColorSpace, ExportOptions, Format, Resize, SharpenFor, TiffCompression, Watermark, WatermarkPos};
+    use lumen_develop::{ColorSpace, ExportOptions, Format, HdrOut, Resize, SharpenFor, TiffCompression, Watermark, WatermarkPos};
     // The format follows the output's extension unless format= says otherwise.
     let ext = out.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     let format = match ext.as_str() {
         "tif" | "tiff" => Format::Tiff,
         "png" => Format::Png,
+        "avif" => Format::Avif,
+        "jxl" => Format::Jxl,
+        "dng" => Format::Dng,
         _ => Format::Jpeg,
     };
     let mut o = ExportOptions { format, ..Default::default() };
@@ -612,10 +616,13 @@ fn export_cmd(raw: &Path, out: &Path, kv: &[String]) -> Result<()> {
         let (k, v) = a.split_once('=').ok_or_else(|| format!("expected key=value, got {a}"))?;
         let num = |v: &str| v.parse::<f32>().map_err(|_| format!("bad number for {k}: {v}"));
         match k {
-            "format" => o.format = match v { "jpeg" | "jpg" => Format::Jpeg, "tiff" | "tif" => Format::Tiff, "png" => Format::Png, "original" => Format::Original, _ => return Err(format!("unknown format {v}").into()) },
+            "format" => o.format = match v { "jpeg" | "jpg" => Format::Jpeg, "tiff" | "tif" => Format::Tiff, "png" => Format::Png, "avif" => Format::Avif, "jxl" => Format::Jxl, "dng" => Format::Dng, "original" => Format::Original, _ => return Err(format!("unknown format {v}").into()) },
             "q" => o.quality = num(v)? as u8,
             "kb" => o.max_kb = num(v)? as u32,
-            "bits" => o.bits16 = v == "16",
+            "bits" => o.bits16 = v == "16" || v == "10",
+            "hdr" => o.hdr = match v { "pq" => HdrOut::Pq, "hlg" => HdrOut::Hlg, _ => HdrOut::Off },
+            "lossless" => o.lossless = v == "1",
+            "dng" => o.dng_edits = v != "unedited",
             "comp" => o.tiff_compression = match v { "none" => TiffCompression::None, "lzw" => TiffCompression::Lzw, _ => TiffCompression::Deflate },
             "color" => o.color = match v { "p3" => ColorSpace::DisplayP3, "adobe" => ColorSpace::AdobeRgb, "prophoto" => ColorSpace::ProPhoto, _ => ColorSpace::Srgb },
             "long" => o.resize = Resize::LongEdge(num(v)? as u32),
@@ -653,6 +660,16 @@ fn export_cmd(raw: &Path, out: &Path, kv: &[String]) -> Result<()> {
     let (w, h) = lumen_develop::export(raw, &p, out, &o)?;
     let size = std::fs::metadata(out)?.len();
     println!("{} -> {} {}x{} {} KB in {:?}", raw.display(), out.display(), w, h, size / 1024, t0.elapsed());
+    if o.format == Format::Dng {
+        // Structure check: every tag and strip inside the file, tags in order, the DNG tags there.
+        let tags = lumen_develop::read_tiff_tags(out)?;
+        let has = |t: u16| tags.iter().any(|e| e.0 == t);
+        let missing: Vec<u16> = [254, 256, 257, 258, 262, 273, 277, 279, 50706, 50708, 50721, 50728, 50778].into_iter().filter(|t| !has(*t)).collect();
+        if !missing.is_empty() {
+            return Err(format!("DNG is missing tags {missing:?}").into());
+        }
+        println!("DNG structure OK: {} tags", tags.len());
+    }
     Ok(())
 }
 

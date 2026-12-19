@@ -97,6 +97,45 @@ impl MagnetsUi {
         }
     }
 
+    /// For a frame with several photo areas: pick the photos for the areas after the first.
+    fn extra_photos(&mut self, ui: &mut egui::Ui, uid: u64) {
+        let Some(m) = self.project.get(uid) else { return };
+        let areas = self.frame_of(m).map_or(0, |f| f.layers.iter().filter(|l| l.visible && matches!(l.kind, super::project::Kind::Photo { .. })).count());
+        if areas < 2 {
+            return;
+        }
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new("Photo areas").strong().color(theme::text()));
+        widgets::dim_text(ui, "Select photos on the Magnets tab, then press Use selected.");
+        let others: Vec<u64> = self.sel.iter().copied().filter(|u| *u != uid).collect();
+        for n in 1..areas {
+            let cur = self.project.get(uid).and_then(|m| m.extra.get(n - 1).cloned()).filter(|e| !e.0.is_empty());
+            ui.horizontal(|ui| {
+                let label = cur.as_ref().map(|e| std::path::Path::new(&e.0).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()).unwrap_or_else(|| "same photo".into());
+                ui.label(format!("Area {}: {label}", n + 1));
+                if ui.add_enabled(others.len() >= n, egui::Button::new("Use selected").small()).on_hover_text("The next selected photo goes here").clicked() {
+                    if let Some(src) = others.get(n - 1).and_then(|u| self.project.get(*u)).map(|s| (s.path.clone(), s.edit.clone())) {
+                        if let Some(m) = self.project.get_mut(uid) {
+                            while m.extra.len() < n {
+                                m.extra.push((String::new(), String::new()));
+                            }
+                            m.extra[n - 1] = src;
+                        }
+                        self.touch(uid);
+                        self.changed("Photo area");
+                    }
+                }
+                if cur.is_some() && ui.small_button("Clear").clicked() {
+                    if let Some(m) = self.project.get_mut(uid) {
+                        m.extra[n - 1] = (String::new(), String::new());
+                    }
+                    self.touch(uid);
+                    self.changed("Photo area");
+                }
+            });
+        }
+    }
+
     pub fn edit_crop(&mut self, uid: u64, label: &str, f: impl FnOnce(&mut Crop)) {
         if let Some(m) = self.project.get_mut(uid) {
             f(&mut m.crop);
@@ -121,6 +160,7 @@ impl MagnetsUi {
                 self.move_cur(1, order, false);
             }
         });
+        self.extra_photos(ui, uid);
         ui.add_space(8.0);
         let c = self.project.get(uid).map(|m| m.crop).unwrap_or_default();
         ui.horizontal_wrapped(|ui| {

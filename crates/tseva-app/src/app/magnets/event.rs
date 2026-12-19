@@ -1293,6 +1293,10 @@ impl MagnetsUi {
             changed |= ui.add(egui::TextEdit::singleline(&mut self.project.date).desired_width(140.0)).changed();
             ui.end_row();
 
+            ui.label("Date on frames");
+            changed |= ui.add(egui::TextEdit::singleline(&mut self.project.date_fmt).desired_width(140.0).hint_text("dd.mm.yy")).on_hover_text("dd day, mm month, yy or yyyy year").changed();
+            ui.end_row();
+
             ui.label("Frame");
             let cur = self.project.default_frame.and_then(|id| self.lib.get(id)).map(|f| f.name.clone()).unwrap_or_else(|| "No frame".into());
             let mut pick = None;

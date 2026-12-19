@@ -27,3 +27,15 @@ AI models (all run locally on this computer)
   LaMa (big-lama) inpainting ........... Apache-2.0 . Samsung AI (ONNX by Carve)
   DETR ResNet-50 panoptic .............. Apache-2.0 . Facebook AI (ONNX by Xenova)
   CLIP ViT-B/32 ........................ MIT ........ OpenAI (ONNX by Xenova)
+
+------------------------------------------------------------------------
+Bundled fonts (assets/fonts), used by the Magnets frame editor
+------------------------------------------------------------------------
+Secular One, Suez One, Karantina, Varela Round, Rubik and Amatic SC are
+licensed under the SIL Open Font License 1.1 (full text next to each font:
+assets/fonts/OFL-*.txt). Source: https://github.com/google/fonts (ofl/).
+
+tiny-skia (BSD-3-Clause) draws the frame shapes; qrcodegen (MIT) draws the
+guest upload QR code.
+
+resvg / usvg (Apache-2.0 OR MIT) render imported SVG elements.

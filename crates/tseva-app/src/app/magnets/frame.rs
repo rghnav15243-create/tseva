@@ -26,13 +26,122 @@ pub struct FrameState {
     pub layer: Option<usize>,
     drag: Option<Drag>,
     guides: Vec<(bool, f32)>,
+    /// More layers selected along with `layer` (Ctrl+click in the list).
+    multi: Vec<usize>,
+    /// Layers copied with Ctrl+C, for pasting into any frame.
+    clip: Vec<Layer>,
+    /// Colours for new library elements, thumbnails, and imported elements.
+    el_c1: [u8; 3],
+    el_c2: [u8; 3],
+    el_thumbs: std::collections::HashMap<String, egui::TextureHandle>,
+    el_mine: Option<Vec<std::path::PathBuf>>,
+    el_cat: usize,
+    el_open: bool,
+    pub(super) font_open: bool,
+    el_remove_white: bool,
+    /// An imported frame picture waiting for Accept.
+    pending: Option<Pending>,
+}
+
+struct Pending {
+    path: std::path::PathBuf,
+    img: image::RgbaImage,
+    area: Option<(u32, u32, u32, u32)>,
+    note: &'static str,
+    tex: Option<egui::TextureHandle>,
 }
 
 impl FrameState {
+    /// Screenshot hook: the name line selected, the element library and the font list open.
+    pub(super) fn demo_editor(&mut self, f: Option<&Frame>) {
+        self.layer = f.and_then(|f| f.layers.iter().position(|l| l.name == "Name line"));
+        self.el_open = true;
+        self.font_open = true;
+    }
+
     pub fn open(&mut self, id: u64) {
         self.id = Some(id);
         self.layer = None;
+        self.multi.clear();
     }
+}
+
+/// A tiny picture of what the layer is, for the layer list.
+fn layer_icon(ui: &mut egui::Ui, l: &Layer) {
+    let (r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+    let p = ui.painter_at(r);
+    let c = |rgb: [u8; 3]| Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+    p.rect_filled(r, 3.0, Color32::from_gray(90));
+    let i = r.shrink(3.0);
+    match &l.kind {
+        Kind::Photo { .. } => {
+            p.rect_filled(i, 1.0, Color32::from_rgb(110, 150, 200));
+            p.add(egui::Shape::convex_polygon(vec![i.left_bottom(), pos2(i.center().x, i.top() + 3.0), i.right_bottom()], Color32::from_rgb(70, 110, 70), Stroke::NONE));
+        }
+        Kind::Text { color, .. } => {
+            p.text(r.center(), egui::Align2::CENTER_CENTER, "T", egui::FontId::proportional(13.0), c(*color));
+        }
+        Kind::Rect { fill, stroke, .. } => {
+            if let Some(f) = fill {
+                p.rect_filled(i, 1.0, c(*f));
+            } else {
+                p.rect_stroke(i, 1.0, Stroke::new(1.5, c(*stroke)), egui::StrokeKind::Inside);
+            }
+        }
+        Kind::Shape { fill, stroke, shape, .. } => {
+            let col = c(fill.unwrap_or(*stroke));
+            match *shape {
+                1 => {
+                    p.circle_filled(r.center(), 6.0, col);
+                }
+                0 => {
+                    p.line_segment([i.left_center(), i.right_center()], Stroke::new(2.0, col));
+                }
+                _ => {
+                    p.text(r.center(), egui::Align2::CENTER_CENTER, "★", egui::FontId::proportional(13.0), col);
+                }
+            }
+        }
+        Kind::Border { color, .. } => {
+            p.rect_stroke(i, 2.0, Stroke::new(1.5, c(*color)), egui::StrokeKind::Inside);
+        }
+        Kind::Scatter { color, .. } => {
+            for (dx, dy) in [(-4.0, -3.0), (3.0, -4.0), (0.0, 1.0), (-3.0, 4.0), (4.0, 3.0)] {
+                p.circle_filled(r.center() + vec2(dx, dy), 1.5, c(*color));
+            }
+        }
+        Kind::Shadow { .. } => {
+            p.rect_filled(i.translate(vec2(1.5, 1.5)), 1.0, Color32::from_black_alpha(160));
+        }
+        Kind::Element { color, .. } => {
+            p.text(r.center(), egui::Align2::CENTER_CENTER, "✦", egui::FontId::proportional(13.0), c(*color));
+        }
+        Kind::Image { .. } => {
+            p.text(r.center(), egui::Align2::CENTER_CENTER, "▣", egui::FontId::proportional(13.0), Color32::from_gray(210));
+        }
+    }
+}
+
+/// Shadow, glow and (for text) arc controls; true when something changed.
+fn fx_controls(ui: &mut egui::Ui, fx: &mut super::project::Fx, text: bool) -> bool {
+    let mut ch = false;
+    ui.horizontal(|ui| {
+        ch |= ui.add(egui::DragValue::new(&mut fx.shadow).range(0.0..=6.0).speed(0.02).max_decimals(2).prefix("Shadow ").suffix(" mm")).changed();
+        ch |= ui.color_edit_button_srgb(&mut fx.shadow_color).changed();
+    });
+    ui.horizontal(|ui| {
+        ch |= ui.add(egui::DragValue::new(&mut fx.shadow_blur).range(0.0..=6.0).speed(0.02).max_decimals(2).prefix("Shadow blur ").suffix(" mm")).changed();
+    });
+    ui.horizontal(|ui| {
+        ch |= ui.add(egui::DragValue::new(&mut fx.glow).range(0.0..=8.0).speed(0.02).max_decimals(2).prefix("Glow ").suffix(" mm")).changed();
+        ch |= ui.color_edit_button_srgb(&mut fx.glow_color).changed();
+    });
+    if text {
+        ui.horizontal(|ui| {
+            ch |= ui.add(egui::DragValue::new(&mut fx.arc).range(-300.0..=300.0).speed(1.0).prefix("Arc ").suffix("°")).on_hover_text("Bends one line of text along a circle; minus curves it down").changed();
+        });
+    }
+    ch
 }
 
 const HANDLES: [(f32, f32); 8] = [(0.0, 0.0), (0.5, 0.0), (1.0, 0.0), (1.0, 0.5), (1.0, 1.0), (0.5, 1.0), (0.0, 1.0), (0.0, 0.5)];
@@ -99,12 +208,64 @@ impl MagnetsUi {
             }
             self.frame_canvas(ctx, ui);
         });
+        self.import_dialog(ctx);
         self.frame_keys(ctx);
+    }
+
+    fn import_dialog(&mut self, ctx: &egui::Context) {
+        let Some(p) = &mut self.frame.pending else { return };
+        if p.tex.is_none() {
+            let (w, h) = p.img.dimensions();
+            let k = (720.0 / w as f32).min(1.0);
+            let small = image::imageops::resize(&p.img, (w as f32 * k) as u32, (h as f32 * k) as u32, image::imageops::FilterType::Triangle);
+            let ci = egui::ColorImage::from_rgba_unmultiplied([small.width() as usize, small.height() as usize], small.as_raw());
+            p.tex = Some(ctx.load_texture("frame_import", ci, Default::default()));
+        }
+        let mut accept = false;
+        let mut cancel = false;
+        egui::Modal::new(egui::Id::unique("frame_import")).show(ctx, |ui| {
+            ui.set_width(740.0);
+            ui.label(RichText::new("Import frame image").size(16.0).strong());
+            widgets::dim_text(ui, p.note);
+            if let Some(t) = &p.tex {
+                let size = t.resolution_vec2();
+                let (r, _) = ui.allocate_exact_size(size, Sense::hover());
+                let pt = ui.painter_at(r);
+                pt.rect_filled(r, 0.0, Color32::from_gray(120));
+                pt.image(t.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                if let Some((x, y, w, h)) = p.area {
+                    let (iw, ih) = p.img.dimensions();
+                    let a = Rect::from_min_size(r.min + vec2(x as f32 / iw as f32 * size.x, y as f32 / ih as f32 * size.y), vec2(w as f32 / iw as f32 * size.x, h as f32 / ih as f32 * size.y));
+                    pt.rect_stroke(a, 0.0, Stroke::new(2.0, Color32::from_rgb(255, 80, 80)), egui::StrokeKind::Inside);
+                }
+            }
+            ui.horizontal(|ui| {
+                accept = ui.button("Accept").clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if cancel {
+            self.frame.pending = None;
+        } else if accept {
+            self.accept_import();
+        }
     }
 
     fn frame_keys(&mut self, ctx: &egui::Context) {
         if ctx.egui_wants_keyboard_input() {
             return;
+        }
+        let (copy, paste) = ctx.input(|i| {
+            (
+                i.events.iter().any(|e| matches!(e, egui::Event::Copy)) || (i.modifiers.command && i.key_pressed(egui::Key::C)),
+                i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))) || (i.modifiers.command && i.key_pressed(egui::Key::V)),
+            )
+        });
+        if copy {
+            self.copy_layers();
+        }
+        if paste {
+            self.paste_layers();
         }
         let (dx, dy, shift, del, dup) = ctx.input(|i| {
             (
@@ -117,10 +278,14 @@ impl MagnetsUi {
         });
         if dx != 0 || dy != 0 {
             let step = if shift { 1.0 } else { 0.1 };
-            self.edit_layer("Nudge layer", |l| {
-                if !l.locked {
-                    l.x += dx as f32 * step;
-                    l.y += dy as f32 * step;
+            let sel = self.selection();
+            self.edit_frame("Nudge layers", |f| {
+                for i in sel {
+                    let l = &mut f.layers[i];
+                    if !l.locked {
+                        l.x += dx as f32 * step;
+                        l.y += dy as f32 * step;
+                    }
                 }
             });
         }
@@ -130,6 +295,106 @@ impl MagnetsUi {
         if dup {
             self.duplicate_layer();
         }
+    }
+
+    /// The selected layers: the main one plus the Ctrl+clicked, bottom to top.
+    fn selection(&self) -> Vec<usize> {
+        let n = self.cur_frame().map_or(0, |f| f.layers.len());
+        let mut v: Vec<usize> = self.frame.layer.into_iter().chain(self.frame.multi.iter().copied()).filter(|i| *i < n).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    fn copy_layers(&mut self) {
+        let sel = self.selection();
+        if let Some(f) = self.cur_frame() {
+            let c: Vec<Layer> = sel.iter().map(|i| f.layers[*i].clone()).collect();
+            if !c.is_empty() {
+                self.frame.clip = c;
+                self.status = format!("Copied {} layer(s)", self.frame.clip.len());
+            }
+        }
+    }
+
+    fn paste_layers(&mut self) {
+        if self.frame.clip.is_empty() {
+            return;
+        }
+        let clip = self.frame.clip.clone();
+        let mut first = 0;
+        self.edit_frame("Paste layers", |f| {
+            first = f.layers.len();
+            for mut l in clip {
+                (l.x, l.y) = (l.x + 2.0, l.y + 2.0);
+                f.layers.push(l);
+            }
+        });
+        let n = self.frame.clip.len();
+        self.frame.layer = Some(first);
+        self.frame.multi = (first + 1..first + n).collect();
+    }
+
+    /// Align (0 left, 1 centre, 2 right, 3 top, 4 middle, 5 bottom), spread (6 across, 7 down),
+    /// group (8) or ungroup (9) the selected layers.
+    fn arrange(&mut self, op: u8) {
+        let sel = self.selection();
+        if sel.len() < 2 {
+            return;
+        }
+        self.edit_frame("Arrange layers", |f| {
+            let b = |f: &Frame| sel.iter().fold((f32::MAX, f32::MAX, f32::MIN, f32::MIN), |a, i| {
+                let l = &f.layers[*i];
+                (a.0.min(l.x), a.1.min(l.y), a.2.max(l.x + l.w), a.3.max(l.y + l.h))
+            });
+            let (x0, y0, x1, y1) = b(f);
+            match op {
+                0..=5 => {
+                    for i in &sel {
+                        let l = &mut f.layers[*i];
+                        match op {
+                            0 => l.x = x0,
+                            1 => l.x = (x0 + x1) / 2.0 - l.w / 2.0,
+                            2 => l.x = x1 - l.w,
+                            3 => l.y = y0,
+                            4 => l.y = (y0 + y1) / 2.0 - l.h / 2.0,
+                            _ => l.y = y1 - l.h,
+                        }
+                    }
+                }
+                6 | 7 if sel.len() > 2 => {
+                    let mut order = sel.clone();
+                    let key = |f: &Frame, i: usize| if op == 6 { f.layers[i].x } else { f.layers[i].y };
+                    order.sort_by(|a, c| key(f, *a).total_cmp(&key(f, *c)));
+                    let total: f32 = order.iter().map(|i| if op == 6 { f.layers[*i].w } else { f.layers[*i].h }).sum();
+                    let span = if op == 6 { x1 - x0 } else { y1 - y0 };
+                    let gap = (span - total) / (order.len() - 1) as f32;
+                    let mut at = if op == 6 { x0 } else { y0 };
+                    for i in order {
+                        let l = &mut f.layers[i];
+                        if op == 6 {
+                            l.x = at;
+                            at += l.w + gap;
+                        } else {
+                            l.y = at;
+                            at += l.h + gap;
+                        }
+                    }
+                }
+                8 => {
+                    let g = f.layers.iter().map(|l| l.group).max().unwrap_or(0) + 1;
+                    for i in &sel {
+                        f.layers[*i].group = g;
+                    }
+                }
+                9 => {
+                    for i in &sel {
+                        f.layers[*i].group = 0;
+                    }
+                }
+                _ => {}
+            }
+        });
     }
 
     fn delete_layer(&mut self) {
@@ -167,6 +432,10 @@ impl MagnetsUi {
             Kind::Shape { .. } => Layer::new("Shape", kind, w * 0.4, h * 0.4, w * 0.2, w * 0.2),
             Kind::Border { .. } => Layer::new("Border", kind, 0.0, 0.0, w, h),
             Kind::Scatter { .. } => Layer::new("Sparkles", kind, w * 0.04, h * 0.04, w * 0.92, h * 0.92),
+            Kind::Element { ref name, .. } => {
+                let (n, s) = (name.clone(), w.min(h) * 0.22);
+                Layer::new(&n, kind, (w - s) / 2.0, (h - s) / 2.0, s, s)
+            }
         };
         let mut at = 0;
         self.edit_frame("Add layer", |f| {
@@ -218,7 +487,7 @@ impl MagnetsUi {
             }
             ui.menu_button("Templates ▾", |ui| {
                 widgets::dim_text(ui, "Adds a copy to your library");
-                for t in templates::all() {
+                for t in templates::all().into_iter().chain(templates::multi()) {
                     if ui.button(&t.name).clicked() {
                         ui.close();
                         let id = self.lib.add(t);
@@ -237,6 +506,8 @@ impl MagnetsUi {
                 self.import_overlay();
             }
         });
+        ui.add_space(6.0);
+        self.element_library(ui);
         ui.add_space(6.0);
         let cats = self.lib.categories();
         let mut pick = None;
@@ -341,6 +612,115 @@ impl MagnetsUi {
         self.changed("Import frame");
     }
 
+    fn elements_dir(&self) -> std::path::PathBuf {
+        super::project::dir(&self.data).join("elements")
+    }
+
+    /// Built-in elements (drawn from code) and the pictures you imported, ready to drop in.
+    fn element_library(&mut self, ui: &mut egui::Ui) {
+        if self.frame.el_c1 == [0; 3] {
+            self.frame.el_c1 = [226, 70, 110];
+            self.frame.el_c2 = [240, 200, 80];
+        }
+        let open = self.frame.el_open;
+        if ui.button(if open { "Element library ▾" } else { "Element library ▸" }).clicked() {
+            self.frame.el_open = !open;
+        }
+        if !self.frame.el_open {
+            return;
+        }
+        let (c1, c2) = (self.frame.el_c1, self.frame.el_c2);
+        ui.horizontal(|ui| {
+            ui.color_edit_button_srgb(&mut self.frame.el_c1);
+            ui.color_edit_button_srgb(&mut self.frame.el_c2);
+            widgets::dim_text(ui, "Colours");
+        });
+        ui.horizontal_wrapped(|ui| {
+            for (i, c) in super::elements::CATEGORIES.iter().enumerate() {
+                if ui.add(egui::Button::selectable(self.frame.el_cat == i, *c)).clicked() {
+                    self.frame.el_cat = i;
+                }
+            }
+            if ui.add(egui::Button::selectable(self.frame.el_cat == 99, "Mine")).clicked() {
+                self.frame.el_cat = 99;
+            }
+        });
+        let ctx = ui.ctx().clone();
+        let mut add: Option<Kind> = None;
+        let cat = self.frame.el_cat;
+        if cat == 99 {
+            if self.frame.el_mine.is_none() {
+                let mut v: Vec<_> = std::fs::read_dir(self.elements_dir()).map(|r| r.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "png")).collect()).unwrap_or_default();
+                v.sort();
+                self.frame.el_mine = Some(v);
+            }
+            ui.horizontal_wrapped(|ui| {
+                for p in self.frame.el_mine.clone().unwrap_or_default() {
+                    let key = p.to_string_lossy().into_owned();
+                    if !self.frame.el_thumbs.contains_key(&key) {
+                        if let Ok(img) = image::open(&p) {
+                            let t = image::imageops::thumbnail(&img.to_rgba8(), 48, 48);
+                            let ci = egui::ColorImage::from_rgba_unmultiplied([t.width() as usize, t.height() as usize], t.as_raw());
+                            self.frame.el_thumbs.insert(key.clone(), ctx.load_texture(&key, ci, Default::default()));
+                        }
+                    }
+                    if let Some(t) = self.frame.el_thumbs.get(&key) {
+                        if ui.add(egui::Button::image(egui::Image::new(t).fit_to_exact_size(vec2(44.0, 44.0)))).on_hover_text(p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()).clicked() {
+                            add = Some(Kind::Image { path: key });
+                        }
+                    }
+                }
+            });
+            ui.checkbox(&mut self.frame.el_remove_white, "Remove white background when importing");
+            if ui.button("Import element…").on_hover_text("PNG, JPG or SVG; kept in your library").clicked() {
+                self.import_element();
+            }
+        } else {
+            let cat_name = super::elements::CATEGORIES[cat.min(4)];
+            ui.horizontal_wrapped(|ui| {
+                for (name, c) in super::elements::BUILTIN.iter().filter(|(_, c)| *c == cat_name) {
+                    let _ = c;
+                    let key = format!("{name}{c1:?}{c2:?}");
+                    if !self.frame.el_thumbs.contains_key(&key) {
+                        if let Some(img) = super::elements::render(name, 56, c1, c2) {
+                            let ci = egui::ColorImage::from_rgba_unmultiplied([56, 56], img.as_raw());
+                            self.frame.el_thumbs.insert(key.clone(), ctx.load_texture(&key, ci, Default::default()));
+                        }
+                    }
+                    if let Some(t) = self.frame.el_thumbs.get(&key) {
+                        if ui.add(egui::Button::image(egui::Image::new(t).fit_to_exact_size(vec2(44.0, 44.0)))).on_hover_text(*name).clicked() {
+                            add = Some(Kind::Element { name: name.to_string(), color: c1, color2: c2 });
+                        }
+                    }
+                }
+            });
+        }
+        if let Some(k) = add {
+            self.add_layer(k);
+        }
+    }
+
+    fn import_element(&mut self) {
+        let Some(path) = rfd::FileDialog::new().add_filter("Picture", &["png", "jpg", "jpeg", "svg"]).pick_file() else { return };
+        let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let img = if ext == "svg" { std::fs::read(&path).ok().and_then(|d| super::elements::svg_to_image(&d, 800)) } else { image::open(&path).ok().map(|i| i.to_rgba8()) };
+        let Some(mut img) = img else {
+            self.status = "Could not read that picture".into();
+            return;
+        };
+        if self.frame.el_remove_white {
+            shapes::remove_white(&mut img, 18);
+        }
+        let dir = self.elements_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "element".into());
+        if img.save(dir.join(format!("{name}.png"))).is_ok() {
+            self.frame.el_mine = None;
+            self.frame.el_cat = 99;
+            self.status = format!("Saved {name} to your elements");
+        }
+    }
+
     /// Turns a picture of a finished frame into a frame: the big white area in the middle
     /// becomes see-through with a soft edge, and a photo area is put exactly there.
     pub(super) fn import_frame_path(&mut self, path: &std::path::Path) {
@@ -349,26 +729,37 @@ impl MagnetsUi {
             return;
         };
         let mut rgba = img.to_rgba8();
-        let area = shapes::find_photo_area(&mut rgba, 14, 2);
-        let (iw, ih) = rgba.dimensions();
+        // Already see-through: use that part. Otherwise look for a big white middle.
+        let (area, note) = if let Some(a) = shapes::largest_transparent(&rgba) {
+            (Some(a), "Photo area: the see-through part of the picture")
+        } else if let Some(a) = shapes::find_photo_area(&mut rgba, 14, 2) {
+            (Some(a), "Photo area: the white middle, made see-through")
+        } else {
+            (None, "No photo area found; the picture is used as it is")
+        };
+        self.frame.pending = Some(Pending { path: path.to_path_buf(), img: rgba, area, note, tex: None });
+    }
+
+    pub(super) fn accept_import(&mut self) {
+        let Some(p) = self.frame.pending.take() else { return };
+        let (iw, ih) = p.img.dimensions();
         let (a, b) = self.project.settings.size();
         let (w, h) = if iw >= ih { (a.max(b), a.min(b)) } else { (a.min(b), a.max(b)) };
         let tmp = std::env::temp_dir().join(format!("tseva-frame-{}.png", std::process::id()));
-        if rgba.save(&tmp).is_err() {
+        if p.img.save(&tmp).is_err() {
             return;
         }
         let stored = self.store_asset(&tmp);
         let _ = std::fs::remove_file(&tmp);
         let Some(stored) = stored else { return };
         let mut layers = Vec::new();
-        if let Some((x, y, bw, bh)) = area {
+        if let Some((x, y, bw, bh)) = p.area {
             let (sx, sy) = (w / iw as f32, h / ih as f32);
             layers.push(Layer::new("Photo", Kind::Photo { radius: 0.0 }, x as f32 * sx, y as f32 * sy, bw as f32 * sx, bh as f32 * sy));
-        } else {
-            self.status = "No white photo area found; the picture is used as it is".into();
         }
+        self.status = p.note.into();
         layers.push(Layer::new("Frame picture", Kind::Image { path: stored }, 0.0, 0.0, w, h));
-        let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Imported frame".into());
+        let name = p.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Imported frame".into());
         let id = self.lib.add(Frame { id: 0, name, category: "Imported".into(), design: (w, h), landscape_variant: None, layers });
         self.frame.open(id);
         self.lib_changed();
@@ -443,9 +834,20 @@ impl MagnetsUi {
                 if ui.checkbox(&mut vis, "").on_hover_text("Visible").changed() {
                     self.edit_frame("Show or hide layer", |f| f.layers[i].visible = vis);
                 }
-                let label = l.name.clone();
-                if ui.add(egui::Button::selectable(sel == Some(i), label)).on_hover_text(l.kind.label()).clicked() {
-                    sel = Some(i);
+                layer_icon(ui, l);
+                let label = if l.group > 0 { format!("{} [{}]", l.name, l.group) } else { l.name.clone() };
+                let on = sel == Some(i) || self.frame.multi.contains(&i);
+                if ui.add(egui::Button::selectable(on, label)).on_hover_text(format!("{} (Ctrl+click adds to the selection)", l.kind.label())).clicked() {
+                    if ui.input(|inp| inp.modifiers.command) && sel.is_some() {
+                        if let Some(p) = self.frame.multi.iter().position(|x| *x == i) {
+                            self.frame.multi.remove(p);
+                        } else if sel != Some(i) {
+                            self.frame.multi.push(i);
+                        }
+                    } else {
+                        sel = Some(i);
+                        self.frame.multi = if l.group > 0 { (0..n).filter(|j| *j != i && f.layers[*j].group == l.group).collect() } else { Vec::new() };
+                    }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.add_enabled(i > 0, egui::Button::new("↓").small()).on_hover_text("Send back").clicked() {
@@ -462,6 +864,23 @@ impl MagnetsUi {
             });
         }
         self.frame.layer = sel;
+        if !self.selection().is_empty() {
+            ui.add_space(4.0);
+            let many = self.selection().len() > 1;
+            ui.horizontal_wrapped(|ui| {
+                for (op, label, tip) in [(0u8, "⇤", "Align left"), (1, "↔", "Centre across"), (2, "⇥", "Align right"), (3, "⤒", "Align top"), (4, "↕", "Centre down"), (5, "⤓", "Align bottom"), (6, "⋯", "Spread evenly across"), (7, "⋮", "Spread evenly down")] {
+                    if ui.add_enabled(many, egui::Button::new(label).small()).on_hover_text(tip).clicked() {
+                        self.arrange(op);
+                    }
+                }
+                if ui.add_enabled(many, egui::Button::new("Group").small()).clicked() {
+                    self.arrange(8);
+                }
+                if ui.add_enabled(many, egui::Button::new("Ungroup").small()).clicked() {
+                    self.arrange(9);
+                }
+            });
+        }
         if let Some((a, b)) = swap {
             self.edit_frame("Reorder layers", |f| f.layers.swap(a, b));
             self.frame.layer = Some(b);
@@ -470,6 +889,8 @@ impl MagnetsUi {
 
     fn layer_props(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
+        // The panel is narrow: shorter sliders keep every row inside it.
+        ui.spacing_mut().slider_width = 110.0;
         let Some(f) = self.cur_frame().cloned() else { return };
         ui.label(RichText::new(&f.name).size(15.0).strong().color(theme::text()));
         widgets::dim_text(ui, format!("Drawn for {:.0} × {:.0} mm; other sizes scale it", f.design.0, f.design.1));
@@ -555,8 +976,27 @@ impl MagnetsUi {
                     });
                 });
                 ch |= ui.add(egui::Slider::new(&mut ro, -180.0..=180.0).text("Turn")).changed();
+                let mut fx = l.fx;
+                if fx_controls(ui, &mut fx, false) {
+                    self.edit_layer("Shape effects", |l| l.fx = fx);
+                }
                 if ch {
                     self.edit_layer("Shape", |l| l.kind = Kind::Shape { shape: sh, points: pt, fill: fl, stroke: st, width: wd, dash: da, rot: ro });
+                }
+            }
+            Kind::Element { name, color, color2 } => {
+                let (mut c1, mut c2) = (color, color2);
+                widgets::dim_text(ui, format!("Library element: {name}"));
+                ui.horizontal(|ui| {
+                    let a = ui.color_edit_button_srgb(&mut c1).changed();
+                    let b = ui.color_edit_button_srgb(&mut c2).changed();
+                    if a || b {
+                        self.edit_layer("Element colours", |l| l.kind = Kind::Element { name: name.clone(), color: c1, color2: c2 });
+                    }
+                });
+                let mut fx = l.fx;
+                if fx_controls(ui, &mut fx, false) {
+                    self.edit_layer("Element effects", |l| l.fx = fx);
                 }
             }
             Kind::Border { style, color, color2, width, inset, radius, seed } => {
@@ -662,6 +1102,41 @@ impl MagnetsUi {
                 if ch {
                     self.edit_layer("Edit text", |l| l.kind = Kind::Text { text: t, size: sz, color: col, align: al, bold: bo });
                 }
+                // Font picker: Hebrew-capable fonts first.
+                super::fonts::warm();
+                let cur = if l.font.is_empty() { "Default".to_string() } else { l.font.clone() };
+                if ui.button(format!("Font: {cur} {}", if self.frame.font_open { "▾" } else { "▸" })).clicked() {
+                    self.frame.font_open = !self.frame.font_open;
+                }
+                if self.frame.font_open {
+                    egui::Frame::new().fill(theme::bg()).corner_radius(6.0).inner_margin(6.0).show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(190.0).auto_shrink([false, true]).show(ui, |ui| {
+                            if ui.selectable_label(l.font.is_empty(), "Default").clicked() {
+                                self.edit_layer("Font", |l| l.font.clear());
+                            }
+                            match super::fonts::list() {
+                                None => {
+                                    ui.label("Looking for fonts…");
+                                    ui.ctx().request_repaint();
+                                }
+                                Some(list) => {
+                                    let mut shown_other = false;
+                                    for i in list {
+                                        if !i.hebrew && !shown_other {
+                                            shown_other = true;
+                                            ui.separator();
+                                            widgets::dim_text(ui, "No Hebrew letters");
+                                        }
+                                        if ui.selectable_label(l.font == i.name, &i.name).clicked() {
+                                            let n = i.name.clone();
+                                            self.edit_layer("Font", |l| l.font = n);
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    });
+                }
                 let mut fx = l.fx;
                 let mut fch = false;
                 ui.horizontal(|ui| {
@@ -669,9 +1144,12 @@ impl MagnetsUi {
                     fch |= ui.color_edit_button_srgb(&mut fx.outline_color).changed();
                 });
                 ui.horizontal(|ui| {
-                    fch |= ui.add(egui::DragValue::new(&mut fx.spacing).range(-2.0..=10.0).speed(0.02).max_decimals(2).prefix("Letter space ").suffix(" mm")).changed();
+                    fch |= ui.add(egui::DragValue::new(&mut fx.spacing).range(-2.0..=10.0).speed(0.02).max_decimals(2).prefix("Spacing ").suffix(" mm")).changed();
+                });
+                ui.horizontal(|ui| {
                     fch |= ui.add(egui::DragValue::new(&mut fx.line).range(0.0..=3.0).speed(0.01).max_decimals(2).prefix("Line height x ")).changed();
                 });
+                fch |= fx_controls(ui, &mut fx, true);
                 if fch {
                     self.edit_layer("Text effects", |l| l.fx = fx);
                 }
@@ -786,11 +1264,42 @@ impl MagnetsUi {
         }
         let trim = Rect::from_min_max(to_screen(0.0, 0.0), to_screen(mw, mh));
         p.rect_stroke(trim, 0.0, Stroke::new(1.0, Color32::WHITE), egui::StrokeKind::Middle);
+        // mm rulers along the top and left edges.
+        {
+            let bar = Color32::from_black_alpha(150);
+            p.rect_filled(Rect::from_min_max(canvas.min, pos2(canvas.max.x, canvas.min.y + 13.0)), 0.0, bar);
+            p.rect_filled(Rect::from_min_max(canvas.min, pos2(canvas.min.x + 13.0, canvas.max.y)), 0.0, bar);
+            let font = egui::FontId::proportional(9.0);
+            for mm in 0..=(mw.max(mh).ceil() as i32) {
+                let len = if mm % 10 == 0 { 9.0 } else if mm % 5 == 0 { 6.0 } else { 3.0 };
+                if k < 3.0 && mm % 5 != 0 {
+                    continue;
+                }
+                let t = Stroke::new(1.0, Color32::from_white_alpha(200));
+                if (mm as f32) <= mw {
+                    let x = to_screen(mm as f32, 0.0).x;
+                    p.line_segment([pos2(x, canvas.min.y), pos2(x, canvas.min.y + len)], t);
+                    if mm % 10 == 0 && mm > 0 {
+                        p.text(pos2(x + 2.0, canvas.min.y + 1.0), egui::Align2::LEFT_TOP, mm.to_string(), font.clone(), Color32::WHITE);
+                    }
+                }
+                if (mm as f32) <= mh {
+                    let y = to_screen(0.0, mm as f32).y;
+                    p.line_segment([pos2(canvas.min.x, y), pos2(canvas.min.x + len, y)], t);
+                    if mm % 10 == 0 && mm > 0 {
+                        p.text(pos2(canvas.min.x + 1.0, y + 1.0), egui::Align2::LEFT_TOP, mm.to_string(), font.clone(), Color32::WHITE);
+                    }
+                }
+            }
+        }
         let sf = Rect::from_min_max(to_screen(safe, safe), to_screen(mw - safe, mh - safe));
         p.add(egui::Shape::dashed_line(&[sf.left_top(), sf.right_top(), sf.right_bottom(), sf.left_bottom(), sf.left_top()], Stroke::new(1.0, Color32::from_rgb(90, 200, 250)), 6.0, 4.0));
         // Selection and handles.
         let sel = self.frame.layer.filter(|i| *i < frame.layers.len());
         let rect_of = |l: &Layer| Rect::from_min_max(to_screen(l.x, l.y), to_screen(l.x + l.w, l.y + l.h));
+        for j in self.frame.multi.iter().filter(|j| **j < frame.layers.len()) {
+            p.rect_stroke(rect_of(&frame.layers[*j]), 0.0, Stroke::new(1.0, Color32::from_rgb(250, 200, 80)), egui::StrokeKind::Middle);
+        }
         if let Some(i) = sel {
             let r = rect_of(&frame.layers[i]);
             p.rect_stroke(r, 0.0, Stroke::new(1.5, theme::ACCENT), egui::StrokeKind::Middle);

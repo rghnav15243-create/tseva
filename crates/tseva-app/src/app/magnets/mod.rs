@@ -18,9 +18,11 @@ mod bidi;
 mod crop;
 pub mod color;
 pub mod engine;
+mod elements;
 mod event;
 mod event_extra;
 mod event_ui;
+mod fonts;
 mod frame;
 mod grid;
 mod ingest;
@@ -1033,7 +1035,7 @@ impl MagnetsUi {
         }
         self.switch_project(p);
         self.tab = match mode {
-            "magnets-frame" | "magnets-frame-template" | "magnets-frame-import" => Tab::Frames,
+            "magnets-frame" | "magnets-frame-template" | "magnets-frame-import" | "magnets-frame-editor" => Tab::Frames,
             "magnets-crop" => Tab::Crop,
             "magnets-layout" | "magnets-layout-tile" | "magnets-layout-puzzle" | "magnets-layout-shape" => Tab::Print,
             m if m.starts_with("magnets-event") => Tab::Event,
@@ -1065,7 +1067,7 @@ impl MagnetsUi {
             self.project.layout.reg_ticks = true;
             self.project.layout.cut_lines = true;
         }
-        if mode == "magnets-frame-template" || mode == "magnets-frame-import" {
+        if mode == "magnets-frame-template" || mode == "magnets-frame-import" || mode == "magnets-frame-editor" {
             self.project.settings.w = 105.0;
             self.project.settings.h = 74.0;
             self.project.date = "27.10.26".into();
@@ -1075,11 +1077,15 @@ impl MagnetsUi {
                 let up = std::path::Path::new(r"C:\Users\User\.claude\uploads\fa31fbff-1821-4c93-ac6b-94a248215068\c1cbb72a-image.png");
                 if up.exists() {
                     self.import_frame_path(up);
+                    self.accept_import();
                     id = self.frame.id;
                 }
             }
             if let Some(id) = id {
                 self.frame.open(id);
+                if mode == "magnets-frame-editor" {
+                    self.frame.demo_editor(self.lib.get(id));
+                }
                 for m in self.project.magnets.iter_mut() {
                     m.frame = Some(id);
                     m.caption = "נועם".into();

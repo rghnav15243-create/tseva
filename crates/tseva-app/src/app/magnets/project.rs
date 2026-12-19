@@ -177,6 +177,9 @@ pub struct Magnet {
     pub qty_manual: bool,
     /// What the guest chose on the guest screen: 0 nothing, 1 approved, 2 wants a retake.
     pub guest_choice: u8,
+    /// Photos (path, edits) for the photo areas after the first, in order; a missing one
+    /// shows the main photo.
+    pub extra: Vec<(String, String)>,
 }
 
 impl Default for Magnet {
@@ -215,6 +218,7 @@ impl Default for Magnet {
             spoil_reason: String::new(),
             spoil_pending: false,
             qty_manual: false,
+            extra: Vec::new(),
             guest_choice: 0,
         }
     }
@@ -260,6 +264,8 @@ pub enum Kind {
     /// A border along the layer's edge: see `shapes::BORDER_NAMES`.
     Border { style: u8, color: [u8; 3], color2: [u8; 3], width: f32, inset: f32, radius: f32, seed: u32 },
     /// Shapes sprinkled over the layer's box, never over the photo area.
+    /// A built-in picture from the element library (see `elements::BUILTIN`).
+    Element { name: String, color: [u8; 3], color2: [u8; 3] },
     Scatter { shape: u8, count: u16, min: f32, max: f32, rot: f32, color: [u8; 3], seed: u32 },
 }
 
@@ -274,6 +280,7 @@ impl Kind {
             Kind::Shape { .. } => "Shape",
             Kind::Border { .. } => "Border",
             Kind::Scatter { .. } => "Scatter",
+            Kind::Element { .. } => "Element",
         }
     }
 }
@@ -293,6 +300,12 @@ pub struct Layer {
     /// Text effects.
     #[serde(default)]
     pub fx: Fx,
+    /// Font name from `fonts` (empty = the default font).
+    #[serde(default)]
+    pub font: String,
+    /// Layers with the same non-zero number move and align together.
+    #[serde(default)]
+    pub group: u32,
 }
 
 /// Text effects of a layer (mm).
@@ -305,17 +318,26 @@ pub struct Fx {
     pub spacing: f32,
     /// Line height as a multiple of the font's own (0 = normal).
     pub line: f32,
+    /// Drop shadow: distance (0 = none), blur and colour.
+    pub shadow: f32,
+    pub shadow_blur: f32,
+    pub shadow_color: [u8; 3],
+    /// Glow around the shape or letters: radius (0 = none) and colour.
+    pub glow: f32,
+    pub glow_color: [u8; 3],
+    /// Text on an arc: degrees the line spans (0 = straight, minus = curved down).
+    pub arc: f32,
 }
 
 impl Default for Fx {
     fn default() -> Self {
-        Self { outline: 0.0, outline_color: [255, 255, 255], spacing: 0.0, line: 0.0 }
+        Self { outline: 0.0, outline_color: [255, 255, 255], spacing: 0.0, line: 0.0, shadow: 0.0, shadow_blur: 1.0, shadow_color: [0, 0, 0], glow: 0.0, glow_color: [255, 240, 150], arc: 0.0 }
     }
 }
 
 impl Layer {
     pub fn new(name: &str, kind: Kind, x: f32, y: f32, w: f32, h: f32) -> Self {
-        Self { name: name.into(), kind, x, y, w, h, locked: false, visible: true, opacity: 1.0, fx: Fx::default() }
+        Self { name: name.into(), kind, x, y, w, h, locked: false, visible: true, opacity: 1.0, fx: Fx::default(), font: String::new(), group: 0 }
     }
 }
 
@@ -511,6 +533,8 @@ pub struct Project {
     pub default_frame: Option<u64>,
     pub event: String,
     pub date: String,
+    /// How {date} shows on frames: dd, mm, yy, yyyy.
+    pub date_fmt: String,
     pub magnets: Vec<Magnet>,
     pub next_uid: u64,
     pub layout: LayoutCfg,
@@ -647,6 +671,7 @@ impl Default for Project {
             default_frame: None,
             event: String::new(),
             date: today(),
+            date_fmt: "dd.mm.yy".into(),
             magnets: Vec::new(),
             next_uid: 1,
             layout: LayoutCfg::default(),
@@ -745,6 +770,17 @@ pub fn today() -> String {
     let secs = local_secs(unix_secs());
     let (y, m, d) = civil(secs.div_euclid(86400));
     format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// `date` (2026-10-27 or 27.10.2026) written the way `fmt` says (dd.mm.yy -> 27.10.26).
+pub fn format_date(date: &str, fmt: &str) -> String {
+    let parts: Vec<&str> = date.split(['-', '.', '/']).collect();
+    let nums: Vec<u32> = parts.iter().filter_map(|p| p.trim().parse().ok()).collect();
+    if nums.len() != 3 || fmt.is_empty() {
+        return date.to_string();
+    }
+    let (y, m, d) = if parts[0].len() == 4 { (nums[0], nums[1], nums[2]) } else { (if nums[2] < 100 { 2000 + nums[2] } else { nums[2] }, nums[1], nums[0]) };
+    fmt.replace("yyyy", &format!("{y:04}")).replace("yy", &format!("{:02}", y % 100)).replace("dd", &format!("{d:02}")).replace("mm", &format!("{m:02}"))
 }
 
 /// Date of a day number since 1970-01-01 (Gregorian).
@@ -929,6 +965,13 @@ mod tests {
         let l = Settings { landscape: true, ..s };
         assert_eq!(l.size(), (70.0, 50.0));
         assert_eq!(l.describe(), "7.0 × 5.0 cm, 827 × 591 px at 300 DPI");
+    }
+
+    #[test]
+    fn date_formats() {
+        assert_eq!(format_date("2026-10-27", "dd.mm.yy"), "27.10.26");
+        assert_eq!(format_date("27.10.2026", "yyyy/mm/dd"), "2026/10/27");
+        assert_eq!(format_date("soon", "dd.mm.yy"), "soon");
     }
 
     #[test]

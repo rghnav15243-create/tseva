@@ -4152,6 +4152,7 @@ dependencies = [
  "bytemuck",
  "cfg-if",
  "log",
+ "png 0.17.16",
  "tiny-skia-path",
 ]
 
@@ -4480,6 +4481,7 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "tiny-skia",
  "tseva-ai",
  "tseva-catalog",
  "tseva-cull",

@@ -103,7 +103,12 @@ pub fn scale_frame(f: &Frame, size: (f32, f32)) -> Vec<Layer> {
                 Kind::Shadow { blur, dx, dy, radius, .. } => (*blur, *dx, *dy, *radius) = (*blur * k, *dx * k, *dy * k, *radius * k),
                 Kind::Photo { radius } => *radius *= k,
                 Kind::Image { .. } => {}
+                Kind::Shape { width, .. } => *width *= k,
+                Kind::Border { width, inset, radius, .. } => (*width, *inset, *radius) = (*width * k, *inset * k, *radius * k),
+                Kind::Scatter { min, max, .. } => (*min, *max) = (*min * k, *max * k),
             }
+            l.fx.outline *= k;
+            l.fx.spacing *= k;
             l
         })
         .collect()
@@ -176,7 +181,7 @@ pub fn orient_box(b: [f32; 4], crop: &Crop) -> [f32; 4] {
 // ------------------------------------------------------------------ pixels
 
 #[inline]
-fn blend(img: &mut RgbaImage, x: i32, y: i32, rgb: [u8; 3], a: f32) {
+pub(super) fn blend(img: &mut RgbaImage, x: i32, y: i32, rgb: [u8; 3], a: f32) {
     if a <= 0.0 || x < 0 || y < 0 || x >= img.width() as i32 || y >= img.height() as i32 {
         return;
     }
@@ -311,7 +316,9 @@ fn draw_text(img: &mut RgbaImage, m: Map, l: &Layer, spec: &Spec, text: &str, si
     let (x, y, w, h) = m.rect(l.x, l.y, l.w, l.h);
     let size = (size_mm * m.k()).max(3.0);
     let sf = f.as_scaled(PxScale::from(size));
-    let lh = sf.height() + sf.line_gap();
+    let lh = (sf.height() + sf.line_gap()) * if l.fx.line > 0.0 { l.fx.line } else { 1.0 };
+    let spacing = l.fx.spacing * m.k();
+    let ring = (l.fx.outline * m.k()).max(0.0);
     let lines = wrap(&f, size, &text, w, bold);
     // Hebrew and Arabic text is turned into the order it is seen in, and sits on the right.
     let align = if align == 0 && super::bidi::is_rtl(&text) { 2 } else { align };
@@ -333,6 +340,19 @@ fn draw_text(img: &mut RgbaImage, m: Map, l: &Layer, spec: &Spec, text: &str, si
             if let Some(p) = prev {
                 gx += sf.kern(p, id);
             }
+            // The outline: the letter stamped around its place, under the letter itself.
+            if ring > 0.0 {
+                for step in 0..12 {
+                    let a = step as f32 * std::f32::consts::TAU / 12.0;
+                    for pass in 0..if bold { 2 } else { 1 } {
+                        let g = id.with_scale_and_position(size, ab_glyph::point(gx + pass as f32 * size / 24.0 + a.cos() * ring, base + a.sin() * ring));
+                        if let Some(o) = f.outline_glyph(g) {
+                            let b = o.px_bounds();
+                            o.draw(|gx, gy, cov| blend(img, b.min.x as i32 + gx as i32, b.min.y as i32 + gy as i32, l.fx.outline_color, cov * l.opacity));
+                        }
+                    }
+                }
+            }
             for pass in 0..if bold { 2 } else { 1 } {
                 let g = id.with_scale_and_position(size, ab_glyph::point(gx + pass as f32 * size / 24.0, base));
                 if let Some(o) = f.outline_glyph(g) {
@@ -340,7 +360,7 @@ fn draw_text(img: &mut RgbaImage, m: Map, l: &Layer, spec: &Spec, text: &str, si
                     o.draw(|gx, gy, cov| blend(img, b.min.x as i32 + gx as i32, b.min.y as i32 + gy as i32, color, cov * l.opacity));
                 }
             }
-            gx += sf.h_advance(id);
+            gx += sf.h_advance(id) + spacing;
             prev = Some(id);
         }
     }
@@ -539,6 +559,16 @@ pub fn render(spec: &Spec, photo: Option<&RgbImage>, w_px: u32, h_px: u32, q: Qu
             Kind::Text { text, size, color, align, bold } => draw_text(&mut img, m, l, spec, text, *size, *color, *align, *bold),
             Kind::Rect { fill, stroke, width, radius, inside } => draw_rect(&mut img, m, l, *fill, *stroke, *width, *radius, *inside),
             Kind::Shadow { color, blur, dx, dy, radius } => draw_shadow(&mut img, m, l, *color, *blur, *dx, *dy, *radius),
+            Kind::Shape { shape, points, fill, stroke, width, dash, rot } => {
+                super::shapes::draw_shape(&mut img, m.rect(l.x, l.y, l.w, l.h), *shape, *points as u32, *fill, *stroke, *width * m.k(), *dash, *rot, l.opacity)
+            }
+            Kind::Border { style, color, color2, width, inset, radius, seed } => {
+                super::shapes::draw_border(&mut img, m.rect(l.x, l.y, l.w, l.h), *style, *color, *color2, *width * m.k(), *inset * m.k(), *radius * m.k(), *seed, l.opacity)
+            }
+            Kind::Scatter { shape, count, min, max, rot, color, seed } => {
+                let keep: Vec<_> = spec.layers.iter().filter(|p| p.visible && matches!(p.kind, Kind::Photo { .. })).map(|p| m.rect(p.x, p.y, p.w, p.h)).collect();
+                super::shapes::draw_scatter(&mut img, m.rect(l.x, l.y, l.w, l.h), *shape, *count as u32, (*min * m.k(), *max * m.k()), *rot, *color, *seed, &keep, l.opacity)
+            }
         }
     }
     if spec.part == Part::All && !spec.with_bleed && spec.radius > 0.0 {

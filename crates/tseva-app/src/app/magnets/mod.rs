@@ -33,6 +33,8 @@ pub mod lut;
 pub mod project;
 pub mod qc;
 mod qr;
+mod shapes;
+mod templates;
 pub mod render;
 mod reports;
 mod upload;
@@ -1031,7 +1033,7 @@ impl MagnetsUi {
         }
         self.switch_project(p);
         self.tab = match mode {
-            "magnets-frame" => Tab::Frames,
+            "magnets-frame" | "magnets-frame-template" | "magnets-frame-import" => Tab::Frames,
             "magnets-crop" => Tab::Crop,
             "magnets-layout" | "magnets-layout-tile" | "magnets-layout-puzzle" | "magnets-layout-shape" => Tab::Print,
             m if m.starts_with("magnets-event") => Tab::Event,
@@ -1062,6 +1064,27 @@ impl MagnetsUi {
             self.project.layout.filename = true;
             self.project.layout.reg_ticks = true;
             self.project.layout.cut_lines = true;
+        }
+        if mode == "magnets-frame-template" || mode == "magnets-frame-import" {
+            self.project.settings.w = 105.0;
+            self.project.settings.h = 74.0;
+            self.project.date = "27.10.26".into();
+            let t = templates::all().into_iter().find(|f| f.name == "Bar Mitzvah (landscape)");
+            let mut id = t.map(|f| self.lib.add(f));
+            if mode == "magnets-frame-import" {
+                let up = std::path::Path::new(r"C:\Users\User\.claude\uploads\fa31fbff-1821-4c93-ac6b-94a248215068\c1cbb72a-image.png");
+                if up.exists() {
+                    self.import_frame_path(up);
+                    id = self.frame.id;
+                }
+            }
+            if let Some(id) = id {
+                self.frame.open(id);
+                for m in self.project.magnets.iter_mut() {
+                    m.frame = Some(id);
+                    m.caption = "נועם".into();
+                }
+            }
         }
         self.sel = self.project.magnets.iter().take(2).map(|m| m.uid).collect();
         self.cur = self.project.magnets.get(1).map(|m| m.uid);

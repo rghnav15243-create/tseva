@@ -255,6 +255,12 @@ pub enum Kind {
     /// Rectangle, rounded rectangle or border (no fill, a width).
     Rect { fill: Option<[u8; 3]>, stroke: [u8; 3], width: f32, radius: f32, inside: bool },
     Shadow { color: [u8; 3], blur: f32, dx: f32, dy: f32, radius: f32 },
+    /// A drawn shape: see `shapes::SHAPE_NAMES`. `dash` 0 solid, 1 dashed, 2 dotted.
+    Shape { shape: u8, points: u8, fill: Option<[u8; 3]>, stroke: [u8; 3], width: f32, dash: u8, rot: f32 },
+    /// A border along the layer's edge: see `shapes::BORDER_NAMES`.
+    Border { style: u8, color: [u8; 3], color2: [u8; 3], width: f32, inset: f32, radius: f32, seed: u32 },
+    /// Shapes sprinkled over the layer's box, never over the photo area.
+    Scatter { shape: u8, count: u16, min: f32, max: f32, rot: f32, color: [u8; 3], seed: u32 },
 }
 
 impl Kind {
@@ -265,6 +271,9 @@ impl Kind {
             Kind::Text { .. } => "Text",
             Kind::Rect { .. } => "Rectangle",
             Kind::Shadow { .. } => "Shadow",
+            Kind::Shape { .. } => "Shape",
+            Kind::Border { .. } => "Border",
+            Kind::Scatter { .. } => "Scatter",
         }
     }
 }
@@ -281,11 +290,32 @@ pub struct Layer {
     pub locked: bool,
     pub visible: bool,
     pub opacity: f32,
+    /// Text effects.
+    #[serde(default)]
+    pub fx: Fx,
+}
+
+/// Text effects of a layer (mm).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(default)]
+pub struct Fx {
+    pub outline: f32,
+    pub outline_color: [u8; 3],
+    /// Extra space between letters.
+    pub spacing: f32,
+    /// Line height as a multiple of the font's own (0 = normal).
+    pub line: f32,
+}
+
+impl Default for Fx {
+    fn default() -> Self {
+        Self { outline: 0.0, outline_color: [255, 255, 255], spacing: 0.0, line: 0.0 }
+    }
 }
 
 impl Layer {
     pub fn new(name: &str, kind: Kind, x: f32, y: f32, w: f32, h: f32) -> Self {
-        Self { name: name.into(), kind, x, y, w, h, locked: false, visible: true, opacity: 1.0 }
+        Self { name: name.into(), kind, x, y, w, h, locked: false, visible: true, opacity: 1.0, fx: Fx::default() }
     }
 }
 

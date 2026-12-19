@@ -74,6 +74,10 @@ fn paper_code(size: SizeMm) -> Option<i16> {
         Some(11) // DMPAPER_A5
     } else if near(w, 215.9) && near(h, 279.4) {
         Some(1) // DMPAPER_LETTER
+    } else if near(w, 215.9) && near(h, 355.6) {
+        Some(5) // DMPAPER_LEGAL
+    } else if near(w, 105.0) && near(h, 148.0) {
+        Some(70) // DMPAPER_A6
     } else {
         None
     }
@@ -81,7 +85,7 @@ fn paper_code(size: SizeMm) -> Option<i16> {
 
 /// Builds a DEVMODE for the printer with the paper size and orientation set.
 /// Returned as u64 storage so the structure is properly aligned.
-fn make_devmode(printer: &[u16], paper: &Paper) -> Result<Vec<u64>, String> {
+fn make_devmode(printer: &[u16], paper: &Paper, duplex: bool) -> Result<Vec<u64>, String> {
     unsafe {
         let mut h = PRINTER_HANDLE::default();
         OpenPrinterW(PCWSTR(printer.as_ptr()), &mut h, None).map_err(|e| format!("Cannot open printer: {e}"))?;
@@ -116,6 +120,10 @@ fn make_devmode(printer: &[u16], paper: &Paper) -> Result<Vec<u64>, String> {
             // One copy per page; copies are looped by us.
             un.dmCopies = 1;
             d.dmFields |= DM_COPIES;
+            if duplex {
+                d.dmDuplex = DMDUP_VERTICAL;
+                d.dmFields |= DM_DUPLEX;
+            }
         }
         // Let the driver validate and merge.
         let r = DocumentPropertiesW(None, h, PCWSTR(printer.as_ptr()), Some(dm), Some(dm), (DM_IN_BUFFER | DM_OUT_BUFFER).0);
@@ -143,7 +151,7 @@ fn dib_bytes(img: &RgbImage) -> Vec<u8> {
 }
 
 /// Prints `pages` sheets (each rendered by `render`) at exact scale, `copies` of each.
-fn print_pages(printer: &str, paper: &Paper, pages: &[usize], copies: u32, cal: Calibration, name: &str, render: &(dyn Fn(usize) -> RgbImage + Sync), progress: &(dyn Fn(usize, usize) + Sync)) -> Result<(), String> {
+fn print_pages(printer: &str, paper: &Paper, pages: &[usize], copies: u32, cal: Calibration, name: &str, duplex: bool, render: &(dyn Fn(usize) -> RgbImage + Sync), progress: &(dyn Fn(usize, usize) + Sync)) -> Result<(), String> {
     if printer.is_empty() {
         return Err("No printer selected".into());
     }
@@ -151,7 +159,7 @@ fn print_pages(printer: &str, paper: &Paper, pages: &[usize], copies: u32, cal: 
         return Err("Nothing to print".into());
     }
     let pname = wide(printer);
-    let devmode = make_devmode(&pname, paper)?;
+    let devmode = make_devmode(&pname, paper, duplex)?;
     let copies = copies.max(1);
     let total = pages.len() * copies as usize;
     unsafe {
@@ -184,7 +192,10 @@ fn print_pages(printer: &str, paper: &Paper, pages: &[usize], copies: u32, cal: 
         }
         let mut done = 0usize;
         for &p in pages {
-            let img = render(p);
+            let mut img = render(p);
+            if cal.rotation_deg.abs() > 0.001 && cal.rotation_deg.abs() < 5.0 {
+                img = crate::render::rotate_small(&img, cal.rotation_deg);
+            }
             let bits = dib_bytes(&img);
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
@@ -230,11 +241,11 @@ pub fn print(layout: &Layout, opts: &LayoutOptions, art: &dyn ArtSource, job: &P
     let n = layout.sheets.len();
     let pages: Vec<usize> = if job.sheets.is_empty() { (0..n).collect() } else { job.sheets.iter().copied().filter(|&s| s < n).collect() };
     let dpi = if job.dpi >= 72.0 { job.dpi } else { 300.0 };
-    print_pages(&job.printer, &opts.paper, &pages, job.copies, job.calibration, &job.document_name, &|i| render_sheet(layout, i, opts, dpi, art), progress)
+    print_pages(&job.printer, &opts.paper, &pages, job.copies, job.calibration, &job.document_name, job.duplex, &|i| render_sheet(layout, i, opts, dpi, art), progress)
 }
 
 pub fn print_test_sheet(printer: &str, paper: &Paper) -> Result<(), String> {
-    print_pages(printer, paper, &[0], 1, Calibration::default(), "TSEVA test sheet", &|_| test_sheet(paper, 300.0), &|_, _| {})
+    print_pages(printer, paper, &[0], 1, Calibration::default(), "TSEVA test sheet", false, &|_| test_sheet(paper, 300.0), &|_, _| {})
 }
 
 pub fn printable_area(printer: &str, paper: &Paper) -> Option<[f32; 4]> {
@@ -242,7 +253,7 @@ pub fn printable_area(printer: &str, paper: &Paper) -> Option<[f32; 4]> {
         return None;
     }
     let pname = wide(printer);
-    let devmode = make_devmode(&pname, paper).ok()?;
+    let devmode = make_devmode(&pname, paper, false).ok()?;
     unsafe {
         let driver = wide("WINSPOOL");
         let hdc = CreateDCW(PCWSTR(driver.as_ptr()), PCWSTR(pname.as_ptr()), PCWSTR::null(), Some(devmode.as_ptr() as *const DEVMODEW));

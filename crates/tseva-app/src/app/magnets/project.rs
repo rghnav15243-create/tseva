@@ -23,11 +23,24 @@ pub struct Settings {
     pub safe: f32,
     pub radius: f32,
     pub bg: [u8; 3],
+    /// Outline of the magnet besides the corner radius.
+    pub shape: ShapeKind,
+    /// The PNG whose alpha is the die-line (`ShapeKind::Mask`).
+    pub mask_path: String,
+}
+
+/// The magnet's outline: rectangle (rounded when `radius` > 0), circle or ellipse, or a PNG die-line.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ShapeKind {
+    #[default]
+    Rect,
+    Ellipse,
+    Mask,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { w: 74.0, h: 105.0, landscape: false, aspect_lock: false, dpi: 300.0, bleed: 0.0, safe: 3.0, radius: 0.0, bg: [255, 255, 255] }
+        Self { w: 74.0, h: 105.0, landscape: false, aspect_lock: false, dpi: 300.0, bleed: 0.0, safe: 3.0, radius: 0.0, bg: [255, 255, 255], shape: ShapeKind::Rect, mask_path: String::new() }
     }
 }
 
@@ -369,6 +382,18 @@ pub struct LayoutCfg {
     pub margins_on: bool,
     /// Print the file name / guest number under each cell (where there is room).
     pub filename: bool,
+    /// Width and height (mm) of the Custom paper, or of the Roll: width and cut length.
+    pub custom_w: f32,
+    pub custom_h: f32,
+    /// Registration crosses at the sheet corners and edges, where there is room.
+    pub reg_ticks: bool,
+    /// Print a back design on the reverse.
+    pub back_on: bool,
+    pub back_frame: Option<u64>,
+    /// The printer prints on both sides itself (long edge); else the backs are printed in a second pass.
+    pub duplex: bool,
+    /// The magnet that is cut into puzzle pieces (0 = the first).
+    pub puzzle_uid: u64,
 }
 
 /// What decides the size of a cell on the sheet.
@@ -381,6 +406,8 @@ pub enum PageMode {
     Tile,
     /// One magnet fills the page.
     One,
+    /// One magnet cut into rows x columns pieces printed as consecutive cells.
+    Puzzle,
 }
 
 /// Usable paper area (mm) after the margins, as (w, h).
@@ -397,7 +424,7 @@ pub fn tile_cell(usable: (f32, f32), rows: u32, cols: u32, spacing: f32) -> (f32
 impl LayoutCfg {
     /// 7.4 x 10.5 cm magnets, 8 per A4, edge to edge (borderless printing, e.g. Epson L8050).
     pub fn eight_per_a4() -> Self {
-        Self { paper: "A4".into(), landscape: false, margins: [0.0; 4], spacing: 0.0, allow_rotate: true, grid: (0, 0), center: true, crop_marks: false, cut_lines: true, numbering: false, mode: PageMode::CellSize, margins_on: false, filename: false }
+        Self { paper: "A4".into(), landscape: false, margins: [0.0; 4], spacing: 0.0, allow_rotate: true, grid: (0, 0), center: true, crop_marks: false, cut_lines: true, numbering: false, mode: PageMode::CellSize, margins_on: false, filename: false, custom_w: 100.0, custom_h: 150.0, reg_ticks: false, back_on: false, back_frame: None, duplex: false, puzzle_uid: 0 }
     }
 }
 
@@ -421,6 +448,8 @@ pub struct Project {
     pub hot_folder: String,
     pub auto_print: bool,
     pub ev: EventCfg,
+    /// A .cube 3D LUT applied to every photo of the project.
+    pub lut_path: String,
 }
 
 /// One printed batch, for the event report.
@@ -513,6 +542,7 @@ impl Default for Project {
             hot_folder: String::new(),
             auto_print: false,
             ev: EventCfg::default(),
+            lut_path: String::new(),
         }
     }
 }
@@ -681,6 +711,10 @@ pub struct Prefs {
     pub last_project: String,
     pub printer: String,
     pub calibration: HashMap<String, [f32; 4]>,
+    /// Sheet rotation per printer, degrees.
+    pub calib_rot: HashMap<String, f32>,
+    /// The ICC profile chosen for each printer.
+    pub icc: HashMap<String, String>,
     pub copies: u32,
     pub export_dir: String,
     pub print_presets: Vec<(String, LayoutCfg)>,
@@ -739,7 +773,7 @@ mod tests {
         let c = LayoutCfg::eight_per_a4();
         let mut paper = tseva_print::Paper::presets().into_iter().find(|p| p.name == c.paper).unwrap();
         paper.margins = c.margins;
-        let o = tseva_print::LayoutOptions { paper, spacing: c.spacing, bleed: Settings::default().bleed, allow_rotate: c.allow_rotate, grid: None, center: c.center, crop_marks: false, cut_lines: true, numbering: false };
+        let o = tseva_print::LayoutOptions { paper, spacing: c.spacing, bleed: Settings::default().bleed, allow_rotate: c.allow_rotate, grid: None, center: c.center, crop_marks: false, cut_lines: true, numbering: false, shape: tseva_print::Shape::Rect, reg_ticks: false };
         let (w, h) = Settings::default().size();
         assert_eq!(tseva_print::fit_count(tseva_print::SizeMm { w, h }, &o).0, 8);
         let l = tseva_print::auto_layout(&[tseva_print::Item { id: 1, size: tseva_print::SizeMm { w, h }, quantity: 16 }], &o);

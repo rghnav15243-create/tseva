@@ -12,7 +12,7 @@ use eframe::egui::{self, pos2, vec2, Color32, FontId, Rect, RichText, Sense, Str
 use tseva_print as tp;
 
 use super::engine::{self, Prio};
-use super::project::{tile_cell, usable_mm, ExportEntry, HistoryEntry, PageMode, PhotoKey};
+use super::project::{tile_cell, usable_mm, ExportEntry, HistoryEntry, PageMode, PhotoKey, ShapeKind};
 use super::render::{Part, Spec};
 use super::MagnetsUi;
 use crate::theme;
@@ -93,6 +93,11 @@ pub struct LayoutState {
     /// The magnet size from before Tile or 1×1 took over.
     saved_size: Option<(f32, f32, bool)>,
     last_tile: (u32, u32),
+    pub pending_backs: Option<PendingBacks>,
+    back_prompt: bool,
+    pub proof_on: bool,
+    proof_tex: Option<(u64, egui::TextureHandle)>,
+    proof_rx: Option<(u64, Receiver<image::RgbImage>)>,
 }
 
 /// The end of a print job.
@@ -139,6 +144,11 @@ impl Default for LayoutState {
             printable_rx: None,
             saved_size: None,
             last_tile: (4, 2),
+            pending_backs: None,
+            back_prompt: false,
+            proof_on: false,
+            proof_tex: None,
+            proof_rx: None,
         }
     }
 }
@@ -163,6 +173,39 @@ impl Gate {
     }
 }
 
+/// Ids above the magnets' own: a back-side sheet entry, and one piece of a puzzle.
+const BACK: u64 = 1 << 63;
+const PUZZLE: u64 = 1 << 62;
+
+fn puzzle_id(uid: u64, piece: usize) -> u64 {
+    PUZZLE | ((piece as u64) << 32) | uid
+}
+
+/// The magnet an item id belongs to, and the puzzle piece when it is one.
+fn split_id(id: u64) -> (u64, Option<usize>) {
+    let id = id & !BACK;
+    if id & PUZZLE != 0 {
+        (id & 0xFFFF_FFFF, Some(((id >> 32) & 0x3FFF_FFFF) as usize))
+    } else {
+        (id, None)
+    }
+}
+
+static MASKS: std::sync::LazyLock<Mutex<HashMap<String, Option<tp::MaskShape>>>> = std::sync::LazyLock::new(Default::default);
+
+fn mask_of(path: &str) -> Option<tp::MaskShape> {
+    if path.is_empty() {
+        return None;
+    }
+    MASKS.lock().unwrap_or_else(|e| e.into_inner()).entry(path.to_string()).or_insert_with(|| tp::load_mask(std::path::Path::new(path)).ok()).clone()
+}
+
+/// Back sheets waiting for the stack to be turned over (printers that cannot print both sides).
+pub struct PendingBacks {
+    layout: tp::Layout,
+    copies: u32,
+}
+
 /// The artwork of the project's magnets at full quality, for export and printing.
 pub struct MagnetArt {
     items: HashMap<u64, (Spec, Option<PhotoKey>)>,
@@ -174,6 +217,12 @@ pub struct MagnetArt {
     bleed_px_per_mm: f32,
     /// Captions printed under the cells (file name or guest number).
     labels: HashMap<u64, String>,
+    /// Puzzle pieces: (row, column, rows, columns).
+    pieces: HashMap<u64, (u32, u32, u32, u32)>,
+    /// Convert to this printer profile (print and export), or only show through it (soft proof).
+    icc: Option<PathBuf>,
+    proof: bool,
+    piece_lock: Mutex<()>,
 }
 
 impl tp::ArtSource for MagnetArt {
@@ -185,24 +234,45 @@ impl tp::ArtSource for MagnetArt {
         if self.cancel.load(Ordering::Relaxed) {
             return None;
         }
-        let key = (item, w_px, h_px);
+        let mut img = match self.pieces.get(&item) {
+            Some(&(r, c, rows, cols)) => {
+                let _g = self.piece_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let full = self.base_art(item, w_px * cols, h_px * rows)?;
+                image::imageops::crop_imm(&*full, c * w_px, r * h_px, w_px, h_px).to_image()
+            }
+            None => (*self.base_art(item, w_px, h_px)?).clone(),
+        };
+        if let (Some(n), Some((spec, _))) = (self.nums.get(&item), self.items.get(&item)) {
+            if spec.with_bleed {
+                let k = w_px as f32 / (spec.size.0 + 2.0 * spec.bleed).max(1.0);
+                super::render::stamp_number(&mut img, *n, spec.bleed * k * self.bleed_px_per_mm);
+            }
+        }
+        if let Some(p) = &self.icc {
+            let _ = if self.proof { super::color::soft_proof(&mut img, p) } else { super::color::to_profile(&mut img, p) };
+        }
+        Some(img)
+    }
+}
+
+impl MagnetArt {
+    /// The rendered magnet (cached) at this size, before numbers and colour conversion.
+    fn base_art(&self, item: u64, w_px: u32, h_px: u32) -> Option<Arc<image::RgbImage>> {
+        let kid = if self.pieces.contains_key(&item) { item & !(0x3FFF_FFFFu64 << 32) } else { item };
+        let key = (kid, w_px, h_px);
         if let Some(a) = self.cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-            return Some((**a).clone());
+            return Some(a.clone());
         }
         let (spec, photo) = self.items.get(&item)?;
         self.gate.enter();
         let r = engine::render_full(spec, photo.as_ref(), w_px, h_px);
         self.gate.leave();
-        let mut img = r.ok().unwrap_or_else(|| image::RgbImage::from_pixel(w_px, h_px, image::Rgb([235, 235, 235])));
-        if let (Some(n), true) = (self.nums.get(&item), spec.with_bleed) {
-            let k = w_px as f32 / (spec.size.0 + 2.0 * spec.bleed).max(1.0);
-            super::render::stamp_number(&mut img, *n, spec.bleed * k * self.bleed_px_per_mm);
-        }
+        let img = Arc::new(r.ok().unwrap_or_else(|| image::RgbImage::from_pixel(w_px, h_px, image::Rgb([235, 235, 235]))));
         let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if c.len() > 48 {
+        if c.len() > 24 {
             c.clear();
         }
-        c.insert(key, Arc::new(img.clone()));
+        c.insert(key, img.clone());
         Some(img)
     }
 }
@@ -221,13 +291,29 @@ impl MagnetsUi {
         let c = &self.project.layout;
         let presets = tp::Paper::presets();
         let mut paper = presets.iter().find(|p| p.name == c.paper).or_else(|| presets.get(1)).cloned().expect("paper presets");
-        paper.landscape = c.landscape;
+        if c.paper == "Custom" || c.paper == "Roll" {
+            // Width x height as typed; a roll that is cut shorter than it is wide lies down.
+            let (w, h) = (c.custom_w.clamp(20.0, 2000.0), c.custom_h.clamp(20.0, 5000.0));
+            paper = tp::Paper { name: c.paper.clone(), size: tp::SizeMm { w: w.min(h), h: w.max(h) }, landscape: w > h, margins: c.margins };
+        } else {
+            paper.landscape = c.landscape;
+        }
         paper.margins = c.margins;
+        let puzzle = c.mode == PageMode::Puzzle;
+        let s = &self.project.settings;
+        let shape = match s.shape {
+            ShapeKind::Ellipse => tp::Shape::Ellipse,
+            ShapeKind::Mask => mask_of(&s.mask_path).map(tp::Shape::Mask).unwrap_or_default(),
+            ShapeKind::Rect if s.radius > 0.0 => tp::Shape::Rounded(s.radius),
+            ShapeKind::Rect => tp::Shape::Rect,
+        };
         tp::LayoutOptions {
             paper,
-            spacing: c.spacing,
-            bleed: self.project.settings.bleed,
-            allow_rotate: c.allow_rotate,
+            spacing: if puzzle { 0.0 } else { c.spacing },
+            bleed: if puzzle { 0.0 } else { s.bleed },
+            allow_rotate: c.allow_rotate && !matches!(shape, tp::Shape::Mask(_)),
+            shape,
+            reg_ticks: c.reg_ticks,
             grid: (c.grid != (0, 0)).then_some(c.grid),
             center: c.center,
             crop_marks: c.crop_marks,
@@ -237,6 +323,13 @@ impl MagnetsUi {
     }
 
     pub fn items_of(&self, uids: &[u64]) -> Vec<tp::Item> {
+        if self.project.layout.mode == PageMode::Puzzle {
+            let Some(base) = self.puzzle_base() else { return Vec::new() };
+            let c = &self.project.layout;
+            let p = self.opts().paper.oriented();
+            let (cw, ch) = tile_cell(usable_mm(p.w, p.h, c.margins), c.grid.0, c.grid.1, 0.0);
+            return (0..(c.grid.0 * c.grid.1) as usize).map(|k| tp::Item { id: puzzle_id(base, k), size: tp::SizeMm { w: cw, h: ch }, quantity: 1 }).collect();
+        }
         uids.iter()
             .filter_map(|u| self.project.get(*u))
             .filter(|m| m.qty > 0)
@@ -245,6 +338,12 @@ impl MagnetsUi {
                 tp::Item { id: m.uid, size: tp::SizeMm { w, h }, quantity: self.layout.qty_override.get(&m.uid).copied().unwrap_or(m.qty) }
             })
             .collect()
+    }
+
+    /// The magnet that is cut into pieces in Puzzle mode.
+    fn puzzle_base(&self) -> Option<u64> {
+        let u = self.project.layout.puzzle_uid;
+        if self.project.get(u).is_some() { Some(u) } else { self.project.magnets.first().map(|m| m.uid) }
     }
 
     fn signature(&self, items: &[tp::Item], o: &tp::LayoutOptions) -> u64 {
@@ -279,6 +378,18 @@ impl MagnetsUi {
         }
         self.layout.too_big = tp::too_big_items(&items, &o);
         let mut l = tp::auto_layout(&rest, &o);
+        if self.project.layout.mode == PageMode::Puzzle {
+            // Piece k goes to the k-th cell, left to right, top to bottom.
+            for sh in &mut l.sheets {
+                let mut slots: Vec<(f32, f32)> = sh.placements.iter().map(|p| (p.x, p.y)).collect();
+                slots.sort_by(|a, b| (a.1 + 0.01).partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)));
+                let mut order: Vec<usize> = (0..sh.placements.len()).collect();
+                order.sort_by_key(|i| split_id(sh.placements[*i].item).1.unwrap_or(0));
+                for (slot, i) in order.into_iter().enumerate() {
+                    (sh.placements[i].x, sh.placements[i].y) = slots[slot];
+                }
+            }
+        }
         for (si, p) in kept {
             while l.sheets.len() <= si {
                 l.sheets.push(tp::Sheet::default());
@@ -320,6 +431,13 @@ impl MagnetsUi {
                 self.prefs.exports.truncate(20);
             }
             let _ = folder;
+            if self.layout.pending_backs.is_some() {
+                if ok {
+                    self.layout.back_prompt = true;
+                } else {
+                    self.layout.pending_backs = None;
+                }
+            }
             self.prefs.save(&self.data);
             self.dirty_at = Some(std::time::Instant::now());
         }
@@ -357,20 +475,40 @@ impl MagnetsUi {
 
     pub(super) fn art_for(&self, uids: &[u64], with_bleed: bool, cancel: Arc<AtomicBool>) -> MagnetArt {
         let mut items = HashMap::new();
+        let mut pieces = HashMap::new();
+        let (rows, cols) = self.project.layout.grid;
+        let back_frame = self.project.layout.back_frame.and_then(|f| self.lib.get(f));
         for u in uids {
-            if let (Some(spec), Some(m)) = (self.spec(*u, with_bleed, Part::All), self.project.get(*u)) {
-                items.insert(*u, (spec, Some(m.photo_key())));
+            let (base, piece) = split_id(*u);
+            let (Some(mut spec), Some(m)) = (self.spec(base, with_bleed, Part::All), self.project.get(base)) else { continue };
+            if piece.is_some() {
+                spec.bleed = 0.0;
+            }
+            if u & BACK != 0 {
+                spec.layers = back_frame.map(|f| super::render::scale_frame(f, spec.size)).unwrap_or_default();
+                spec.crop = Default::default();
+                items.insert(*u, (spec, None));
+                continue;
+            }
+            items.insert(*u, (spec, Some(m.photo_key())));
+            if let Some(k) = piece {
+                pieces.insert(*u, ((k as u32) / cols.max(1), (k as u32) % cols.max(1), rows.max(1), cols.max(1)));
             }
         }
-        let nums = if self.project.ev.on && with_bleed { uids.iter().filter_map(|u| self.project.get(*u)).filter(|m| m.num > 0).map(|m| (m.uid, m.num)).collect() } else { HashMap::new() };
-        let labels = if with_bleed && self.project.layout.filename { uids.iter().map(|u| (*u, self.label_of(*u))).collect() } else { HashMap::new() };
-        MagnetArt { items, cache: Default::default(), gate: Gate { n: Mutex::new(2), cv: Condvar::new() }, cancel, nums, bleed_px_per_mm: 1.0, labels }
+        let nums = if self.project.ev.on && with_bleed { uids.iter().filter(|u| *u & (BACK | PUZZLE) == 0).filter_map(|u| self.project.get(*u)).filter(|m| m.num > 0).map(|m| (m.uid, m.num)).collect() } else { HashMap::new() };
+        let labels = if with_bleed && self.project.layout.filename { uids.iter().filter(|u| *u & BACK == 0).map(|u| (*u, self.label_of(split_id(*u).0))).collect() } else { HashMap::new() };
+        MagnetArt { items, cache: Default::default(), gate: Gate { n: Mutex::new(2), cv: Condvar::new() }, cancel, nums, bleed_px_per_mm: 1.0, labels, pieces, icc: None, proof: false, piece_lock: Mutex::new(()) }
+    }
+
+    /// The printer profile chosen for the current printer, if any.
+    fn icc_path(&self) -> Option<PathBuf> {
+        self.prefs.icc.get(&self.prefs.printer).filter(|p| !p.is_empty()).map(PathBuf::from)
     }
 
     fn calibration(&self) -> tp::Calibration {
         match self.prefs.calibration.get(&self.prefs.printer) {
-            Some(c) => tp::Calibration { offset_x: c[0], offset_y: c[1], scale_x: c[2], scale_y: c[3] },
-            None => tp::Calibration::default(),
+            Some(c) => tp::Calibration { offset_x: c[0], offset_y: c[1], scale_x: c[2], scale_y: c[3], rotation_deg: self.prefs.calib_rot.get(&self.prefs.printer).copied().unwrap_or(0.0) },
+            None => tp::Calibration { rotation_deg: self.prefs.calib_rot.get(&self.prefs.printer).copied().unwrap_or(0.0), ..Default::default() },
         }
     }
 
@@ -420,21 +558,50 @@ impl MagnetsUi {
             self.status = "Nothing to print".into();
             return;
         }
+        let n = layout.sheets.len();
+        let pages: Vec<usize> = if sheets.is_empty() { (0..n).collect() } else { sheets.iter().copied().filter(|s| *s < n).collect() };
+        let (mut layout, mut job_sheets, mut job_copies, mut duplex) = (layout, sheets.clone(), copies.max(1), false);
+        self.layout.pending_backs = None;
+        if self.project.layout.back_on {
+            let backs = tp::mirror_layout(&layout, &o);
+            let backs = tp::Layout { sheets: backs.sheets.into_iter().map(|s| tp::Sheet { placements: s.placements.into_iter().map(|p| tp::Placement { item: p.item | BACK, ..p }).collect() }).collect() };
+            if self.project.layout.duplex {
+                let mut both = Vec::new();
+                for _ in 0..job_copies {
+                    for s in &pages {
+                        both.push(layout.sheets[*s].clone());
+                        both.push(backs.sheets[*s].clone());
+                    }
+                }
+                layout = tp::Layout { sheets: both };
+                (job_sheets, job_copies, duplex) = (Vec::new(), 1, true);
+            } else {
+                // Fronts now; after the stack is turned over the backs go last page first.
+                self.layout.pending_backs = Some(PendingBacks { layout: tp::Layout { sheets: pages.iter().rev().map(|s| backs.sheets[*s].clone()).collect() }, copies: job_copies });
+            }
+        }
+        self.layout.last_sheets = if job_sheets.is_empty() { layout.sheets.len() } else { job_sheets.len() };
+        self.layout.qty_override.clear();
+        self.layout.force_auto = false;
+        self.spawn_print(layout, job_sheets, job_copies, duplex, mark, true);
+    }
+
+    /// Runs the print job on a worker thread.
+    fn spawn_print(&mut self, layout: tp::Layout, sheets: Vec<usize>, copies: u32, duplex: bool, mark: Vec<u64>, record: bool) {
+        let o = self.opts();
         let all: Vec<u64> = layout.sheets.iter().flat_map(|s| s.placements.iter().map(|p| p.item)).collect();
         let cancel = Arc::new(AtomicBool::new(false));
-        let art = self.art_for(&all, true, cancel.clone());
+        let mut art = self.art_for(&all, true, cancel.clone());
+        art.icc = self.icc_path();
         let cal = self.calibration();
         let printer = self.prefs.printer.clone();
         let doc = format!("{} magnets", self.project.name);
         let project = self.project.name.clone();
-        let job = tp::PrintJob { printer: printer.clone(), copies: copies.max(1), sheets: sheets.clone(), calibration: cal, dpi: self.project.settings.dpi, document_name: doc };
+        let job = tp::PrintJob { printer: printer.clone(), copies: copies.max(1), sheets: sheets.clone(), calibration: cal, dpi: self.project.settings.dpi, document_name: doc, duplex };
         let (tx, rx) = channel();
         let (done, total) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(1)));
         let (d2, t2, ctx) = (done.clone(), total.clone(), self.ctx.clone());
         let marked = mark;
-        self.layout.last_sheets = if sheets.is_empty() { layout.sheets.len() } else { sheets.len() };
-        self.layout.qty_override.clear();
-        self.layout.force_auto = false;
         std::thread::spawn(move || {
             let progress = |d: usize, t: usize| {
                 d2.store(d, Ordering::Relaxed);
@@ -444,12 +611,12 @@ impl MagnetsUi {
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tp::print(&layout, &o, &art, &job, &progress))).unwrap_or_else(|_| Err("The printing engine stopped unexpectedly".into()));
             let ok = res.is_ok();
             let n = if sheets.is_empty() { layout.sheets.len() } else { sheets.len() };
-            let hist = HistoryEntry { when: super::project::now_stamp(), project, printer: job.printer.clone(), sheets, copies: job.copies, ok };
+            let hist = record.then(|| HistoryEntry { when: super::project::now_stamp(), project, printer: job.printer.clone(), sheets, copies: job.copies, ok });
             let text = match res {
                 Ok(()) => format!("Printed {n} sheet{} on {}", if n == 1 { "" } else { "s" }, job.printer),
                 Err(e) => format!("Printing failed: {e}"),
             };
-            let _ = tx.send(Msg::Done { ok, text, printed: if ok { marked } else { Vec::new() }, folder: None, history: Some(hist), export: None });
+            let _ = tx.send(Msg::Done { ok, text, printed: if ok { marked } else { Vec::new() }, folder: None, history: hist, export: None });
             ctx.request_repaint();
         });
         self.layout.job = Some(Job { rx, done, total, cancel, what: "Printing".into() });
@@ -470,7 +637,10 @@ impl MagnetsUi {
         let cancel = Arc::new(AtomicBool::new(false));
         let single = matches!(kind, ExportKind::MagnetJpeg | ExportKind::MagnetPng);
         let with_bleed = if single { self.layout.export_bleed } else { true };
-        let art = self.art_for(&uids, with_bleed, cancel.clone());
+        let mut art = self.art_for(&uids, with_bleed, cancel.clone());
+        if !single {
+            art.icc = self.icc_path();
+        }
         let names: Vec<(u64, String)> = self.project.magnets.iter().enumerate().map(|(i, m)| (m.uid, format!("{:03} {}", i + 1, m.stem()))).collect();
         let (tx, rx) = channel();
         let (done, total) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(1)));
@@ -554,6 +724,7 @@ impl MagnetsUi {
         self.load_printers();
         self.poll_printable();
         self.sync_cell();
+        self.update_proof(ctx);
         self.ensure_layout();
         egui::Panel::right("magnets_print_panel")
             .resizable(false)
@@ -651,6 +822,37 @@ impl MagnetsUi {
                     self.run_confirmed(c);
                 }
                 Some(false) => self.layout.confirm = None,
+                None => {}
+            }
+        }
+        if self.layout.back_prompt {
+            let mut go = None;
+            egui::Modal::new(egui::Id::unique("magnets_backs")).show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.label(RichText::new("Print the backs").size(16.0).strong());
+                ui.add_space(4.0);
+                ui.label("The fronts are printed. Turn the stack over (flip it on the long edge, keep the order) and put it back in the tray, then press Continue. The backs print last page first.");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new(RichText::new("Continue").color(Color32::WHITE)).fill(theme::ACCENT)).clicked() {
+                        go = Some(true);
+                    }
+                    if ui.button("Skip the backs").clicked() {
+                        go = Some(false);
+                    }
+                });
+            });
+            match go {
+                Some(true) => {
+                    self.layout.back_prompt = false;
+                    if let Some(p) = self.layout.pending_backs.take() {
+                        self.spawn_print(p.layout, Vec::new(), p.copies, false, Vec::new(), false);
+                    }
+                }
+                Some(false) => {
+                    self.layout.back_prompt = false;
+                    self.layout.pending_backs = None;
+                }
                 None => {}
             }
         }
@@ -770,8 +972,9 @@ impl MagnetsUi {
         }
         let p = self.opts().paper.oriented();
         let (rows, cols) = if c.mode == PageMode::One { (1, 1) } else { (c.grid.0.max(1), c.grid.1.max(1)) };
-        let (cw, ch) = tile_cell(usable_mm(p.w, p.h, c.margins), rows, cols, if c.mode == PageMode::One { 0.0 } else { c.spacing });
-        let b = 2.0 * self.project.settings.bleed;
+        let whole = matches!(c.mode, PageMode::One | PageMode::Puzzle);
+        let (cw, ch) = if whole { usable_mm(p.w, p.h, c.margins) } else { tile_cell(usable_mm(p.w, p.h, c.margins), rows, cols, c.spacing) };
+        let b = if c.mode == PageMode::Puzzle { 0.0 } else { 2.0 * self.project.settings.bleed };
         let (w, h) = ((cw - b).max(1.0), (ch - b).max(1.0));
         let s = &mut self.project.settings;
         if (s.w - w).abs() > 0.004 || (s.h - h).abs() > 0.004 || s.landscape != (w > h) {
@@ -802,6 +1005,10 @@ impl MagnetsUi {
             }
             PageMode::Tile => c.grid = self.layout.last_tile,
             PageMode::One => c.grid = (1, 1),
+            PageMode::Puzzle => {
+                c.grid = (2, 2);
+                c.puzzle_uid = self.layout.sel_item.or(self.cur).unwrap_or(c.puzzle_uid);
+            }
         }
         self.changed("Change sheet mode");
     }
@@ -925,6 +1132,10 @@ impl MagnetsUi {
         }
         if let Some(u) = select {
             self.layout.sel_item = if self.layout.sel_item == Some(u) { None } else { Some(u) };
+            if self.project.layout.mode == PageMode::Puzzle && self.project.layout.puzzle_uid != u {
+                self.project.layout.puzzle_uid = u;
+                self.changed("Pick the puzzle photo");
+            }
             if self.layout.sel_item.is_some() {
                 self.cur = Some(u);
                 if let Some(s) = self.layout.layout.sheets.iter().position(|s| s.placements.iter().any(|p| p.item == u)) {
@@ -969,13 +1180,21 @@ impl MagnetsUi {
                 for p in &presets {
                     ui.selectable_value(&mut c.paper, p.name.clone(), &p.name);
                 }
+                ui.selectable_value(&mut c.paper, "Custom".to_string(), "Custom size…");
+                ui.selectable_value(&mut c.paper, "Roll".to_string(), "Roll (cut length)…");
             });
         });
+        let free_paper = c.paper == "Custom" || c.paper == "Roll";
+        if free_paper {
+            let (a, b) = if c.paper == "Roll" { ("Roll width (mm)", "Cut length (mm)") } else { ("Width (mm)", "Height (mm)") };
+            row(ui, a, |ui| spin(ui, &mut c.custom_w, 20.0..=2000.0, 1.0));
+            row(ui, b, |ui| spin(ui, &mut c.custom_h, 20.0..=5000.0, 1.0));
+        }
         row(ui, "Orientation", |ui| {
-            egui::ComboBox::from_id_salt("mag_orient").width(170.0).selected_text(if c.landscape { "Landscape" } else { "Portrait" }).show_ui(ui, |ui| {
+            ui.add_enabled_ui(!free_paper, |ui| egui::ComboBox::from_id_salt("mag_orient").width(170.0).selected_text(if c.landscape { "Landscape" } else { "Portrait" }).show_ui(ui, |ui| {
                 ui.selectable_value(&mut c.landscape, false, "Portrait");
                 ui.selectable_value(&mut c.landscape, true, "Landscape");
-            });
+            }));
         });
         // 3. Info boxes
         let o = self.opts();
@@ -1021,11 +1240,12 @@ impl MagnetsUi {
         ui.add_space(2.0);
         let mut new_mode = None;
         ui.horizontal(|ui| {
-            let w = (ui.available_width() - 2.0 * ui.spacing().item_spacing.x) / 3.0;
+            let w = (ui.available_width() - 3.0 * ui.spacing().item_spacing.x) / 4.0;
             for (m, l, tip) in [
                 (PageMode::CellSize, "Cell Size", "Cells are the magnet size; as many as fit"),
                 (PageMode::Tile, "Tile", "Rows × columns; the magnet size follows the cell"),
                 (PageMode::One, "1×1", "One magnet per page, filling the page"),
+                (PageMode::Puzzle, "Puzzle", "One photo cut into rows × columns pieces, printed side by side"),
             ] {
                 if ui.add_sized([w, 22.0], egui::Button::selectable(c.mode == m, l)).on_hover_text(tip).clicked() {
                     new_mode = Some(m);
@@ -1033,7 +1253,7 @@ impl MagnetsUi {
             }
         });
         // 6. Rows, columns, spacing
-        let tile = c.mode == PageMode::Tile;
+        let tile = matches!(c.mode, PageMode::Tile | PageMode::Puzzle);
         let (mut rows, mut cols) = if c.mode == PageMode::CellSize { (0, 0) } else { c.grid };
         row(ui, "Rows", |ui| {
             ui.add_enabled_ui(tile, |ui| {
@@ -1055,9 +1275,14 @@ impl MagnetsUi {
         });
         if tile && (rows, cols) != c.grid {
             c.grid = (rows, cols);
-            self.layout.last_tile = (rows, cols);
+            if c.mode == PageMode::Tile {
+                self.layout.last_tile = (rows, cols);
+            }
         }
-        row(ui, "Cell spacing (mm)", |ui| spin(ui, &mut c.spacing, 0.0..=30.0, 0.5));
+        if c.mode == PageMode::Puzzle {
+            widgets::dim_text(ui, "Pick the photo in the strip above.");
+        }
+        ui.add_enabled_ui(c.mode != PageMode::Puzzle, |ui| row(ui, "Cell spacing (mm)", |ui| spin(ui, &mut c.spacing, 0.0..=30.0, 0.5)));
         row(ui, "Bleed (mm)", |ui| {
             let mut b = self.project.settings.bleed;
             let before = b;
@@ -1093,6 +1318,8 @@ impl MagnetsUi {
             ui.checkbox(&mut c.center, "Centre");
             ui.checkbox(&mut c.numbering, "Numbers").on_hover_text("Page and copy numbers in the margin");
             ui.end_row();
+            ui.checkbox(&mut c.reg_ticks, "Reg. ticks").on_hover_text("Small crosses at the sheet corners and edges to line up a die cutter. Only where no magnet is in the way: needs a margin.");
+            ui.end_row();
         });
         if c != self.project.layout {
             let mode = self.project.layout.mode;
@@ -1107,6 +1334,15 @@ impl MagnetsUi {
         // 9. Sections
         if widgets::section_with(ui, "Export", false, |_| {}) {
             self.export_options(ui);
+        }
+        if widgets::section_with(ui, "Shape", false, |_| {}) {
+            self.shape_options(ui);
+        }
+        if widgets::section_with(ui, "Back side", false, |_| {}) {
+            self.back_options(ui);
+        }
+        if widgets::section_with(ui, "Colour", false, |_| {}) {
+            self.colour_options(ui);
         }
         if widgets::section_with(ui, "Calibration", false, |_| {}) {
             self.calibration_options(ui);
@@ -1131,6 +1367,7 @@ impl MagnetsUi {
             }
             PageMode::Tile => tile_cell(usable_mm(p.w, p.h, c.margins), c.grid.0, c.grid.1, c.spacing),
             PageMode::One => usable_mm(p.w, p.h, c.margins),
+            PageMode::Puzzle => tile_cell(usable_mm(p.w, p.h, c.margins), c.grid.0, c.grid.1, 0.0),
         }
     }
 
@@ -1211,6 +1448,15 @@ impl MagnetsUi {
             ui.add(egui::DragValue::new(&mut cal[3]).range(0.9..=1.1).speed(0.0005).max_decimals(4));
             ui.add(egui::DragValue::new(&mut cal[2]).range(0.9..=1.1).speed(0.0005).max_decimals(4));
         });
+        let mut rot = self.prefs.calib_rot.get(&self.prefs.printer).copied().unwrap_or(0.0);
+        let rot0 = rot;
+        row(ui, "Rotation (°)", |ui| {
+            ui.add(egui::DragValue::new(&mut rot).range(-2.0..=2.0).speed(0.005).max_decimals(2));
+        });
+        if rot != rot0 {
+            self.prefs.calib_rot.insert(self.prefs.printer.clone(), rot);
+            self.prefs.save(&self.data);
+        }
         if cal != before {
             self.prefs.calibration.insert(self.prefs.printer.clone(), cal);
             self.prefs.save(&self.data);
@@ -1337,6 +1583,188 @@ impl MagnetsUi {
         }
     }
 
+    // ------------------------------------------------------------ shape, back, colour
+
+    fn shape_options(&mut self, ui: &mut egui::Ui) {
+        let mut s = self.project.settings.clone();
+        let cur = match (s.shape, s.radius > 0.0) {
+            (ShapeKind::Rect, false) => "Rectangle",
+            (ShapeKind::Rect, true) => "Rounded rectangle",
+            (ShapeKind::Ellipse, _) => "Circle / ellipse",
+            (ShapeKind::Mask, _) => "Custom die-line (PNG)",
+        };
+        row(ui, "Shape", |ui| {
+            egui::ComboBox::from_id_salt("mag_shape").width(170.0).selected_text(cur).show_ui(ui, |ui| {
+                if ui.selectable_label(cur == "Rectangle", "Rectangle").clicked() {
+                    (s.shape, s.radius) = (ShapeKind::Rect, 0.0);
+                }
+                if ui.selectable_label(cur == "Rounded rectangle", "Rounded rectangle").clicked() {
+                    s.shape = ShapeKind::Rect;
+                    if s.radius <= 0.0 {
+                        s.radius = 5.0;
+                    }
+                }
+                if ui.selectable_label(cur == "Circle / ellipse", "Circle / ellipse").clicked() {
+                    s.shape = ShapeKind::Ellipse;
+                }
+                if ui.selectable_label(cur == "Custom die-line (PNG)", "Custom die-line (PNG)").clicked() {
+                    s.shape = ShapeKind::Mask;
+                }
+            });
+        });
+        if s.shape == ShapeKind::Rect && s.radius > 0.0 {
+            row(ui, "Corner radius (mm)", |ui| spin(ui, &mut s.radius, 0.5..=60.0, 0.5));
+        }
+        if s.shape == ShapeKind::Mask {
+            let name = std::path::Path::new(&s.mask_path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "none chosen".into());
+            row(ui, "PNG", |ui| {
+                if ui.button("Choose…").clicked() {
+                    if let Some(f) = rfd::FileDialog::new().add_filter("PNG with see-through shape", &["png"]).pick_file() {
+                        s.mask_path = f.to_string_lossy().into_owned();
+                    }
+                }
+                ui.add(egui::Label::new(RichText::new(&name).size(11.0).color(theme::text_dim())).truncate());
+            });
+            ui.add(egui::Label::new(RichText::new("The see-through part of the PNG is the cut shape. Cut lines follow its outline. Magnets of this shape are not turned.").size(11.0).color(theme::text_dim())).wrap());
+        }
+        if s != self.project.settings {
+            self.project.settings = s;
+            self.touch_all();
+            self.changed("Change shape");
+        }
+    }
+
+    fn back_options(&mut self, ui: &mut egui::Ui) {
+        let mut c = self.project.layout.clone();
+        ui.checkbox(&mut c.back_on, "Print a back design");
+        if c.back_on {
+            let cur = c.back_frame.and_then(|f| self.lib.get(f)).map(|f| f.name.clone()).unwrap_or_else(|| "Blank".into());
+            row(ui, "Back frame", |ui| {
+                egui::ComboBox::from_id_salt("mag_back_frame").width(170.0).selected_text(cur).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut c.back_frame, None, "Blank");
+                    for f in &self.lib.frames {
+                        ui.selectable_value(&mut c.back_frame, Some(f.id), &f.name);
+                    }
+                });
+            });
+            ui.checkbox(&mut c.duplex, "My printer prints both sides").on_hover_text("Fronts and backs go in one job, flipped on the long edge");
+            let t = if c.duplex { "Each sheet is followed by its back, mirrored to line up when flipped on the long edge." } else { "The fronts print first. Then you turn the stack over and press Continue, and the backs print in reverse order." };
+            ui.add(egui::Label::new(RichText::new(t).size(11.0).color(theme::text_dim())).wrap());
+        }
+        if c != self.project.layout {
+            self.project.layout = c;
+            self.changed("Change back side");
+        }
+    }
+
+    fn colour_options(&mut self, ui: &mut egui::Ui) {
+        // LUT for the whole project.
+        let lut = self.project.lut_path.clone();
+        let mut new_lut = None;
+        row(ui, "LUT (.cube)", |ui| {
+            if !lut.is_empty() && ui.small_button("Remove").clicked() {
+                new_lut = Some(String::new());
+            }
+            if ui.button("Choose…").clicked() {
+                if let Some(f) = rfd::FileDialog::new().add_filter("3D LUT", &["cube"]).pick_file() {
+                    new_lut = Some(f.to_string_lossy().into_owned());
+                }
+            }
+        });
+        if !lut.is_empty() {
+            let ok = super::lut::cached(&lut).is_some();
+            let name = std::path::Path::new(&lut).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if ok {
+                widgets::dim_text(ui, format!("{name}, applied to all photos"));
+            } else {
+                ui.colored_label(theme::RED, format!("{name} cannot be read as a 3D .cube LUT"));
+            }
+        }
+        if let Some(n) = new_lut {
+            super::lut::forget(&lut);
+            super::lut::forget(&n);
+            self.project.lut_path = n;
+            self.touch_all();
+            self.changed("Change LUT");
+        }
+        // Printer profile.
+        let cur = self.prefs.icc.get(&self.prefs.printer).cloned().unwrap_or_default();
+        let shown = if cur.is_empty() { "None".to_string() } else { std::path::Path::new(&cur).file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() };
+        let mut pick: Option<String> = None;
+        row(ui, "Printer profile", |ui| {
+            egui::ComboBox::from_id_salt("mag_icc").width(150.0).truncate().selected_text(shown).show_ui(ui, |ui| {
+                if ui.selectable_label(cur.is_empty(), "None (driver decides)").clicked() {
+                    pick = Some(String::new());
+                }
+                for p in tseva_develop::proof::profiles() {
+                    if let tseva_develop::proof::ProofProfile::File { name, path } = p {
+                        if ui.selectable_label(path.to_string_lossy() == cur, name).clicked() {
+                            pick = Some(path.to_string_lossy().into_owned());
+                        }
+                    }
+                }
+                if ui.button("Browse…").clicked() {
+                    if let Some(f) = rfd::FileDialog::new().add_filter("ICC profile", &["icc", "icm"]).pick_file() {
+                        pick = Some(f.to_string_lossy().into_owned());
+                    }
+                    ui.close();
+                }
+            });
+        });
+        if let Some(p) = pick {
+            self.prefs.icc.insert(self.prefs.printer.clone(), p);
+            self.prefs.save(&self.data);
+            self.layout.proof_tex = None;
+        }
+        let has = self.icc_path().is_some();
+        ui.add_enabled(has, egui::Checkbox::new(&mut self.layout.proof_on, "Soft proof the page")).on_hover_text("Shows the page as this printer's profile will print it");
+        ui.add(egui::Label::new(RichText::new("With a profile, the sheet is converted to it before printing and exporting. Turn the driver's own colour management off, or colours are corrected twice.").size(11.0).color(theme::text_dim())).wrap());
+    }
+
+    /// Keeps the soft-proof picture of the page up to date, rendered off the UI thread.
+    fn update_proof(&mut self, ctx: &egui::Context) {
+        if let Some((k, rx)) = &self.layout.proof_rx {
+            if let Ok(img) = rx.try_recv() {
+                let ci = egui::ColorImage::from_rgb([img.width() as usize, img.height() as usize], img.as_raw());
+                let t = ctx.load_texture("magnet-proof", ci, egui::TextureOptions::LINEAR);
+                self.layout.proof_tex = Some((*k, t));
+                self.layout.proof_rx = None;
+            }
+        }
+        let Some(icc) = self.icc_path().filter(|_| self.layout.proof_on) else { return };
+        let Some(sheet) = self.layout.layout.sheets.get(self.layout.sheet).cloned() else { return };
+        let key = self.proof_key(&sheet, &icc);
+        if self.layout.proof_tex.as_ref().is_some_and(|t| t.0 == key) || self.layout.proof_rx.as_ref().is_some_and(|t| t.0 == key) {
+            return;
+        }
+        let o = self.opts();
+        let ids: Vec<u64> = sheet.placements.iter().map(|p| p.item).collect();
+        let mut art = self.art_for(&ids, true, Arc::new(AtomicBool::new(false)));
+        art.icc = Some(icc);
+        art.proof = true;
+        let layout = tp::Layout { sheets: vec![sheet] };
+        let (tx, rx) = channel();
+        let c = self.ctx.clone();
+        std::thread::spawn(move || {
+            let img = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tp::render_sheet(&layout, 0, &o, 60.0, &art)));
+            if let Ok(img) = img {
+                let _ = tx.send(img);
+            }
+            c.request_repaint();
+        });
+        self.layout.proof_rx = Some((key, rx));
+    }
+
+    fn proof_key(&self, sheet: &tp::Sheet, icc: &std::path::Path) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (self.layout.sig, self.layout.sheet, icc, &self.project.lut_path, self.rev_global).hash(&mut h);
+        for p in &sheet.placements {
+            (p.item, p.x.to_bits(), p.y.to_bits(), self.rev(split_id(p.item).0)).hash(&mut h);
+        }
+        h.finish()
+    }
+
     // ------------------------------------------------------------ preview
 
     fn page_nav(&mut self, ui: &mut egui::Ui) {
@@ -1395,6 +1823,10 @@ impl MagnetsUi {
             if m.iter().any(|v| *v > 0.0) {
                 dash(Rect::from_min_max(page.min + vec2(m[3], m[0]) * k, page.max - vec2(m[1], m[2]) * k), Color32::from_gray(200));
             }
+            let proof_tex = self.layout.proof_tex.as_ref().filter(|_| self.layout.proof_on).map(|t| t.1.id());
+            if let Some(t) = proof_tex {
+                p.image(t, page, super::super::UV, Color32::WHITE);
+            }
             let Some(sheet) = self.layout.layout.sheets.get(self.layout.sheet).cloned() else {
                 p.text(page.center(), egui::Align2::CENTER_CENTER, "Nothing to print yet", FontId::proportional(16.0), Color32::GRAY);
                 return;
@@ -1420,16 +1852,51 @@ impl MagnetsUi {
                     p.rect_stroke(r.expand(bl), 0.0, Stroke::new(1.0, Color32::from_rgb(235, 180, 180)), egui::StrokeKind::Middle);
                 }
                 let wpx = ((if pl.rotated { r.height() } else { r.width() }) * ppp) as u32;
-                let tex = self.preview(pl.item, wpx.max(48), Prio::Grid).map(|t| t.hs[0].id());
+                let (base, piece) = split_id(pl.item);
+                let (rows, cols) = self.project.layout.grid;
+                let (cols, rows) = (cols.max(1), rows.max(1));
+                let tex = if proof_tex.is_some() { None } else { self.preview(base, (wpx * if piece.is_some() { cols } else { 1 }).max(48), Prio::Grid).map(|t| t.hs[0].id()) };
                 let p = ui.painter();
-                match tex {
-                    Some(t) => draw_tex(p, t, r, pl.rotated),
-                    None => {
+                match (tex, piece) {
+                    (Some(t), None) => draw_tex(p, t, r, pl.rotated),
+                    (Some(t), Some(k)) => {
+                        let (rr, cc) = ((k as u32 / cols) as f32, (k as u32 % cols) as f32);
+                        let uv = Rect::from_min_max(pos2(cc / cols as f32, rr / rows as f32), pos2((cc + 1.0) / cols as f32, (rr + 1.0) / rows as f32));
+                        p.image(t, r, uv, Color32::WHITE);
+                    }
+                    (None, _) if proof_tex.is_some() => {}
+                    (None, _) => {
                         p.rect_filled(r, 0.0, Color32::from_gray(225));
                     }
                 }
                 if o.cut_lines {
-                    p.rect_stroke(r, 0.0, Stroke::new(0.7, Color32::from_rgb(220, 40, 40)), egui::StrokeKind::Middle);
+                    let red = Stroke::new(0.7, Color32::from_rgb(220, 40, 40));
+                    match &o.shape {
+                        tp::Shape::Rect | tp::Shape::Mask(_) => {
+                            p.rect_stroke(r, 0.0, red, egui::StrokeKind::Middle);
+                        }
+                        shape => {
+                            // Follow the outline: walk the box edge and keep the border points.
+                            let (w, h) = (pl.w as f64, pl.h as f64);
+                            let n = 96;
+                            let pts: Vec<egui::Pos2> = (0..=n)
+                                .map(|i| {
+                                    let a = i as f64 / n as f64 * std::f64::consts::TAU;
+                                    let (dx, dy) = (a.cos(), a.sin());
+                                    // Largest t in 0..1 along the ray from the centre that is still inside.
+                                    let (mut lo, mut hi) = (0.0f64, 1.0f64);
+                                    let m = dx.abs().max(dy.abs()).max(1e-9);
+                                    let (ex, ey) = (dx / m * w / 2.0, dy / m * h / 2.0);
+                                    for _ in 0..18 {
+                                        let t = (lo + hi) / 2.0;
+                                        if shape.inside(w / 2.0 + ex * t, h / 2.0 + ey * t, w, h) { lo = t } else { hi = t }
+                                    }
+                                    pos2(r.center().x + (ex * lo) as f32 * k, r.center().y + (ey * lo) as f32 * k)
+                                })
+                                .collect();
+                            p.add(egui::Shape::line(pts, red));
+                        }
+                    }
                 }
                 if o.crop_marks {
                     let l = (3.0 * k).min(14.0);
@@ -1442,12 +1909,12 @@ impl MagnetsUi {
                     let free = free_below(&sheet.placements, i, o.bleed, paper.h);
                     if free >= 3.0 - 1e-6 {
                         let th = (free - 1.2).clamp(1.2, 2.2) * k;
-                        p.text(pos2(r.center().x, r.max.y + (bl + 0.6 * k)), egui::Align2::CENTER_TOP, self.label_of(pl.item), FontId::proportional(th.clamp(6.0, 20.0)), Color32::from_gray(70));
+                        p.text(pos2(r.center().x, r.max.y + (bl + 0.6 * k)), egui::Align2::CENTER_TOP, self.label_of(base), FontId::proportional(th.clamp(6.0, 20.0)), Color32::from_gray(70));
                     }
                 }
                 let selected = self.layout.sel == Some((self.layout.sheet, i));
                 let p = ui.painter();
-                if self.layout.sel_item == Some(pl.item) {
+                if self.layout.sel_item == Some(base) {
                     p.rect_filled(r, 0.0, theme::ACCENT.gamma_multiply(0.18));
                     p.rect_stroke(r, 0.0, Stroke::new(2.0, theme::ACCENT), egui::StrokeKind::Inside);
                 }
@@ -1464,11 +1931,14 @@ impl MagnetsUi {
                 if resp.clicked() || resp.drag_started() {
                     clicked = Some(i);
                 }
-                resp.on_hover_text(format!("{} (copy {})", self.project.get(pl.item).map(|m| m.name.clone()).unwrap_or_default(), pl.copy + 1));
+                resp.on_hover_text(match piece {
+                    Some(k) => format!("{} (piece {} of {})", self.project.get(base).map(|m| m.name.clone()).unwrap_or_default(), k + 1, rows * cols),
+                    None => format!("{} (copy {})", self.project.get(base).map(|m| m.name.clone()).unwrap_or_default(), pl.copy + 1),
+                });
             }
             if let Some(i) = clicked {
                 self.layout.sel = Some((self.layout.sheet, i));
-                self.layout.sel_item = sheet.placements.get(i).map(|p| p.item);
+                self.layout.sel_item = sheet.placements.get(i).map(|p| split_id(p.item).0);
             }
             if let Some((i, d)) = moved {
                 let s = self.layout.sheet;
@@ -1563,4 +2033,18 @@ pub fn sanitize(s: &str) -> String {
 
 pub fn default_export_dir() -> PathBuf {
     dirs::document_dir().or_else(dirs::home_dir).unwrap_or_else(|| PathBuf::from(".")).join("TSEVA Magnets")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn puzzle_and_back_ids() {
+        let id = puzzle_id(42, 7);
+        assert_eq!(split_id(id), (42, Some(7)));
+        assert_eq!(split_id(id | BACK), (42, Some(7)));
+        assert_eq!(split_id(42), (42, None));
+        assert_eq!(split_id(42 | BACK), (42, None));
+    }
 }

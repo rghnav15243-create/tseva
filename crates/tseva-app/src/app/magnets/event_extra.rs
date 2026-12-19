@@ -4,13 +4,13 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Rect, RichText, Sense};
+use eframe::egui::{self, pos2, vec2, Align2, FontId, Rect, RichText, Sense};
 use tseva_print as tp;
 
-use super::engine::Prio;
 use super::event::Screen;
 use super::layout_ui::{default_export_dir, sanitize};
 use super::project;
+use super::reports;
 use super::MagnetsUi;
 use crate::theme;
 use crate::widgets;
@@ -131,6 +131,35 @@ impl MagnetsUi {
                                 Err(e) => format!("Could not save: {e}"),
                             };
                         }
+                        if ui.button("Save CSV").on_hover_text("One row per magnet: guest, file, copies, printed time, reprints, spoiled").clicked() {
+                            let dir = self.export_dir();
+                            let _ = std::fs::create_dir_all(&dir);
+                            let path = dir.join("event report.csv");
+                            // The byte order mark lets Excel read Hebrew names.
+                            let text = format!("\u{feff}{}", reports::report_csv(&self.project));
+                            self.event.report_msg = match std::fs::write(&path, text) {
+                                Ok(()) => format!("Saved {}", path.display()),
+                                Err(e) => format!("Could not save: {e}"),
+                            };
+                        }
+                        if ui.button("Save PDF summary").on_hover_text("One page: the numbers and magnets printed per hour").clicked() {
+                            let dir = self.export_dir();
+                            let _ = std::fs::create_dir_all(&dir);
+                            let path = dir.join("event report.pdf");
+                            let c = reports::costs(&self.project);
+                            let mut lines: Vec<String> = r.text(&self.project.event, &self.project.date, self.project.ev.price).lines().take_while(|l| !l.starts_with("Magnets printed per hour")).map(|l| l.to_string()).collect();
+                            lines.retain(|l| !l.is_empty());
+                            lines.push(format!("Magnets printed in all: {} (waste {:.1}%)", c.slots, c.waste_pct));
+                            if c.cogs > 0.0 || c.revenue > 0.0 {
+                                lines.push(format!("Cost of goods: {:.2}, revenue: {:.2}, profit: {:.2}", c.cogs, c.revenue, c.profit));
+                            }
+                            let bars: Vec<(String, u32)> = r.hours.iter().map(|(h, n)| (format!("{h:02}"), *n)).collect();
+                            let pdf = reports::pdf_summary(&format!("Event report: {}", self.project.event), &lines, &bars);
+                            self.event.report_msg = match std::fs::write(&path, pdf) {
+                                Ok(()) => format!("Saved {}", path.display()),
+                                Err(e) => format!("Could not save: {e}"),
+                            };
+                        }
                         let busy = self.event.gallery.as_ref().is_some_and(|g| !g.finished.load(Ordering::Relaxed));
                         if ui.add_enabled(!busy, egui::Button::new("Export gallery for the client")).on_hover_text("Every framed magnet as a JPEG, and a folder per guest number").clicked() {
                             self.start_gallery();
@@ -171,11 +200,14 @@ impl MagnetsUi {
         let cancel = Arc::new(AtomicBool::new(false));
         let art = self.art_for(&uids, false, cancel.clone());
         let jobs: Vec<(u64, u32, String, (u32, u32))> = self.project.magnets.iter().filter(|m| !m.hidden).map(|m| (m.uid, m.num, m.stem(), self.project.settings_of(m).px())).collect();
+        let wm = self.project.ev.wm_text.clone();
         let g = Gallery { done: Arc::new(AtomicUsize::new(0)), total: Arc::new(AtomicUsize::new(jobs.len())), finished: Arc::new(AtomicBool::new(false)), cancel: cancel.clone(), dir: dir.to_string_lossy().into_owned() };
         let (done, fin, ctx) = (g.done.clone(), g.finished.clone(), self.ctx.clone());
         self.event.gallery = Some(g);
         std::thread::spawn(move || {
             use tp::ArtSource;
+            let font_bytes = if wm.trim().is_empty() { None } else { tseva_develop::find_watermark_font() };
+            let font = font_bytes.as_ref().and_then(|b| ab_glyph::FontRef::try_from_slice(b).ok());
             let all = dir.join("gallery");
             let by = dir.join("by guest");
             let _ = std::fs::create_dir_all(&all);
@@ -183,7 +215,10 @@ impl MagnetsUi {
                 if cancel.load(Ordering::Relaxed) {
                     break;
                 }
-                if let Some(img) = art.art(uid, w, h) {
+                if let Some(mut img) = art.art(uid, w, h) {
+                    if let Some(f) = &font {
+                        reports::watermark(&mut img, &wm, f);
+                    }
                     let name = if num > 0 { format!("{num:04} {}.jpg", sanitize(&stem)) } else { format!("{}.jpg", sanitize(&stem)) };
                     let save = |p: &std::path::Path| {
                         if let Ok(f) = std::fs::File::create(p) {
@@ -204,63 +239,6 @@ impl MagnetsUi {
             fin.store(true, Ordering::Relaxed);
             ctx.request_repaint();
         });
-    }
-
-    /// The guest screen: a borderless full screen window on another monitor that cycles
-    /// through the latest printed magnets with their numbers.
-    pub fn guest_screen(&mut self, ctx: &egui::Context) {
-        if !(self.project.ev.on && self.project.ev.second) {
-            return;
-        }
-        let mut list: Vec<(u64, u64)> = self.project.magnets.iter().filter(|m| m.printed_n > 0 && !m.hidden).map(|m| (m.printed_at, m.uid)).collect();
-        list.sort_by(|a, b| b.cmp(a));
-        list.truncate(12);
-        let idx = if list.is_empty() { 0 } else { (project::unix_secs() / 4) as usize % list.len() };
-        let uid = list.get(idx).map(|x| x.1);
-        let (mon, outer) = ctx.input(|i| (i.viewport().monitor_size, i.viewport().outer_rect));
-        let mut b = egui::ViewportBuilder::default().with_title("TSEVA guests").with_decorations(false).with_inner_size(vec2(1280.0, 720.0));
-        if let (Some(m), Some(o)) = (mon, outer) {
-            // The other monitor is assumed to be the same size, next to this one.
-            let x0 = (o.center().x / m.x).floor() * m.x;
-            let pos = match self.project.ev.monitor {
-                0 => pos2(x0 - m.x + 20.0, o.min.y.max(0.0) + 20.0),
-                1 => pos2(x0 + m.x + 20.0, o.min.y.max(0.0) + 20.0),
-                _ => pos2(o.min.x + 20.0, o.min.y.max(0.0) + m.y + 20.0),
-            };
-            b = b.with_position(pos);
-        }
-        b = b.with_fullscreen(true);
-        let mut close = false;
-        let num = uid.and_then(|u| self.project.get(u)).map_or(0, |m| m.num);
-        let name = self.project.event.clone();
-        let (mw, mh) = self.project.settings.size();
-        let id = uid.and_then(|u| self.preview_min(u, 900, Prio::Grid).map(|t| t.hs[0].id()));
-        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("tseva_guests"), b, |ui, _class| {
-            egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::BLACK)).show(ui, |ui| {
-                let area = ui.max_rect();
-                let p = ui.painter();
-                p.text(pos2(area.center().x, area.min.y + 40.0), Align2::CENTER_CENTER, name.clone(), FontId::proportional(34.0), Color32::from_gray(200));
-                match id {
-                    Some(t) => {
-                        let k = ((area.width() - 200.0) / mw).min((area.height() - 220.0) / mh).max(0.1);
-                        let r = Rect::from_center_size(area.center() + vec2(0.0, 10.0), vec2(mw * k, mh * k));
-                        p.image(t, r, super::super::UV, Color32::WHITE);
-                        p.text(pos2(area.center().x, r.max.y + 60.0), Align2::CENTER_CENTER, format!("Your number: {num}"), FontId::proportional(64.0), Color32::WHITE);
-                    }
-                    None => {
-                        p.text(area.center(), Align2::CENTER_CENTER, "Your magnets will appear here", FontId::proportional(48.0), Color32::from_gray(160));
-                    }
-                }
-            });
-            if ui.ctx().input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
-                close = true;
-            }
-            ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
-        });
-        if close {
-            self.project.ev.second = false;
-            self.event_saved("Guest screen");
-        }
     }
 }
 

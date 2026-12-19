@@ -8,6 +8,8 @@ use eframe::egui::{self, pos2, vec2, Color32, Rect, RichText, Sense, Stroke};
 use super::engine::Prio;
 use super::project::{Frame, Kind, Layer};
 use super::render::{self, Part, Spec};
+use super::shapes;
+use super::templates;
 use super::{MagnetsUi, Tab, EDITOR_SLOT};
 use crate::theme;
 use crate::widgets;
@@ -162,6 +164,9 @@ impl MagnetsUi {
             Kind::Rect { fill: Some(_), .. } => Layer::new("Rectangle", kind, w * 0.2, h * 0.2, w * 0.6, h * 0.3),
             Kind::Rect { .. } => Layer::new("Border", kind, w * 0.05, h * 0.05, w * 0.9, h * 0.9),
             Kind::Shadow { .. } => Layer::new("Shadow", kind, w * 0.1, h * 0.1, w * 0.8, h * 0.6),
+            Kind::Shape { .. } => Layer::new("Shape", kind, w * 0.4, h * 0.4, w * 0.2, w * 0.2),
+            Kind::Border { .. } => Layer::new("Border", kind, 0.0, 0.0, w, h),
+            Kind::Scatter { .. } => Layer::new("Sparkles", kind, w * 0.04, h * 0.04, w * 0.92, h * 0.92),
         };
         let mut at = 0;
         self.edit_frame("Add layer", |f| {
@@ -185,6 +190,7 @@ impl MagnetsUi {
                     name: "New frame".into(),
                     category: "My frames".into(),
                     design: (w, h),
+                    landscape_variant: None,
                     layers: vec![Layer::new("Photo", Kind::Photo { radius: 0.0 }, w * 0.08, h * 0.06, w * 0.84, h * 0.7)],
                 });
                 self.frame.open(id);
@@ -208,6 +214,23 @@ impl MagnetsUi {
             if ui.add_enabled(self.cur_frame().is_some(), egui::Button::new("Rename…")).clicked() {
                 if let Some(f) = self.cur_frame() {
                     self.prompt = Some(super::Prompt { kind: super::PromptKind::FrameName(f.id), text: f.name.clone() });
+                }
+            }
+            ui.menu_button("Templates ▾", |ui| {
+                widgets::dim_text(ui, "Adds a copy to your library");
+                for t in templates::all() {
+                    if ui.button(&t.name).clicked() {
+                        ui.close();
+                        let id = self.lib.add(t);
+                        self.frame.open(id);
+                        self.lib_changed();
+                        self.changed("Add template");
+                    }
+                }
+            });
+            if ui.button("Import frame image…").on_hover_text("A picture of a finished frame (PNG or JPG): the white middle becomes the photo area").clicked() {
+                if let Some(p) = rfd::FileDialog::new().add_filter("Picture", &["png", "jpg", "jpeg"]).pick_file() {
+                    self.import_frame_path(&p);
                 }
             }
             if ui.button("Import PNG overlay…").on_hover_text("A PNG with a see-through hole: the hole becomes the photo area").clicked() {
@@ -237,6 +260,24 @@ impl MagnetsUi {
                 let mut c = f.category.clone();
                 if ui.add(egui::TextEdit::singleline(&mut c).desired_width(130.0)).changed() {
                     self.edit_frame("Edit category", |f| f.category = c);
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Landscape variant").on_hover_text("Photos that are wider than tall use this frame instead");
+                let cur = f.landscape_variant.and_then(|v| self.lib.get(v)).map_or("None".to_string(), |v| v.name.clone());
+                let mut pick = None;
+                egui::ComboBox::from_id_salt("frame_landscape").width(130.0).selected_text(cur).show_ui(ui, |ui| {
+                    if ui.selectable_label(f.landscape_variant.is_none(), "None").clicked() {
+                        pick = Some(None);
+                    }
+                    for o in self.lib.frames.iter().filter(|o| o.id != f.id) {
+                        if ui.selectable_label(f.landscape_variant == Some(o.id), &o.name).clicked() {
+                            pick = Some(Some(o.id));
+                        }
+                    }
+                });
+                if let Some(v) = pick {
+                    self.edit_frame("Landscape variant", |f| f.landscape_variant = v);
                 }
             });
             ui.horizontal_wrapped(|ui| {
@@ -294,10 +335,44 @@ impl MagnetsUi {
         layers.push(Layer::new("Photo", Kind::Photo { radius: 0.0 }, hole.0 * w, hole.1 * h, hole.2 * w, hole.3 * h));
         layers.push(Layer::new("Overlay", Kind::Image { path: stored }, 0.0, 0.0, w, h));
         let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Overlay".into());
-        let id = self.lib.add(Frame { id: 0, name, category: "Imported".into(), design: (w, h), layers });
+        let id = self.lib.add(Frame { id: 0, name, category: "Imported".into(), design: (w, h), landscape_variant: None, layers });
         self.frame.open(id);
         self.lib_changed();
         self.changed("Import frame");
+    }
+
+    /// Turns a picture of a finished frame into a frame: the big white area in the middle
+    /// becomes see-through with a soft edge, and a photo area is put exactly there.
+    pub(super) fn import_frame_path(&mut self, path: &std::path::Path) {
+        let Ok(img) = image::open(path) else {
+            self.status = "Could not read that picture".into();
+            return;
+        };
+        let mut rgba = img.to_rgba8();
+        let area = shapes::find_photo_area(&mut rgba, 14, 2);
+        let (iw, ih) = rgba.dimensions();
+        let (a, b) = self.project.settings.size();
+        let (w, h) = if iw >= ih { (a.max(b), a.min(b)) } else { (a.min(b), a.max(b)) };
+        let tmp = std::env::temp_dir().join(format!("tseva-frame-{}.png", std::process::id()));
+        if rgba.save(&tmp).is_err() {
+            return;
+        }
+        let stored = self.store_asset(&tmp);
+        let _ = std::fs::remove_file(&tmp);
+        let Some(stored) = stored else { return };
+        let mut layers = Vec::new();
+        if let Some((x, y, bw, bh)) = area {
+            let (sx, sy) = (w / iw as f32, h / ih as f32);
+            layers.push(Layer::new("Photo", Kind::Photo { radius: 0.0 }, x as f32 * sx, y as f32 * sy, bw as f32 * sx, bh as f32 * sy));
+        } else {
+            self.status = "No white photo area found; the picture is used as it is".into();
+        }
+        layers.push(Layer::new("Frame picture", Kind::Image { path: stored }, 0.0, 0.0, w, h));
+        let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Imported frame".into());
+        let id = self.lib.add(Frame { id: 0, name, category: "Imported".into(), design: (w, h), landscape_variant: None, layers });
+        self.frame.open(id);
+        self.lib_changed();
+        self.changed("Import frame image");
     }
 
     /// Copies a picture into the data folder so the frame still works if the original moves.
@@ -315,7 +390,17 @@ impl MagnetsUi {
     fn layer_list(&mut self, ui: &mut egui::Ui, f: &Frame) {
         ui.horizontal_wrapped(|ui| {
             ui.menu_button("Add Layer ▾", |ui| {
-                let items: [(&str, Kind); 7] = [
+                let items: [(&str, Kind); 17] = [
+                    ("Line", Kind::Shape { shape: shapes::LINE, points: 5, fill: None, stroke: [60, 60, 60], width: 0.4, dash: 0, rot: 0.0 }),
+                    ("Dashed line", Kind::Shape { shape: shapes::LINE, points: 5, fill: None, stroke: [60, 60, 60], width: 0.4, dash: 1, rot: 0.0 }),
+                    ("Ellipse", Kind::Shape { shape: shapes::ELLIPSE, points: 5, fill: Some([255, 255, 255]), stroke: [60, 60, 60], width: 0.0, dash: 0, rot: 0.0 }),
+                    ("Star", Kind::Shape { shape: shapes::STAR, points: 5, fill: Some([232, 192, 84]), stroke: [60, 60, 60], width: 0.0, dash: 0, rot: 0.0 }),
+                    ("Sparkle", Kind::Shape { shape: shapes::SPARKLE, points: 4, fill: Some([255, 255, 255]), stroke: [60, 60, 60], width: 0.0, dash: 0, rot: 0.0 }),
+                    ("Heart", Kind::Shape { shape: shapes::HEART, points: 5, fill: Some([220, 60, 90]), stroke: [60, 60, 60], width: 0.0, dash: 0, rot: 0.0 }),
+                    ("Star of David", Kind::Shape { shape: shapes::DAVID, points: 6, fill: Some([232, 192, 84]), stroke: [60, 60, 60], width: 0.0, dash: 0, rot: 0.0 }),
+                    ("Polygon", Kind::Shape { shape: shapes::POLYGON, points: 6, fill: Some([120, 160, 220]), stroke: [60, 60, 60], width: 0.0, dash: 0, rot: 0.0 }),
+                    ("Glitter border", Kind::Border { style: 5, color: [232, 192, 84], color2: [255, 255, 255], width: 0.5, inset: 2.0, radius: 1.5, seed: 7 }),
+                    ("Scattered sparkles", Kind::Scatter { shape: shapes::SPARKLE, count: 26, min: 1.4, max: 3.4, rot: 25.0, color: [232, 192, 84], seed: 11 }),
                     ("Photo area", Kind::Photo { radius: 0.0 }),
                     ("Text", Kind::Text { text: "{name}".into(), size: 4.0, color: [40, 40, 40], align: 1, bold: false }),
                     ("Rectangle", Kind::Rect { fill: Some([255, 255, 255]), stroke: [0, 0, 0], width: 0.0, radius: 0.0, inside: true }),
@@ -324,6 +409,7 @@ impl MagnetsUi {
                     ("Shadow", Kind::Shadow { color: [0, 0, 0], blur: 1.5, dx: 0.0, dy: 0.6, radius: 0.0 }),
                     ("Image (PNG)…", Kind::Image { path: String::new() }),
                 ];
+                let items: Vec<(&str, Kind)> = items.into_iter().collect();
                 for (label, kind) in items {
                     if ui.button(label).clicked() {
                         ui.close();
@@ -437,8 +523,107 @@ impl MagnetsUi {
                 });
                 widgets::dim_text(ui, "The photo goes here. More photo areas show the same photo.");
             }
+            Kind::Shape { shape, points, fill, stroke, width, dash, rot } => {
+                let (mut sh, mut pt, mut fl, mut st, mut wd, mut da, mut ro) = (shape, points, fill, stroke, width, dash, rot);
+                let mut ch = false;
+                egui::ComboBox::from_label("Shape").selected_text(shapes::SHAPE_NAMES[(sh as usize).min(6)]).show_ui(ui, |ui| {
+                    for (i, n) in shapes::SHAPE_NAMES.iter().enumerate() {
+                        ch |= ui.selectable_value(&mut sh, i as u8, *n).changed();
+                    }
+                });
+                if sh == shapes::STAR || sh == shapes::POLYGON {
+                    ch |= ui.add(egui::DragValue::new(&mut pt).range(3..=16).prefix("Points ")).changed();
+                }
+                ui.horizontal(|ui| {
+                    let mut has = fl.is_some();
+                    if ui.checkbox(&mut has, "Fill").changed() {
+                        fl = if has { Some(fl.unwrap_or([255, 255, 255])) } else { None };
+                        ch = true;
+                    }
+                    if let Some(c) = &mut fl {
+                        ch |= ui.color_edit_button_srgb(c).changed();
+                    }
+                    ui.label("Line");
+                    ch |= ui.color_edit_button_srgb(&mut st).changed();
+                });
+                ui.horizontal(|ui| {
+                    ch |= ui.add(egui::DragValue::new(&mut wd).range(0.0..=10.0).speed(0.05).max_decimals(2).prefix("Line width ").suffix(" mm")).changed();
+                    egui::ComboBox::from_id_salt("dash").selected_text(["Solid", "Dashed", "Dotted"][(da as usize).min(2)]).show_ui(ui, |ui| {
+                        for (i, n) in ["Solid", "Dashed", "Dotted"].iter().enumerate() {
+                            ch |= ui.selectable_value(&mut da, i as u8, *n).changed();
+                        }
+                    });
+                });
+                ch |= ui.add(egui::Slider::new(&mut ro, -180.0..=180.0).text("Turn")).changed();
+                if ch {
+                    self.edit_layer("Shape", |l| l.kind = Kind::Shape { shape: sh, points: pt, fill: fl, stroke: st, width: wd, dash: da, rot: ro });
+                }
+            }
+            Kind::Border { style, color, color2, width, inset, radius, seed } => {
+                let (mut sy, mut c1, mut c2, mut wd, mut ins, mut ra, mut se) = (style, color, color2, width, inset, radius, seed);
+                let mut ch = false;
+                egui::ComboBox::from_label("Style").selected_text(shapes::BORDER_NAMES[(sy as usize).min(5)]).show_ui(ui, |ui| {
+                    for (i, n) in shapes::BORDER_NAMES.iter().enumerate() {
+                        ch |= ui.selectable_value(&mut sy, i as u8, *n).changed();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ch |= ui.color_edit_button_srgb(&mut c1).changed();
+                    if sy == 5 {
+                        ui.label("Glitter");
+                        ch |= ui.color_edit_button_srgb(&mut c2).changed();
+                    }
+                });
+                ch |= ui.add(egui::DragValue::new(&mut wd).range(0.05..=6.0).speed(0.05).max_decimals(2).prefix("Width ").suffix(" mm")).changed();
+                ch |= ui.add(egui::DragValue::new(&mut ins).range(0.0..=30.0).speed(0.1).prefix("Inset ").suffix(" mm")).changed();
+                ch |= ui.add(egui::DragValue::new(&mut ra).range(0.0..=30.0).speed(0.1).prefix("Corner ").suffix(" mm")).changed();
+                if sy == 5 && ui.button("New sparkle pattern").clicked() {
+                    se = se.wrapping_add(1);
+                    ch = true;
+                }
+                if ch {
+                    self.edit_layer("Border", |l| l.kind = Kind::Border { style: sy, color: c1, color2: c2, width: wd, inset: ins, radius: ra, seed: se });
+                }
+            }
+            Kind::Scatter { shape, count, min, max, rot, color, seed } => {
+                let (mut sh, mut co, mut mi, mut ma, mut ro, mut cl, mut se) = (shape, count, min, max, rot, color, seed);
+                let mut ch = false;
+                egui::ComboBox::from_label("Shape").selected_text(shapes::SHAPE_NAMES[(sh as usize).clamp(1, 6)]).show_ui(ui, |ui| {
+                    for (i, n) in shapes::SHAPE_NAMES.iter().enumerate().skip(1) {
+                        ch |= ui.selectable_value(&mut sh, i as u8, *n).changed();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ch |= ui.color_edit_button_srgb(&mut cl).changed();
+                    ch |= ui.add(egui::DragValue::new(&mut co).range(1..=400).prefix("Count ")).changed();
+                });
+                ch |= ui.add(egui::DragValue::new(&mut mi).range(0.3..=40.0).speed(0.05).prefix("Smallest ").suffix(" mm")).changed();
+                ch |= ui.add(egui::DragValue::new(&mut ma).range(0.3..=40.0).speed(0.05).prefix("Largest ").suffix(" mm")).changed();
+                ch |= ui.add(egui::Slider::new(&mut ro, 0.0..=180.0).text("Turn up to")).changed();
+                if ui.button("Shuffle").on_hover_text("Another random arrangement").clicked() {
+                    se = se.wrapping_add(1);
+                    ch = true;
+                }
+                widgets::dim_text(ui, "Never covers the photo area.");
+                if ch {
+                    self.edit_layer("Scatter", |l| l.kind = Kind::Scatter { shape: sh, count: co, min: mi, max: ma, rot: ro, color: cl, seed: se });
+                }
+            }
             Kind::Image { path } => {
                 widgets::dim_text(ui, std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+                if ui.button("Remove white background").on_hover_text("Makes the near-white of this picture see-through").clicked() {
+                    if let Ok(img) = image::open(&path) {
+                        let mut rgba = img.to_rgba8();
+                        shapes::remove_white(&mut rgba, 18);
+                        let tmp = std::env::temp_dir().join(format!("tseva-clip-{}.png", std::process::id()));
+                        if rgba.save(&tmp).is_ok() {
+                            if let Some(s) = self.store_asset(&tmp) {
+                                self.edit_layer("Remove white", |l| l.kind = Kind::Image { path: s });
+                            }
+                            let _ = std::fs::remove_file(&tmp);
+                        }
+                    }
+                }
                 if ui.button("Replace…").clicked() {
                     if let Some(p) = rfd::FileDialog::new().add_filter("PNG", &["png"]).pick_file() {
                         if let Some(s) = self.store_asset(&p) {
@@ -476,6 +661,19 @@ impl MagnetsUi {
                 });
                 if ch {
                     self.edit_layer("Edit text", |l| l.kind = Kind::Text { text: t, size: sz, color: col, align: al, bold: bo });
+                }
+                let mut fx = l.fx;
+                let mut fch = false;
+                ui.horizontal(|ui| {
+                    fch |= ui.add(egui::DragValue::new(&mut fx.outline).range(0.0..=3.0).speed(0.02).max_decimals(2).prefix("Outline ").suffix(" mm")).changed();
+                    fch |= ui.color_edit_button_srgb(&mut fx.outline_color).changed();
+                });
+                ui.horizontal(|ui| {
+                    fch |= ui.add(egui::DragValue::new(&mut fx.spacing).range(-2.0..=10.0).speed(0.02).max_decimals(2).prefix("Letter space ").suffix(" mm")).changed();
+                    fch |= ui.add(egui::DragValue::new(&mut fx.line).range(0.0..=3.0).speed(0.01).max_decimals(2).prefix("Line height x ")).changed();
+                });
+                if fch {
+                    self.edit_layer("Text effects", |l| l.fx = fx);
                 }
             }
             Kind::Rect { fill, stroke, width, radius, inside } => {

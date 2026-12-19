@@ -156,6 +156,27 @@ pub struct Magnet {
     pub hidden: bool,
     /// How good the photo looks (smiles, open eyes, sharp); 0 = unknown.
     pub score: f32,
+    /// The order it belongs to (a client order id); empty = the guest number.
+    pub order: String,
+    /// The event it belongs to when one project holds several; empty = the project's.
+    pub ev_tag: String,
+    /// Where it came from: empty = the photographer, "Guest upload", "Card".
+    pub source: String,
+    /// Normalise the exposure when drawing.
+    pub auto_exp: bool,
+    /// Enlarge a low resolution photo with a sharper filter when drawing.
+    pub upscale: bool,
+    /// The photo is landscape after turning (picks the frame's landscape variant).
+    pub land: bool,
+    /// Copies of it that came out spoiled, and why.
+    pub spoiled: u32,
+    pub spoil_reason: String,
+    /// A spoiled print is waiting to be printed again.
+    pub spoil_pending: bool,
+    /// The copies were set by hand (the face count must not change them).
+    pub qty_manual: bool,
+    /// What the guest chose on the guest screen: 0 nothing, 1 approved, 2 wants a retake.
+    pub guest_choice: u8,
 }
 
 impl Default for Magnet {
@@ -184,6 +205,17 @@ impl Default for Magnet {
             burst: 0,
             hidden: false,
             score: 0.0,
+            order: String::new(),
+            ev_tag: String::new(),
+            source: String::new(),
+            auto_exp: false,
+            upscale: false,
+            land: false,
+            spoiled: 0,
+            spoil_reason: String::new(),
+            spoil_pending: false,
+            qty_manual: false,
+            guest_choice: 0,
         }
     }
 }
@@ -223,6 +255,12 @@ pub enum Kind {
     /// Rectangle, rounded rectangle or border (no fill, a width).
     Rect { fill: Option<[u8; 3]>, stroke: [u8; 3], width: f32, radius: f32, inside: bool },
     Shadow { color: [u8; 3], blur: f32, dx: f32, dy: f32, radius: f32 },
+    /// A drawn shape: see `shapes::SHAPE_NAMES`. `dash` 0 solid, 1 dashed, 2 dotted.
+    Shape { shape: u8, points: u8, fill: Option<[u8; 3]>, stroke: [u8; 3], width: f32, dash: u8, rot: f32 },
+    /// A border along the layer's edge: see `shapes::BORDER_NAMES`.
+    Border { style: u8, color: [u8; 3], color2: [u8; 3], width: f32, inset: f32, radius: f32, seed: u32 },
+    /// Shapes sprinkled over the layer's box, never over the photo area.
+    Scatter { shape: u8, count: u16, min: f32, max: f32, rot: f32, color: [u8; 3], seed: u32 },
 }
 
 impl Kind {
@@ -233,6 +271,9 @@ impl Kind {
             Kind::Text { .. } => "Text",
             Kind::Rect { .. } => "Rectangle",
             Kind::Shadow { .. } => "Shadow",
+            Kind::Shape { .. } => "Shape",
+            Kind::Border { .. } => "Border",
+            Kind::Scatter { .. } => "Scatter",
         }
     }
 }
@@ -249,11 +290,32 @@ pub struct Layer {
     pub locked: bool,
     pub visible: bool,
     pub opacity: f32,
+    /// Text effects.
+    #[serde(default)]
+    pub fx: Fx,
+}
+
+/// Text effects of a layer (mm).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(default)]
+pub struct Fx {
+    pub outline: f32,
+    pub outline_color: [u8; 3],
+    /// Extra space between letters.
+    pub spacing: f32,
+    /// Line height as a multiple of the font's own (0 = normal).
+    pub line: f32,
+}
+
+impl Default for Fx {
+    fn default() -> Self {
+        Self { outline: 0.0, outline_color: [255, 255, 255], spacing: 0.0, line: 0.0 }
+    }
 }
 
 impl Layer {
     pub fn new(name: &str, kind: Kind, x: f32, y: f32, w: f32, h: f32) -> Self {
-        Self { name: name.into(), kind, x, y, w, h, locked: false, visible: true, opacity: 1.0 }
+        Self { name: name.into(), kind, x, y, w, h, locked: false, visible: true, opacity: 1.0, fx: Fx::default() }
     }
 }
 
@@ -265,6 +327,9 @@ pub struct Frame {
     pub layers: Vec<Layer>,
     /// Size (mm) the frame was drawn for; other sizes scale it.
     pub design: (f32, f32),
+    /// The frame to use instead when the photo is landscape.
+    #[serde(default)]
+    pub landscape_variant: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -318,6 +383,7 @@ impl FrameLib {
             name: "White border".into(),
             category: "Simple".into(),
             design,
+            landscape_variant: None,
             layers: vec![
                 Layer::new("Background", Kind::Rect { fill: Some([255, 255, 255]), stroke: [255, 255, 255], width: 0.0, radius: 0.0, inside: true }, -5.0, -5.0, 60.0, 80.0),
                 photo(3.0, 3.0, 44.0, 64.0, 0.0),
@@ -328,6 +394,7 @@ impl FrameLib {
             name: "Polaroid".into(),
             category: "Simple".into(),
             design,
+            landscape_variant: None,
             layers: vec![
                 Layer::new("Background", Kind::Rect { fill: Some([250, 250, 247]), stroke: [250, 250, 247], width: 0.0, radius: 0.0, inside: true }, -5.0, -5.0, 60.0, 80.0),
                 Layer::new("Shadow", Kind::Shadow { color: [0, 0, 0], blur: 1.5, dx: 0.0, dy: 0.5, radius: 0.0 }, 3.0, 3.0, 44.0, 50.0),
@@ -341,6 +408,7 @@ impl FrameLib {
             name: "Rounded dark".into(),
             category: "Modern".into(),
             design,
+            landscape_variant: None,
             layers: vec![
                 Layer::new("Background", Kind::Rect { fill: Some([28, 28, 30]), stroke: [28, 28, 30], width: 0.0, radius: 0.0, inside: true }, -5.0, -5.0, 60.0, 80.0),
                 photo(4.0, 4.0, 42.0, 54.0, 3.0),
@@ -353,6 +421,7 @@ impl FrameLib {
             name: "Thin line".into(),
             category: "Modern".into(),
             design,
+            landscape_variant: None,
             layers: vec![photo(0.0, 0.0, 50.0, 70.0, 0.0), Layer::new("Border", Kind::Rect { fill: None, stroke: [255, 255, 255], width: 0.8, radius: 0.0, inside: true }, 2.5, 2.5, 45.0, 65.0)],
         });
         lib
@@ -460,6 +529,9 @@ pub struct PrintLog {
     pub magnets: u32,
     pub sheets: u32,
     pub reprint: bool,
+    /// Magnets that came out, spares and house cards included.
+    pub slots: u32,
+    pub printer: String,
 }
 
 /// Everything about a live event that has to survive a crash.
@@ -486,11 +558,50 @@ pub struct EventCfg {
     pub second: bool,
     pub monitor: u32,
     pub made: u32,
+    /// A guest's copies go on one sheet when they fit.
+    pub keep_orders: bool,
+    /// Empty slots of a partial sheet: 0 leave, 1 house card, 2 spares, 3 ask.
+    pub fill_mode: u8,
+    /// The house card: 0 a logo picture, 1 a QR code.
+    pub house_kind: u8,
+    pub house_logo: String,
+    pub house_text: String,
+    /// More folders to watch (a network share another laptop drops into).
+    pub watch: Vec<String>,
+    /// Copies = number of faces found, at most `face_max`.
+    pub face_copies: bool,
+    pub face_max: u32,
+    /// Enlarge photos that have too few pixels.
+    pub auto_upscale: bool,
+    /// The guest screen asks the guest to approve the photo.
+    pub kiosk_approve: bool,
+    pub printers: Vec<PrinterRole>,
+    /// 0 one printer, 1 by size, 2 take turns, 3 least busy.
+    pub policy: u8,
+    pub cost_paper: f32,
+    pub cost_blank: f32,
+    pub cost_ink: f32,
+    /// Dark booth mode: dark theme, everything but the live picture dimmed.
+    pub booth: bool,
+    /// Text on the gallery pictures.
+    pub wm_text: String,
+}
+
+/// A printer that takes part in the event, and what it is for.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct PrinterRole {
+    pub name: String,
+    /// Magnet size (mm) this printer is for; 0 = any size.
+    pub w: f32,
+    pub h: f32,
+    /// The paper loaded in it; failover only goes to a printer with the same paper.
+    pub paper: String,
 }
 
 impl Default for EventCfg {
     fn default() -> Self {
-        Self { on: false, folder: String::new(), look: String::new(), look_text: String::new(), paper_loaded: 0, paper_used: 0, next_num: 1, low_power: false, big: false, price: 0.0, show_price: false, cutter: String::new(), started: 0, log: Vec::new(), reprints: 0, second: false, monitor: 1, made: 0 }
+        Self { on: false, folder: String::new(), look: String::new(), look_text: String::new(), paper_loaded: 0, paper_used: 0, next_num: 1, low_power: false, big: false, price: 0.0, show_price: false, cutter: String::new(), started: 0, log: Vec::new(), reprints: 0, second: false, monitor: 1, made: 0, keep_orders: true, fill_mode: 3, house_kind: 1, house_logo: String::new(), house_text: String::new(), watch: Vec::new(), face_copies: false, face_max: 4, auto_upscale: true, kiosk_approve: false, printers: Vec::new(), policy: 0, cost_paper: 0.0, cost_blank: 0.0, cost_ink: 0.0, booth: false, wm_text: String::new() }
     }
 }
 
@@ -723,6 +834,10 @@ pub struct Prefs {
     pub thumb: f32,
     pub cutters: Vec<Cutter>,
     pub last_event: Option<EventSetup>,
+    /// The operator PIN as "salt$hash" (never the PIN itself).
+    pub pin: String,
+    /// Remapped event keys: action id -> key name.
+    pub keys: HashMap<String, String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -757,6 +872,13 @@ impl Prefs {
     pub fn save(&self, data: &Path) {
         write_json(&dir(data).join("prefs.json"), self);
     }
+}
+
+/// "2026-12-19 14:05" for a time since 1970.
+pub fn stamp(t: u64) -> String {
+    let secs = local_secs(t);
+    let (y, m, d) = civil(secs.div_euclid(86400));
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}", secs.rem_euclid(86400) / 3600, secs.rem_euclid(3600) / 60)
 }
 
 pub fn now_stamp() -> String {

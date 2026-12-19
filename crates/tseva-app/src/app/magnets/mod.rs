@@ -14,18 +14,30 @@ use super::{TsevaApp, View};
 use crate::theme;
 use crate::widgets;
 
+mod bidi;
 mod crop;
 pub mod color;
 pub mod engine;
 mod event;
 mod event_extra;
+mod event_ui;
 mod frame;
 mod grid;
+mod ingest;
+mod kiosk;
 mod layout_ui;
+mod operator;
+mod orders;
+mod printq;
 pub mod lut;
 pub mod project;
 pub mod qc;
+mod qr;
+mod shapes;
+mod templates;
 pub mod render;
+mod reports;
+mod upload;
 
 use engine::{Analysis, Engine, Out, Prio, Task};
 use project::{Frame, FrameLib, Magnet, PhotoKey, Prefs, Project, Settings, Status};
@@ -431,6 +443,7 @@ impl MagnetsUi {
                     if self.project.get(uid).is_some_and(|m| m.photo_key() == photo) {
                         self.analyses.insert(uid, (photo, a));
                         self.touch(uid);
+                        self.refresh_land(uid);
                     }
                 }
                 Out::Loaded { photo, img } => {
@@ -790,6 +803,15 @@ impl MagnetsUi {
 
     fn top_bar(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, selected_photos: usize) {
         let _ = ctx;
+        // Locked: only the event loop is left, nothing that changes or deletes.
+        if self.event.locked && self.project.ev.on {
+            self.tab = Tab::Event;
+            ui.horizontal(|ui| {
+                ui.set_min_height(30.0);
+                widgets::dim_text(ui, "Locked. Press Unlock and enter the PIN to change anything.");
+            });
+            return;
+        }
         ui.horizontal(|ui| {
             ui.set_min_height(30.0);
             self.project_menu(ui);
@@ -1011,7 +1033,7 @@ impl MagnetsUi {
         }
         self.switch_project(p);
         self.tab = match mode {
-            "magnets-frame" => Tab::Frames,
+            "magnets-frame" | "magnets-frame-template" | "magnets-frame-import" => Tab::Frames,
             "magnets-crop" => Tab::Crop,
             "magnets-layout" | "magnets-layout-tile" | "magnets-layout-puzzle" | "magnets-layout-shape" => Tab::Print,
             m if m.starts_with("magnets-event") => Tab::Event,
@@ -1043,6 +1065,27 @@ impl MagnetsUi {
             self.project.layout.reg_ticks = true;
             self.project.layout.cut_lines = true;
         }
+        if mode == "magnets-frame-template" || mode == "magnets-frame-import" {
+            self.project.settings.w = 105.0;
+            self.project.settings.h = 74.0;
+            self.project.date = "27.10.26".into();
+            let t = templates::all().into_iter().find(|f| f.name == "Bar Mitzvah (landscape)");
+            let mut id = t.map(|f| self.lib.add(f));
+            if mode == "magnets-frame-import" {
+                let up = std::path::Path::new(r"C:\Users\User\.claude\uploads\fa31fbff-1821-4c93-ac6b-94a248215068\c1cbb72a-image.png");
+                if up.exists() {
+                    self.import_frame_path(up);
+                    id = self.frame.id;
+                }
+            }
+            if let Some(id) = id {
+                self.frame.open(id);
+                for m in self.project.magnets.iter_mut() {
+                    m.frame = Some(id);
+                    m.caption = "נועם".into();
+                }
+            }
+        }
         self.sel = self.project.magnets.iter().take(2).map(|m| m.uid).collect();
         self.cur = self.project.magnets.get(1).map(|m| m.uid);
         if event {
@@ -1066,7 +1109,8 @@ impl MagnetsUi {
         e.big = mode == "magnets-event-big";
         e.folder = "D:/Event/incoming".into();
         for h in 0..4u64 {
-            e.log.push(project::PrintLog { t: now - (3 - h) * 3600 + 120, magnets: 8 + (h as u32 * 5) % 9, sheets: 2 + (h as u32 % 3), reprint: false });
+            let magnets = 8 + (h as u32 * 5) % 9;
+            e.log.push(project::PrintLog { t: now - (3 - h) * 3600 + 120, magnets, sheets: 2 + (h as u32 % 3), reprint: false, slots: magnets + 2, printer: "EPSON L8050 Series".into() });
         }
         e.reprints = 2;
         for (i, m) in self.project.magnets.iter_mut().enumerate() {
@@ -1085,8 +1129,42 @@ impl MagnetsUi {
                 _ => {}
             }
         }
+        e.cost_paper = 1.0;
+        e.cost_blank = 0.4;
+        e.cost_ink = 0.5;
+        e.watch = vec!["\\\\LAPTOP2\\drop".into()];
+        e.printers = vec![
+            project::PrinterRole { name: "EPSON L8050 Series".into(), w: 74.0, h: 105.0, paper: "A4".into() },
+            project::PrinterRole { name: "EPSON L805".into(), w: 50.0, h: 50.0, paper: "A4".into() },
+        ];
+        e.policy = 1;
+        e.house_text = "https://example.com/magnets".into();
+        e.kiosk_approve = mode == "magnets-event-kiosk";
+        for (i, m) in self.project.magnets.iter_mut().enumerate().take(6) {
+            m.caption = ["Dana", "Noam", "דנה כהן", "Tom", "Anna", "Ben"][i].into();
+            m.printed_n = if i == 1 { 2 } else { 1 };
+            if i == 2 {
+                m.spoiled = 1;
+                m.spoil_reason = "Cut error".into();
+                m.spoil_pending = true;
+            }
+            if i == 4 {
+                m.source = "Guest upload".into();
+            }
+        }
         if mode == "magnets-event-report" {
             self.event.screen = event::Screen::Report;
+        } else if mode == "magnets-event-sources" {
+            self.event.screen = event::Screen::Sources;
+            self.event.demo_sources = true;
+            self.event.qr = qr::modules("http://192.168.1.20:8787/3f9a8c71d2e0b45a6c13/").unwrap_or_default();
+        } else if mode == "magnets-event-kiosk" {
+            self.event.screen = event::Screen::Kiosk;
+            self.event.qr = qr::modules("http://192.168.1.20:8787/3f9a8c71d2e0b45a6c13/").unwrap_or_default();
+        } else if mode == "magnets-event-costs" {
+            self.event.screen = event::Screen::Costs;
+        } else if mode == "magnets-event-history" {
+            self.event.screen = event::Screen::History;
         } else if mode == "magnets-event-setup" {
             self.event.screen = event::Screen::Setup;
             self.event.prefilled = true;
@@ -1099,6 +1177,7 @@ impl MagnetsUi {
     fn demo_ready(&self, frames: u32) -> bool {
         let wanted: Vec<u64> = match self.tab {
             Tab::Crop => vec![],
+            Tab::Event if self.event.screen == event::Screen::Kiosk => self.kiosk_current().into_iter().collect(),
             Tab::Event if self.event.screen != event::Screen::Live => vec![],
             Tab::Event => self.cur.into_iter().collect(),
             _ => self.project.magnets.iter().take(8).map(|m| m.uid).collect(),

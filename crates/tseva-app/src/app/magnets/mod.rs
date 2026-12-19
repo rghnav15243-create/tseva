@@ -988,7 +988,10 @@ impl MagnetsUi {
         let mut p = Project { name: "Demo".into(), event: "Anna and Tom".into(), ..Default::default() };
         p.default_frame = self.lib.frames.get(1).map(|f| f.id);
         // The same few photos again and again, as a real event would have many.
-        let n = files.len().max(1);
+        if files.is_empty() {
+            return;
+        }
+        let n = files.len();
         let event = mode.starts_with("magnets-event");
         let total = if event { 12 } else { 14 };
         for i in 0..total {

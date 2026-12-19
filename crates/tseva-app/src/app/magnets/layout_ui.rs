@@ -310,7 +310,12 @@ impl MagnetsUi {
         if let Some(rx) = &self.layout.printers_rx {
             if let Ok(p) = rx.try_recv() {
                 if self.prefs.printer.is_empty() || !p.iter().any(|x| x.name == self.prefs.printer) {
-                    self.prefs.printer = p.iter().find(|x| x.is_default).or(p.first()).map(|x| x.name.clone()).unwrap_or_default();
+                    // A photo printer (Epson L-series / EcoTank, Canon SELPHY, DNP...) before the Windows default.
+                    let photo = |n: &str| {
+                        let n = n.to_ascii_lowercase();
+                        ["l8050", "l8180", "l18050", "ecotank", "epson", "selphy", "dnp", "mitsubishi"].iter().any(|k| n.contains(k))
+                    };
+                    self.prefs.printer = p.iter().find(|x| photo(&x.name)).or(p.iter().find(|x| x.is_default)).or(p.first()).map(|x| x.name.clone()).unwrap_or_default();
                 }
                 self.layout.printers = Some(p);
                 self.layout.printers_rx = None;
@@ -797,6 +802,15 @@ impl MagnetsUi {
         // Saved layout presets.
         ui.horizontal(|ui| {
             ui.menu_button("Presets ▾", |ui| {
+                if ui.button("8 per A4 (7.4 × 10.5 cm, borderless)").on_hover_text("Edge-to-edge 2 × 4 on A4. Turn on borderless printing in the printer's settings.").clicked() {
+                    self.project.layout = super::project::LayoutCfg::eight_per_a4();
+                    let s = &mut self.project.settings;
+                    (s.w, s.h, s.bleed) = (74.0, 105.0, 0.0);
+                    self.touch_all();
+                    self.changed("Apply 8 per A4");
+                    ui.close();
+                }
+                ui.separator();
                 for (n, cfg) in self.prefs.print_presets.clone() {
                     if ui.button(&n).clicked() {
                         self.project.layout = cfg;
@@ -924,6 +938,9 @@ impl MagnetsUi {
                 self.layout.test = Some(TestState { mx: 100.0 * cal[2], my: 100.0 * cal[3], ox: cal[0], oy: cal[1] });
             }
         });
+        if self.project.layout.margins.iter().all(|m| *m < 0.5) {
+            ui.add(egui::Label::new(RichText::new("Edge to edge: turn on Borderless in the printer's own settings (Windows Settings > Printers > Printing preferences). On Epson, set the borderless Expansion to Min, then print the test sheet to check the size.").color(theme::text_dim()).size(11.0)).wrap());
+        }
         let busy = self.layout.job.is_some();
         if ui.add_enabled(!busy && !self.layout.layout.sheets.is_empty(), egui::Button::new(RichText::new("Print").color(Color32::WHITE)).fill(theme::ACCENT)).on_hover_text("P").clicked() {
             self.ask(Confirm::Print);

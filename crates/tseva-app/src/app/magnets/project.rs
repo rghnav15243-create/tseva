@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-pub const PRESETS: [(&str, f32, f32); 5] = [("5 × 5 cm", 50.0, 50.0), ("5 × 7 cm", 50.0, 70.0), ("6.5 × 9 cm", 65.0, 90.0), ("7 × 7 cm", 70.0, 70.0), ("8 × 8 cm", 80.0, 80.0)];
+pub const PRESETS: [(&str, f32, f32); 6] = [("7.4 × 10.5 cm (8 per A4)", 74.0, 105.0), ("5 × 5 cm", 50.0, 50.0), ("5 × 7 cm", 50.0, 70.0), ("6.5 × 9 cm", 65.0, 90.0), ("7 × 7 cm", 70.0, 70.0), ("8 × 8 cm", 80.0, 80.0)];
 
 /// Magnet size and print quality; the project's default, or one magnet's own.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -27,7 +27,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { w: 50.0, h: 70.0, landscape: false, aspect_lock: false, dpi: 300.0, bleed: 2.0, safe: 3.0, radius: 0.0, bg: [255, 255, 255] }
+        Self { w: 74.0, h: 105.0, landscape: false, aspect_lock: false, dpi: 300.0, bleed: 0.0, safe: 3.0, radius: 0.0, bg: [255, 255, 255] }
     }
 }
 
@@ -363,9 +363,16 @@ pub struct LayoutCfg {
     pub numbering: bool,
 }
 
+impl LayoutCfg {
+    /// 7.4 x 10.5 cm magnets, 8 per A4, edge to edge (borderless printing, e.g. Epson L8050).
+    pub fn eight_per_a4() -> Self {
+        Self { paper: "A4".into(), landscape: false, margins: [0.0; 4], spacing: 0.0, allow_rotate: true, grid: (0, 0), center: true, crop_marks: false, cut_lines: true, numbering: false }
+    }
+}
+
 impl Default for LayoutCfg {
     fn default() -> Self {
-        Self { paper: "A4".into(), landscape: false, margins: [8.0; 4], spacing: 1.0, allow_rotate: true, grid: (0, 0), center: true, crop_marks: false, cut_lines: false, numbering: false }
+        Self::eight_per_a4()
     }
 }
 
@@ -697,8 +704,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn magnets_eight_per_a4() {
+        let c = LayoutCfg::eight_per_a4();
+        let mut paper = tseva_print::Paper::presets().into_iter().find(|p| p.name == c.paper).unwrap();
+        paper.margins = c.margins;
+        let o = tseva_print::LayoutOptions { paper, spacing: c.spacing, bleed: Settings::default().bleed, allow_rotate: c.allow_rotate, grid: None, center: c.center, crop_marks: false, cut_lines: true, numbering: false };
+        let (w, h) = Settings::default().size();
+        assert_eq!(tseva_print::fit_count(tseva_print::SizeMm { w, h }, &o).0, 8);
+        let l = tseva_print::auto_layout(&[tseva_print::Item { id: 1, size: tseva_print::SizeMm { w, h }, quantity: 16 }], &o);
+        assert_eq!(l.sheets.len(), 2);
+        assert!(tseva_print::validate(&l, &o).is_empty());
+    }
+
+    #[test]
     fn size_and_pixels() {
-        let s = Settings::default();
+        let s = Settings { w: 50.0, h: 70.0, ..Settings::default() };
         assert_eq!(s.size(), (50.0, 70.0));
         assert_eq!(s.px(), (591, 827));
         let l = Settings { landscape: true, ..s };

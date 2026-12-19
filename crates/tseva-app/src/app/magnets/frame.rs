@@ -37,6 +37,7 @@ pub struct FrameState {
     el_mine: Option<Vec<std::path::PathBuf>>,
     el_cat: usize,
     el_open: bool,
+    pub(super) font_open: bool,
     el_remove_white: bool,
     /// An imported frame picture waiting for Accept.
     pending: Option<Pending>,
@@ -51,6 +52,13 @@ struct Pending {
 }
 
 impl FrameState {
+    /// Screenshot hook: the name line selected, the element library and the font list open.
+    pub(super) fn demo_editor(&mut self, f: Option<&Frame>) {
+        self.layer = f.and_then(|f| f.layers.iter().position(|l| l.name == "Name line"));
+        self.el_open = true;
+        self.font_open = true;
+    }
+
     pub fn open(&mut self, id: u64) {
         self.id = Some(id);
         self.layer = None;
@@ -119,15 +127,19 @@ fn fx_controls(ui: &mut egui::Ui, fx: &mut super::project::Fx, text: bool) -> bo
     let mut ch = false;
     ui.horizontal(|ui| {
         ch |= ui.add(egui::DragValue::new(&mut fx.shadow).range(0.0..=6.0).speed(0.02).max_decimals(2).prefix("Shadow ").suffix(" mm")).changed();
-        ch |= ui.add(egui::DragValue::new(&mut fx.shadow_blur).range(0.0..=6.0).speed(0.02).max_decimals(2).prefix("Blur ")).changed();
         ch |= ui.color_edit_button_srgb(&mut fx.shadow_color).changed();
+    });
+    ui.horizontal(|ui| {
+        ch |= ui.add(egui::DragValue::new(&mut fx.shadow_blur).range(0.0..=6.0).speed(0.02).max_decimals(2).prefix("Shadow blur ").suffix(" mm")).changed();
     });
     ui.horizontal(|ui| {
         ch |= ui.add(egui::DragValue::new(&mut fx.glow).range(0.0..=8.0).speed(0.02).max_decimals(2).prefix("Glow ").suffix(" mm")).changed();
         ch |= ui.color_edit_button_srgb(&mut fx.glow_color).changed();
     });
     if text {
-        ch |= ui.add(egui::Slider::new(&mut fx.arc, -300.0..=300.0).text("Arc")).on_hover_text("Bends one line of text along a circle").changed();
+        ui.horizontal(|ui| {
+            ch |= ui.add(egui::DragValue::new(&mut fx.arc).range(-300.0..=300.0).speed(1.0).prefix("Arc ").suffix("°")).on_hover_text("Bends one line of text along a circle; minus curves it down").changed();
+        });
     }
     ch
 }
@@ -877,6 +889,8 @@ impl MagnetsUi {
 
     fn layer_props(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
+        // The panel is narrow: shorter sliders keep every row inside it.
+        ui.spacing_mut().slider_width = 110.0;
         let Some(f) = self.cur_frame().cloned() else { return };
         ui.label(RichText::new(&f.name).size(15.0).strong().color(theme::text()));
         widgets::dim_text(ui, format!("Drawn for {:.0} × {:.0} mm; other sizes scale it", f.design.0, f.design.1));
@@ -1091,31 +1105,38 @@ impl MagnetsUi {
                 // Font picker: Hebrew-capable fonts first.
                 super::fonts::warm();
                 let cur = if l.font.is_empty() { "Default".to_string() } else { l.font.clone() };
-                egui::ComboBox::from_label("Font").selected_text(cur).width(190.0).show_ui(ui, |ui| {
-                    if ui.selectable_label(l.font.is_empty(), "Default").clicked() {
-                        self.edit_layer("Font", |l| l.font.clear());
-                    }
-                    match super::fonts::list() {
-                        None => {
-                            ui.label("Looking for fonts…");
-                            ui.ctx().request_repaint();
-                        }
-                        Some(list) => {
-                            let mut shown_other = false;
-                            for i in list {
-                                if !i.hebrew && !shown_other {
-                                    shown_other = true;
-                                    ui.separator();
-                                    widgets::dim_text(ui, "No Hebrew letters");
+                if ui.button(format!("Font: {cur} {}", if self.frame.font_open { "▾" } else { "▸" })).clicked() {
+                    self.frame.font_open = !self.frame.font_open;
+                }
+                if self.frame.font_open {
+                    egui::Frame::new().fill(theme::bg()).corner_radius(6.0).inner_margin(6.0).show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(190.0).auto_shrink([false, true]).show(ui, |ui| {
+                            if ui.selectable_label(l.font.is_empty(), "Default").clicked() {
+                                self.edit_layer("Font", |l| l.font.clear());
+                            }
+                            match super::fonts::list() {
+                                None => {
+                                    ui.label("Looking for fonts…");
+                                    ui.ctx().request_repaint();
                                 }
-                                if ui.selectable_label(l.font == i.name, &i.name).clicked() {
-                                    let n = i.name.clone();
-                                    self.edit_layer("Font", |l| l.font = n);
+                                Some(list) => {
+                                    let mut shown_other = false;
+                                    for i in list {
+                                        if !i.hebrew && !shown_other {
+                                            shown_other = true;
+                                            ui.separator();
+                                            widgets::dim_text(ui, "No Hebrew letters");
+                                        }
+                                        if ui.selectable_label(l.font == i.name, &i.name).clicked() {
+                                            let n = i.name.clone();
+                                            self.edit_layer("Font", |l| l.font = n);
+                                        }
+                                    }
                                 }
                             }
-                        }
-                    }
-                });
+                        });
+                    });
+                }
                 let mut fx = l.fx;
                 let mut fch = false;
                 ui.horizontal(|ui| {
@@ -1123,7 +1144,9 @@ impl MagnetsUi {
                     fch |= ui.color_edit_button_srgb(&mut fx.outline_color).changed();
                 });
                 ui.horizontal(|ui| {
-                    fch |= ui.add(egui::DragValue::new(&mut fx.spacing).range(-2.0..=10.0).speed(0.02).max_decimals(2).prefix("Letter space ").suffix(" mm")).changed();
+                    fch |= ui.add(egui::DragValue::new(&mut fx.spacing).range(-2.0..=10.0).speed(0.02).max_decimals(2).prefix("Spacing ").suffix(" mm")).changed();
+                });
+                ui.horizontal(|ui| {
                     fch |= ui.add(egui::DragValue::new(&mut fx.line).range(0.0..=3.0).speed(0.01).max_decimals(2).prefix("Line height x ")).changed();
                 });
                 fch |= fx_controls(ui, &mut fx, true);

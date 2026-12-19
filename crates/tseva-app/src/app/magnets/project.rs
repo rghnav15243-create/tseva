@@ -69,13 +69,15 @@ pub struct Crop {
     pub flip: bool,
     /// Whole photo inside the area (bars show the background) instead of filling it.
     pub fit: bool,
+    /// Whole photo stretched to the area (distorts it); wins over `fit`'s bars.
+    pub stretch: bool,
     /// Still the automatic choice (face-centred): it is redone when the faces are known.
     pub auto: bool,
 }
 
 impl Default for Crop {
     fn default() -> Self {
-        Self { cx: 0.5, cy: 0.5, zoom: 1.0, rot: 0, flip: false, fit: false, auto: true }
+        Self { cx: 0.5, cy: 0.5, zoom: 1.0, rot: 0, flip: false, fit: false, stretch: false, auto: true }
     }
 }
 
@@ -361,12 +363,41 @@ pub struct LayoutCfg {
     pub crop_marks: bool,
     pub cut_lines: bool,
     pub numbering: bool,
+    /// How the cells are decided on the Print screen.
+    pub mode: PageMode,
+    /// The Margins box is ticked (even when all margins are 0).
+    pub margins_on: bool,
+    /// Print the file name / guest number under each cell (where there is room).
+    pub filename: bool,
+}
+
+/// What decides the size of a cell on the sheet.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PageMode {
+    /// Cells are the magnet size, packed automatically.
+    #[default]
+    CellSize,
+    /// Rows x columns; the magnet size follows the cell.
+    Tile,
+    /// One magnet fills the page.
+    One,
+}
+
+/// Usable paper area (mm) after the margins, as (w, h).
+pub fn usable_mm(paper_w: f32, paper_h: f32, margins: [f32; 4]) -> (f32, f32) {
+    ((paper_w - margins[1] - margins[3]).max(1.0), (paper_h - margins[0] - margins[2]).max(1.0))
+}
+
+/// Size of one cell when the usable area is cut into rows x cols with `spacing` between them.
+pub fn tile_cell(usable: (f32, f32), rows: u32, cols: u32, spacing: f32) -> (f32, f32) {
+    let (r, c) = (rows.max(1) as f32, cols.max(1) as f32);
+    (((usable.0 - spacing * (c - 1.0)) / c).max(1.0), ((usable.1 - spacing * (r - 1.0)) / r).max(1.0))
 }
 
 impl LayoutCfg {
     /// 7.4 x 10.5 cm magnets, 8 per A4, edge to edge (borderless printing, e.g. Epson L8050).
     pub fn eight_per_a4() -> Self {
-        Self { paper: "A4".into(), landscape: false, margins: [0.0; 4], spacing: 0.0, allow_rotate: true, grid: (0, 0), center: true, crop_marks: false, cut_lines: true, numbering: false }
+        Self { paper: "A4".into(), landscape: false, margins: [0.0; 4], spacing: 0.0, allow_rotate: true, grid: (0, 0), center: true, crop_marks: false, cut_lines: true, numbering: false, mode: PageMode::CellSize, margins_on: false, filename: false }
     }
 }
 
@@ -714,6 +745,24 @@ mod tests {
         let l = tseva_print::auto_layout(&[tseva_print::Item { id: 1, size: tseva_print::SizeMm { w, h }, quantity: 16 }], &o);
         assert_eq!(l.sheets.len(), 2);
         assert!(tseva_print::validate(&l, &o).is_empty());
+    }
+
+    #[test]
+    fn tile_cell_math() {
+        let (w, h) = tile_cell(usable_mm(210.0, 297.0, [0.0; 4]), 4, 2, 0.0);
+        assert!((w - 105.0).abs() < 1e-4 && (h - 74.25).abs() < 1e-4, "{w} x {h}");
+        let (w, h) = tile_cell(usable_mm(210.0, 297.0, [5.0; 4]), 4, 2, 2.0);
+        assert!((w - 99.0).abs() < 1e-4 && (h - 70.25).abs() < 1e-4, "{w} x {h}");
+        assert_eq!(tile_cell((200.0, 100.0), 1, 1, 5.0), (200.0, 100.0));
+    }
+
+    #[test]
+    fn old_project_json_loads() {
+        let c: Crop = serde_json::from_str(r#"{"cx":0.4,"cy":0.5,"zoom":1.2,"rot":1,"flip":false,"fit":true,"auto":false}"#).unwrap();
+        assert!(c.fit && !c.stretch);
+        let l: LayoutCfg = serde_json::from_str(r#"{"paper":"A4","landscape":false,"margins":[1,1,1,1],"spacing":2.0}"#).unwrap();
+        assert_eq!(l.mode, PageMode::CellSize);
+        assert!(!l.filename && !l.margins_on && l.margins == [1.0; 4]);
     }
 
     #[test]

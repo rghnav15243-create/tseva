@@ -264,3 +264,14 @@ fn enumerating_printers_does_not_crash() {
     let p = printers();
     assert!(p.iter().filter(|p| p.is_default).count() <= 1);
 }
+
+#[test]
+fn printable_area_does_not_crash() {
+    for p in printers().iter().take(4) {
+        let m = printable_area(&p.name, &a4());
+        if let Some(m) = m {
+            assert!(m.iter().all(|v| v.is_finite() && *v >= 0.0 && *v < 100.0), "{m:?}");
+        }
+    }
+    assert!(printable_area("", &a4()).is_none());
+}

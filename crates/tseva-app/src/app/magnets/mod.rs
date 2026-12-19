@@ -1011,10 +1011,17 @@ impl MagnetsUi {
         self.tab = match mode {
             "magnets-frame" => Tab::Frames,
             "magnets-crop" => Tab::Crop,
-            "magnets-layout" => Tab::Print,
+            "magnets-layout" | "magnets-layout-tile" => Tab::Print,
             m if m.starts_with("magnets-event") => Tab::Event,
             _ => Tab::Grid,
         };
+        if mode == "magnets-layout-tile" {
+            self.project.layout.margins_on = false;
+            self.project.layout.margins = [0.0; 4];
+            self.project.layout.mode = project::PageMode::Tile;
+            self.project.layout.grid = (4, 2);
+            self.layout.sel_item = self.project.magnets.get(1).map(|m| m.uid);
+        }
         self.sel = self.project.magnets.iter().take(2).map(|m| m.uid).collect();
         self.cur = self.project.magnets.get(1).map(|m| m.uid);
         if event {

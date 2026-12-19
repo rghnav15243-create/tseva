@@ -112,7 +112,7 @@ pub fn turned_dims(w: u32, h: u32, crop: &Crop) -> (u32, u32) {
 
 /// The visible window of a photo in a placeholder: centre and size, 0..1 of the photo.
 pub fn window(iw: f32, ih: f32, pw: f32, ph: f32, crop: &Crop) -> (f32, f32, f32, f32) {
-    if crop.fit {
+    if crop.fit || crop.stretch {
         return (0.5, 0.5, 1.0, 1.0);
     }
     let (ia, pa) = (iw / ih.max(1.0), pw / ph.max(1.0));
@@ -421,7 +421,7 @@ fn draw_image(img: &mut RgbaImage, m: Map, l: &Layer, path: &str) {
 fn draw_photo(img: &mut RgbaImage, photo: &RgbImage, area: (f32, f32, f32, f32), radius: f32, crop: &Crop, opacity: f32, filter: FilterType) {
     let (iw, ih) = (photo.width() as f32, photo.height() as f32);
     let (ax, ay, aw, ah) = area;
-    let (dest, src) = if crop.fit {
+    let (dest, src) = if crop.fit && !crop.stretch {
         (fit_rect(iw, ih, area), (0u32, 0u32, photo.width(), photo.height()))
     } else {
         let (cx, cy, vw, vh) = window(iw, ih, aw, ah, crop);

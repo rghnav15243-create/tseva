@@ -192,6 +192,24 @@ pub(crate) fn render_sheet(layout: &Layout, sheet: usize, opts: &LayoutOptions, 
             }
         }
     }
+    // Captions under the magnets, only where at least 3 mm are free below the box.
+    for (i, p) in sh.placements.iter().enumerate() {
+        let bx = boxes[i];
+        let mut free = size.h as f64 - bx[3];
+        for (k, o) in boxes.iter().enumerate() {
+            if k != i && o[0] < bx[2] && o[2] > bx[0] && o[1] >= bx[3] - 1e-6 {
+                free = free.min(o[1] - bx[3]);
+            }
+        }
+        if free < 3.0 - 1e-6 {
+            continue;
+        }
+        let Some(label) = art.label(p.item) else { continue };
+        let th = (free - 1.2).clamp(1.2, 2.2);
+        let label: String = label.chars().take(60).collect();
+        let wmm = Canvas::text_width_mm(&label, th).min(bx[2] - bx[0]);
+        cv.text(bx[0] + ((bx[2] - bx[0]) - wmm).max(0.0) / 2.0, bx[3] + 0.6, th, &label, [60, 60, 60]);
+    }
     if opts.numbering {
         let m = opts.paper.margins;
         let mb = m[2] as f64;

@@ -142,6 +142,12 @@ pub fn validate(layout: &Layout, opts: &LayoutOptions) -> Vec<Issue> {
 /// INCLUDING bleed, at the requested pixel size. Called from several threads.
 pub trait ArtSource: Sync {
     fn art(&self, item: u64, w_px: u32, h_px: u32) -> Option<image::RgbImage>;
+    /// A small caption printed under the magnet (file name, guest number), only where there
+    /// is free room for it. `None` = no caption.
+    fn label(&self, item: u64) -> Option<String> {
+        let _ = item;
+        None
+    }
 }
 
 /// Renders one sheet as an image at `dpi` (white paper, magnets, marks, cut lines, numbers).
@@ -241,5 +247,20 @@ pub fn print_test_sheet(printer: &str, paper: &Paper) -> Result<(), String> {
     {
         let _ = (printer, paper);
         Err("Printing is only supported on Windows".to_string())
+    }
+}
+
+/// The part of the paper the printer cannot print on, in mm: top, right, bottom, left, for this
+/// printer with this paper and orientation. Only reads the printer's capabilities (nothing is
+/// printed). Blocks a little; call it on a worker thread. `None` when unknown.
+pub fn printable_area(printer: &str, paper: &Paper) -> Option<[f32; 4]> {
+    #[cfg(windows)]
+    {
+        win::printable_area(printer, paper)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (printer, paper);
+        None
     }
 }

@@ -236,3 +236,33 @@ pub fn print(layout: &Layout, opts: &LayoutOptions, art: &dyn ArtSource, job: &P
 pub fn print_test_sheet(printer: &str, paper: &Paper) -> Result<(), String> {
     print_pages(printer, paper, &[0], 1, Calibration::default(), "TSEVA test sheet", &|_| test_sheet(paper, 300.0), &|_, _| {})
 }
+
+pub fn printable_area(printer: &str, paper: &Paper) -> Option<[f32; 4]> {
+    if printer.is_empty() {
+        return None;
+    }
+    let pname = wide(printer);
+    let devmode = make_devmode(&pname, paper).ok()?;
+    unsafe {
+        let driver = wide("WINSPOOL");
+        let hdc = CreateDCW(PCWSTR(driver.as_ptr()), PCWSTR(pname.as_ptr()), PCWSTR::null(), Some(devmode.as_ptr() as *const DEVMODEW));
+        if hdc.is_invalid() {
+            return None;
+        }
+        let dc = Dc(hdc);
+        let cap = |i| GetDeviceCaps(Some(dc.0), i) as f32;
+        let (dx, dy) = (cap(LOGPIXELSX), cap(LOGPIXELSY));
+        if dx <= 0.0 || dy <= 0.0 {
+            return None;
+        }
+        let (pw, ph) = (cap(PHYSICALWIDTH), cap(PHYSICALHEIGHT));
+        let (ox, oy) = (cap(PHYSICALOFFSETX), cap(PHYSICALOFFSETY));
+        let (hr, vr) = (cap(HORZRES), cap(VERTRES));
+        if pw <= 0.0 || ph <= 0.0 || hr <= 0.0 || vr <= 0.0 {
+            return None;
+        }
+        let mmx = |px: f32| (px / dx * 25.4).max(0.0);
+        let mmy = |px: f32| (px / dy * 25.4).max(0.0);
+        Some([mmy(oy), mmx(pw - ox - hr), mmy(ph - oy - vr), mmx(ox)])
+    }
+}

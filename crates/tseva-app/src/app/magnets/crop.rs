@@ -87,7 +87,10 @@ impl MagnetsUi {
             self.edit_crop(uid, "Flip", |c| c.flip = !c.flip);
         }
         if f {
-            self.edit_crop(uid, "Fit or fill", |c| c.fit = !c.fit);
+            self.edit_crop(uid, "Fit or fill", |c| {
+                c.fit = !c.fit;
+                c.stretch = false;
+            });
         }
         if reset {
             self.edit_crop(uid, "Reset crop", |c| *c = Crop { rot: c.rot, flip: c.flip, ..Crop::default() });
@@ -131,7 +134,10 @@ impl MagnetsUi {
                 self.edit_crop(uid, "Flip", |c| c.flip = !c.flip);
             }
             if ui.add(egui::Button::selectable(c.fit, if c.fit { "Fit" } else { "Fill" })).on_hover_text("F: whole photo inside the area, or fill the area").clicked() {
-                self.edit_crop(uid, "Fit or fill", |c| c.fit = !c.fit);
+                self.edit_crop(uid, "Fit or fill", |c| {
+                c.fit = !c.fit;
+                c.stretch = false;
+            });
             }
             if ui.button("Reset").on_hover_text("Ctrl+0").clicked() {
                 self.edit_crop(uid, "Reset crop", |c| *c = Crop { rot: c.rot, flip: c.flip, ..Crop::default() });
@@ -140,7 +146,7 @@ impl MagnetsUi {
         let mut z = c.zoom;
         ui.horizontal(|ui| {
             ui.label("Zoom");
-            if ui.add_enabled(!c.fit, egui::Slider::new(&mut z, 1.0..=6.0).logarithmic(true)).on_hover_text("Mouse wheel on the picture").changed() {
+            if ui.add_enabled(!c.fit && !c.stretch, egui::Slider::new(&mut z, 1.0..=6.0).logarithmic(true)).on_hover_text("Mouse wheel on the picture").changed() {
                 self.edit_crop(uid, "Zoom", |c| c.zoom = z);
             }
         });
@@ -150,6 +156,7 @@ impl MagnetsUi {
                     m.crop.auto = true;
                     m.crop.zoom = 1.0;
                     m.crop.fit = false;
+                    m.crop.stretch = false;
                 }
                 self.touch(uid);
                 self.changed("Auto crop");
@@ -235,7 +242,7 @@ impl MagnetsUi {
                 let (iw, ih) = (sz.x, sz.y);
                 let r = Rect::from_min_max(to_screen(a.0, a.1), to_screen(a.0 + a.2, a.1 + a.3));
                 let (cx, cy, vw, vh) = render::window(iw, ih, a.2, a.3, &crop);
-                if crop.fit {
+                if crop.fit && !crop.stretch {
                     let f = render::fit_rect(iw, ih, (r.min.x, r.min.y, r.width(), r.height()));
                     p.image(tex.id(), Rect::from_min_size(pos2(f.0, f.1), vec2(f.2, f.3)), super::super::UV, Color32::WHITE);
                 } else {
@@ -277,7 +284,7 @@ impl MagnetsUi {
         }
         // Moving and zooming.
         if let Some((r, vw, vh, _, _)) = win {
-            if resp.dragged() && !crop.fit {
+            if resp.dragged() && !crop.fit && !crop.stretch {
                 let d = resp.drag_delta();
                 self.edit_crop(uid, "Move photo", |c| {
                     let (cx, cy, _, _) = (c.cx, c.cy, 0, 0);
@@ -297,7 +304,7 @@ impl MagnetsUi {
         if resp.hovered() {
             let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
             let f = (1.0 + scroll * 0.0015) * pinch;
-            if (f - 1.0).abs() > 1e-4 && !crop.fit {
+            if (f - 1.0).abs() > 1e-4 && !crop.fit && !crop.stretch {
                 self.edit_crop(uid, "Zoom", |c| c.zoom = (c.zoom * f).clamp(1.0, 6.0));
             }
         }

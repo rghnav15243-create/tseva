@@ -772,7 +772,7 @@ impl MagnetsUi {
         job.printer = idx;
         let name = roles[idx].name.clone();
         let cal = match self.prefs.calibration.get(&name) {
-            Some(c) => tp::Calibration { offset_x: c[0], offset_y: c[1], scale_x: c[2], scale_y: c[3] },
+            Some(c) => tp::Calibration { offset_x: c[0], offset_y: c[1], scale_x: c[2], scale_y: c[3], rotation_deg: 0.0 },
             None => tp::Calibration::default(),
         };
         hub.submit(printq::Work { id, printer: name, layout: job.layout.clone(), opts: job.opts.clone(), art: job.art.clone(), copies: job.copies, cal, dpi: job.dpi, doc: format!("{} magnets", self.project.name) });

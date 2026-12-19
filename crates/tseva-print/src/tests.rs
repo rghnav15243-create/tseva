@@ -13,7 +13,7 @@ fn a4() -> Paper {
 }
 
 fn opts() -> LayoutOptions {
-    LayoutOptions { paper: a4(), spacing: 0.0, bleed: 0.0, allow_rotate: true, grid: None, center: false, crop_marks: false, cut_lines: false, numbering: false }
+    LayoutOptions { paper: a4(), spacing: 0.0, bleed: 0.0, allow_rotate: true, grid: None, center: false, crop_marks: false, cut_lines: false, numbering: false, shape: Shape::Rect, reg_ticks: false }
 }
 
 fn item(id: u64, w: f32, h: f32, q: u32) -> Item {
@@ -33,7 +33,7 @@ impl Rng {
 #[test]
 fn presets_and_orientation() {
     let p = Paper::presets();
-    assert_eq!(p.len(), 6);
+    assert_eq!(p.len(), 9);
     assert!(p.iter().all(|p| p.margins == [5.0; 4]));
     let mut a = a4();
     assert_eq!(a.oriented(), SizeMm { w: 210.0, h: 297.0 });
@@ -263,4 +263,42 @@ fn image_exports_carry_dpi() {
 fn enumerating_printers_does_not_crash() {
     let p = printers();
     assert!(p.iter().filter(|p| p.is_default).count() <= 1);
+}
+
+#[test]
+fn printable_area_does_not_crash() {
+    for p in printers().iter().take(4) {
+        let m = printable_area(&p.name, &a4());
+        if let Some(m) = m {
+            assert!(m.iter().all(|v| v.is_finite() && *v >= 0.0 && *v < 100.0), "{m:?}");
+        }
+    }
+    assert!(printable_area("", &a4()).is_none());
+}
+
+#[test]
+fn shapes_and_rotation() {
+    assert!(Shape::Ellipse.inside(50.0, 50.0, 100.0, 100.0) && !Shape::Ellipse.inside(2.0, 2.0, 100.0, 100.0));
+    assert!(!Shape::Rounded(10.0).inside(0.5, 0.5, 100.0, 100.0) && Shape::Rounded(10.0).inside(50.0, 0.5, 100.0, 100.0));
+    let mut o = opts();
+    o.shape = Shape::Ellipse;
+    o.cut_lines = true;
+    let items = [Item { id: 1, size: SizeMm { w: 60.0, h: 60.0 }, quantity: 1 }];
+    let l = auto_layout(&items, &o);
+    struct White;
+    impl ArtSource for White {
+        fn art(&self, _: u64, w: u32, h: u32) -> Option<image::RgbImage> {
+            Some(image::RgbImage::from_pixel(w, h, image::Rgb([0, 0, 0])))
+        }
+    }
+    let img = render_sheet(&l, 0, &o, 100.0, &White);
+    let p = &l.sheets[0].placements[0];
+    let px = |x: f32, y: f32| img.get_pixel((x / 25.4 * 100.0) as u32, (y / 25.4 * 100.0) as u32)[0];
+    assert_eq!(px(p.x + p.w / 2.0, p.y + p.h / 2.0), 0);
+    assert_eq!(px(p.x + 1.0, p.y + 1.0), 255);
+    let r = render::rotate_small(&img, 1.0);
+    assert_eq!(r.dimensions(), img.dimensions());
+    let m = mirror_layout(&l, &o);
+    assert!((m.sheets[0].placements[0].x - (210.0 - p.x - p.w)).abs() < 1e-3);
+    assert!(Paper::presets().iter().any(|p| p.name == "Legal") && Paper::presets()[1].name == "A4");
 }

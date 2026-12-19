@@ -4473,6 +4473,7 @@ dependencies = [
  "eframe",
  "embed-resource",
  "image",
+ "lcms2",
  "qrcodegen",
  "raw-window-handle",
  "rayon",

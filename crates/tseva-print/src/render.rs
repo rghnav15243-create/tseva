@@ -90,6 +90,42 @@ impl Canvas {
     }
 }
 
+/// Turns the picture about its centre by a small angle (degrees, clockwise); new corners are white.
+pub(crate) fn rotate_small(src: &RgbImage, deg: f32) -> RgbImage {
+    let (w, h) = (src.width() as i32, src.height() as i32);
+    let (s, c) = (deg.to_radians().sin(), deg.to_radians().cos());
+    let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
+    let mut out = RgbImage::from_pixel(w as u32, h as u32, image::Rgb([255, 255, 255]));
+    let rows: Vec<(u32, Vec<u8>)> = (0..h as u32)
+        .into_par_iter()
+        .map(|y| {
+            let mut row = vec![255u8; w as usize * 3];
+            for x in 0..w {
+                // Inverse rotation of the output pixel centre.
+                let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+                let (sx, sy) = (dx * c + dy * s + cx - 0.5, -dx * s + dy * c + cy - 0.5);
+                if sx < 0.0 || sy < 0.0 || sx > (w - 1) as f32 || sy > (h - 1) as f32 {
+                    continue;
+                }
+                let (x0, y0) = (sx.floor() as i32, sy.floor() as i32);
+                let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+                let (fx, fy) = (sx - x0 as f32, sy - y0 as f32);
+                let (p00, p10, p01, p11) = (src.get_pixel(x0 as u32, y0 as u32), src.get_pixel(x1 as u32, y0 as u32), src.get_pixel(x0 as u32, y1 as u32), src.get_pixel(x1 as u32, y1 as u32));
+                for k in 0..3 {
+                    let v = (p00[k] as f32 * (1.0 - fx) + p10[k] as f32 * fx) * (1.0 - fy) + (p01[k] as f32 * (1.0 - fx) + p11[k] as f32 * fx) * fy;
+                    row[x as usize * 3 + k] = v.round() as u8;
+                }
+            }
+            (y, row)
+        })
+        .collect();
+    let buf: &mut [u8] = &mut out;
+    for (y, row) in rows {
+        buf[y as usize * w as usize * 3..(y as usize + 1) * w as usize * 3].copy_from_slice(&row);
+    }
+    out
+}
+
 fn blit(dst: &mut RgbImage, src: &RgbImage, x: i32, y: i32) {
     let (dw, dh) = (dst.width() as i32, dst.height() as i32);
     let (sw, sh) = (src.width() as i32, src.height() as i32);
@@ -154,6 +190,28 @@ pub(crate) fn render_sheet(layout: &Layout, sheet: usize, opts: &LayoutOptions, 
         }
     }
 
+    // Non-rectangular magnets: the art outside the shape is paper white.
+    if opts.shape != Shape::Rect {
+        for p in &sh.placements {
+            let (bx0, by0) = (p.x as f64 - b, p.y as f64 - b);
+            let (bw, bh) = (p.w as f64 + 2.0 * b, p.h as f64 + 2.0 * b);
+            let shape = match &opts.shape {
+                Shape::Rounded(r) => Shape::Rounded(*r + b as f32),
+                o => o.clone(),
+            };
+            let (px0, py0, px1, py1) = (cv.px(bx0), cv.px(by0), cv.px(bx0 + bw), cv.px(by0 + bh));
+            let mm = 25.4 / cv.dpi;
+            for y in py0.max(0)..py1.min(cv.img.height() as i32) {
+                for x in px0.max(0)..px1.min(cv.img.width() as i32) {
+                    let (u, v) = ((x - px0) as f64 * mm + mm / 2.0, (y - py0) as f64 * mm + mm / 2.0);
+                    if !shape.inside(u, v, bw, bh) {
+                        cv.img.put_pixel(x as u32, y as u32, image::Rgb([255, 255, 255]));
+                    }
+                }
+            }
+        }
+    }
+
     // Overlays.
     let boxes: Vec<[f64; 4]> = sh
         .placements
@@ -165,10 +223,33 @@ pub(crate) fn render_sheet(layout: &Layout, sheet: usize, opts: &LayoutOptions, 
         for p in &sh.placements {
             let (x0, y0, x1, y1) = (p.x as f64, p.y as f64, p.x as f64 + p.w as f64, p.y as f64 + p.h as f64);
             let g = [190, 190, 190];
-            cv.hline(x0 - t / 2.0, x1 + t / 2.0, y0, t, g);
-            cv.hline(x0 - t / 2.0, x1 + t / 2.0, y1, t, g);
-            cv.vline(x0, y0, y1, t, g);
-            cv.vline(x1, y0, y1, t, g);
+            match &opts.shape {
+                Shape::Rect => {
+                    cv.hline(x0 - t / 2.0, x1 + t / 2.0, y0, t, g);
+                    cv.hline(x0 - t / 2.0, x1 + t / 2.0, y1, t, g);
+                    cv.vline(x0, y0, y1, t, g);
+                    cv.vline(x1, y0, y1, t, g);
+                }
+                shape => {
+                    // Walk the box edge by edge in small steps and mark where the shape's border is.
+                    let (w, h) = (x1 - x0, y1 - y0);
+                    let step = 0.12;
+                    let (nx, ny) = ((w / step) as i32 + 1, (h / step) as i32 + 1);
+                    for iy in 0..=ny {
+                        for ix in 0..=nx {
+                            let (u, v) = (ix as f64 * step, iy as f64 * step);
+                            if u > w || v > h {
+                                continue;
+                            }
+                            let inside = shape.inside(u, v, w, h);
+                            let edge = [(step, 0.0), (0.0, step), (-step, 0.0), (0.0, -step)].iter().any(|(du, dv)| shape.inside(u + du, v + dv, w, h) != inside);
+                            if inside && edge {
+                                cv.rect_mm(x0 + u - t / 2.0, y0 + v - t / 2.0, x0 + u + t / 2.0, y0 + v + t / 2.0, g);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     if opts.crop_marks {
@@ -190,6 +271,37 @@ pub(crate) fn render_sheet(layout: &Layout, sheet: usize, opts: &LayoutOptions, 
                     cv.vline(cx, vr[1], vr[3], t, [0, 0, 0]);
                 }
             }
+        }
+    }
+    // Captions under the magnets, only where at least 3 mm are free below the box.
+    for (i, p) in sh.placements.iter().enumerate() {
+        let bx = boxes[i];
+        let mut free = size.h as f64 - bx[3];
+        for (k, o) in boxes.iter().enumerate() {
+            if k != i && o[0] < bx[2] && o[2] > bx[0] && o[1] >= bx[3] - 1e-6 {
+                free = free.min(o[1] - bx[3]);
+            }
+        }
+        if free < 3.0 - 1e-6 {
+            continue;
+        }
+        let Some(label) = art.label(p.item) else { continue };
+        let th = (free - 1.2).clamp(1.2, 2.2);
+        let label: String = label.chars().take(60).collect();
+        let wmm = Canvas::text_width_mm(&label, th).min(bx[2] - bx[0]);
+        cv.text(bx[0] + ((bx[2] - bx[0]) - wmm).max(0.0) / 2.0, bx[3] + 0.6, th, &label, [60, 60, 60]);
+    }
+    if opts.reg_ticks {
+        let (pw, ph) = (size.w as f64, size.h as f64);
+        let (inset, arm) = (4.0, 3.0);
+        let spots = [(inset, inset), (pw / 2.0, inset), (pw - inset, inset), (inset, ph / 2.0), (pw - inset, ph / 2.0), (inset, ph - inset), (pw / 2.0, ph - inset), (pw - inset, ph - inset)];
+        for (cx, cy) in spots {
+            let r = [cx - arm - 0.5, cy - arm - 0.5, cx + arm + 0.5, cy + arm + 0.5];
+            if boxes.iter().any(|o| r[0] < o[2] && r[2] > o[0] && r[1] < o[3] && r[3] > o[1]) {
+                continue;
+            }
+            cv.hline(cx - arm, cx + arm, cy, 0.2, [0, 0, 0]);
+            cv.vline(cx, cy - arm, cy + arm, 0.2, [0, 0, 0]);
         }
     }
     if opts.numbering {

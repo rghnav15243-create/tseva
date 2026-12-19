@@ -16,6 +16,7 @@ use crate::widgets;
 
 mod bidi;
 mod crop;
+pub mod color;
 pub mod engine;
 mod event;
 mod event_extra;
@@ -28,6 +29,7 @@ mod layout_ui;
 mod operator;
 mod orders;
 mod printq;
+pub mod lut;
 pub mod project;
 pub mod qc;
 mod qr;
@@ -1031,10 +1033,36 @@ impl MagnetsUi {
         self.tab = match mode {
             "magnets-frame" => Tab::Frames,
             "magnets-crop" => Tab::Crop,
-            "magnets-layout" => Tab::Print,
+            "magnets-layout" | "magnets-layout-tile" | "magnets-layout-puzzle" | "magnets-layout-shape" => Tab::Print,
             m if m.starts_with("magnets-event") => Tab::Event,
             _ => Tab::Grid,
         };
+        if mode == "magnets-layout-tile" {
+            self.project.layout.margins_on = false;
+            self.project.layout.margins = [0.0; 4];
+            self.project.layout.mode = project::PageMode::Tile;
+            self.project.layout.grid = (4, 2);
+            self.layout.sel_item = self.project.magnets.get(1).map(|m| m.uid);
+        }
+        if mode == "magnets-layout-puzzle" {
+            self.project.layout.mode = project::PageMode::Puzzle;
+            self.project.layout.grid = (2, 2);
+            self.project.layout.puzzle_uid = self.project.magnets.get(1).map(|m| m.uid).unwrap_or(0);
+        }
+        if mode == "magnets-layout-shape" {
+            self.project.settings.shape = project::ShapeKind::Ellipse;
+            self.project.settings.w = 70.0;
+            self.project.settings.h = 70.0;
+            self.project.layout.paper = "Roll".into();
+            self.project.layout.custom_w = 152.0;
+            self.project.layout.custom_h = 105.0;
+            self.project.layout.margins = [3.0; 4];
+            self.project.layout.margins_on = true;
+            self.project.layout.spacing = 3.0;
+            self.project.layout.filename = true;
+            self.project.layout.reg_ticks = true;
+            self.project.layout.cut_lines = true;
+        }
         self.sel = self.project.magnets.iter().take(2).map(|m| m.uid).collect();
         self.cur = self.project.magnets.get(1).map(|m| m.uid);
         if event {

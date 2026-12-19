@@ -157,7 +157,7 @@ impl Hub {
             let ok = std::thread::Builder::new().name(format!("tseva-print-{name}")).spawn(move || {
                 while let Ok(w) = rx.recv() {
                     d2.store(0, Ordering::Relaxed);
-                    let job = tp::PrintJob { printer: w.printer.clone(), copies: w.copies.max(1), sheets: Vec::new(), calibration: w.cal, dpi: w.dpi, document_name: w.doc.clone() };
+                    let job = tp::PrintJob { printer: w.printer.clone(), copies: w.copies.max(1), sheets: Vec::new(), calibration: w.cal, dpi: w.dpi, document_name: w.doc.clone(), duplex: false };
                     let (d3, t3, c3) = (d2.clone(), t2.clone(), ctx.clone());
                     let progress = move |d: usize, t: usize| {
                         d3.store(d, Ordering::Relaxed);

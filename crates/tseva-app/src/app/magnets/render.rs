@@ -40,6 +40,8 @@ pub struct Spec {
     pub auto_exp: bool,
     /// Enlarge with a sharper filter.
     pub upscale: bool,
+    /// The project's colour LUT, applied to the photo.
+    pub lut: Option<Arc<super::lut::Lut>>,
 }
 
 impl Spec {
@@ -61,6 +63,7 @@ impl Spec {
             part,
             auto_exp: m.auto_exp,
             upscale: m.upscale,
+            lut: super::lut::cached(&p.lut_path),
         }
     }
 
@@ -119,7 +122,7 @@ pub fn turned_dims(w: u32, h: u32, crop: &Crop) -> (u32, u32) {
 
 /// The visible window of a photo in a placeholder: centre and size, 0..1 of the photo.
 pub fn window(iw: f32, ih: f32, pw: f32, ph: f32, crop: &Crop) -> (f32, f32, f32, f32) {
-    if crop.fit {
+    if crop.fit || crop.stretch {
         return (0.5, 0.5, 1.0, 1.0);
     }
     let (ia, pa) = (iw / ih.max(1.0), pw / ph.max(1.0));
@@ -429,10 +432,10 @@ fn draw_image(img: &mut RgbaImage, m: Map, l: &Layer, path: &str) {
 }
 
 /// Draws the photo (turned already) into the placeholder `area` (px).
-fn draw_photo(img: &mut RgbaImage, photo: &RgbImage, area: (f32, f32, f32, f32), radius: f32, crop: &Crop, opacity: f32, filter: FilterType, upscale: bool) {
+fn draw_photo(img: &mut RgbaImage, photo: &RgbImage, area: (f32, f32, f32, f32), radius: f32, crop: &Crop, opacity: f32, filter: FilterType, upscale: bool, lut: Option<&super::lut::Lut>) {
     let (iw, ih) = (photo.width() as f32, photo.height() as f32);
     let (ax, ay, aw, ah) = area;
-    let (dest, src) = if crop.fit {
+    let (dest, src) = if crop.fit && !crop.stretch {
         (fit_rect(iw, ih, area), (0u32, 0u32, photo.width(), photo.height()))
     } else {
         let (cx, cy, vw, vh) = window(iw, ih, aw, ah, crop);
@@ -445,7 +448,7 @@ fn draw_photo(img: &mut RgbaImage, photo: &RgbImage, area: (f32, f32, f32, f32),
     let (dx, dy) = (dest.0.round() as i32, dest.1.round() as i32);
     let (dw, dh) = ((dest.2.round() as u32).max(1), (dest.3.round() as u32).max(1));
     let part = imageops::crop_imm(photo, src.0, src.1, src.2, src.3).to_image();
-    let part = if part.dimensions() == (dw, dh) {
+    let mut part = if part.dimensions() == (dw, dh) {
         part
     } else if upscale && dw > src.2 {
         // Too few pixels: the best filter, then a light sharpen to bring the edges back.
@@ -453,6 +456,11 @@ fn draw_photo(img: &mut RgbaImage, photo: &RgbImage, area: (f32, f32, f32, f32),
     } else {
         imageops::resize(&part, dw, dh, filter)
     };
+    if let Some(l) = lut {
+        for p in part.pixels_mut() {
+            p.0 = l.apply(p.0);
+        }
+    }
     let (cx, cy, hw, hh) = (ax + aw / 2.0, ay + ah / 2.0, aw / 2.0, ah / 2.0);
     for (x, y, p) in part.enumerate_pixels() {
         let (px, py) = (dx + x as i32, dy + y as i32);
@@ -490,7 +498,7 @@ pub fn render(spec: &Spec, photo: Option<&RgbImage>, w_px: u32, h_px: u32, q: Qu
     let draw_main = |img: &mut RgbaImage, area: (f32, f32, f32, f32), radius_mm: f32, opacity: f32| {
         if let Some(p) = &oriented {
             let a = m.rect(area.0, area.1, area.2, area.3);
-            draw_photo(img, p, a, radius_mm * m.k(), &spec.crop, opacity, filter, spec.upscale);
+            draw_photo(img, p, a, radius_mm * m.k(), &spec.crop, opacity, filter, spec.upscale, spec.lut.as_deref());
         }
     };
     // The photo's place in the layer order; without a photo layer it comes first, full size.
@@ -642,6 +650,7 @@ mod tests {
             part: Part::All,
             auto_exp: false,
             upscale: false,
+            lut: None,
         }
     }
 

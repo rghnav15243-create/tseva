@@ -50,7 +50,7 @@ pub struct Inputs<'a> {
 pub fn effective_dpi(a: &Analysis, crop: &Crop, area: (f32, f32, f32, f32)) -> f32 {
     let (iw, ih) = turned_dims(a.full.0, a.full.1, crop);
     let (_, _, vw, _) = window(iw as f32, ih as f32, area.2, area.3, crop);
-    let shown_mm = if crop.fit {
+    let shown_mm = if crop.fit && !crop.stretch {
         let s = (area.2 / iw.max(1) as f32).min(area.3 / ih.max(1) as f32);
         iw as f32 * s
     } else {

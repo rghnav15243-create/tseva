@@ -28,7 +28,7 @@ const TEMPLATES: [T; 6] = [
 
 fn text(name: &str, s: &str, size: f32, col: [u8; 3], outline: [u8; 3], align: u8, x: f32, y: f32, w: f32, h: f32) -> Layer {
     let mut l = Layer::new(name, Kind::Text { text: s.into(), size, color: col, align, bold: true }, x, y, w, h);
-    l.fx = Fx { outline: size * 0.07, outline_color: outline, spacing: 0.0, line: 0.0 };
+    l.fx = Fx { outline: size * 0.07, outline_color: outline, shadow: 0.5, shadow_blur: 0.8, ..Fx::default() };
     l
 }
 

@@ -57,7 +57,7 @@ impl Spec {
             layers: frame.map(|f| scale_frame(f, size)).unwrap_or_default(),
             crop: m.crop,
             name: if m.caption.is_empty() { m.stem() } else { m.caption.clone() },
-            date: p.date.clone(),
+            date: super::project::format_date(&p.date, &p.date_fmt),
             event: p.event.clone(),
             with_bleed,
             part,
@@ -228,6 +228,51 @@ impl Map {
     }
 }
 
+/// Draws a layer through `draw`, with its glow and drop shadow behind it. The layer is
+/// painted on a small see-through picture first, so the effects follow its exact outline.
+fn with_fx(img: &mut RgbaImage, m: Map, l: &Layer, draw: impl Fn(&mut RgbaImage, Map)) {
+    let fx = l.fx;
+    if fx.shadow <= 0.0 && fx.glow <= 0.0 {
+        return draw(img, m);
+    }
+    let k = m.k();
+    let (x, y, w, h) = m.rect(l.x, l.y, l.w, l.h);
+    let pad = ((fx.shadow.abs() + fx.shadow_blur * 2.0 + fx.glow * 2.0 + fx.outline) * k + w.max(h) * 0.25 * (fx.arc != 0.0) as u8 as f32 + 6.0).ceil();
+    let (rx0, ry0) = (((x - pad).floor() as i32).max(0), ((y - pad).floor() as i32).max(0));
+    let (rx1, ry1) = (((x + w + pad).ceil() as i32).min(img.width() as i32), ((y + h + pad).ceil() as i32).min(img.height() as i32));
+    if rx1 <= rx0 || ry1 <= ry0 {
+        return;
+    }
+    let (rw, rh) = ((rx1 - rx0) as u32, (ry1 - ry0) as u32);
+    let mut tmp = RgbaImage::new(rw, rh);
+    draw(&mut tmp, Map { ox: m.ox + rx0 as f32 / m.sx, oy: m.oy + ry0 as f32 / m.sy, sx: m.sx, sy: m.sy });
+    let halo = |blur_px: f32, gain: f32, col: [u8; 3], dx: i32, dy: i32, img: &mut RgbaImage| {
+        let mut mask = RgbaImage::new(rw, rh);
+        for (a, b) in tmp.pixels().zip(mask.pixels_mut()) {
+            *b = image::Rgba([col[0], col[1], col[2], a[3]]);
+        }
+        if blur_px > 0.3 {
+            mask = image::imageops::blur(&mask, blur_px);
+        }
+        for (px, py, p) in mask.enumerate_pixels() {
+            let a = (p[3] as f32 / 255.0 * gain).min(1.0) * l.opacity;
+            blend(img, rx0 + px as i32 + dx, ry0 + py as i32 + dy, col, a);
+        }
+    };
+    if fx.glow > 0.0 {
+        halo(fx.glow * k * 0.6, 2.2, fx.glow_color, 0, 0, img);
+    }
+    if fx.shadow > 0.0 {
+        let d = (fx.shadow * k * 0.7).round() as i32;
+        halo(fx.shadow_blur * k * 0.6, 1.0, fx.shadow_color, d, d, img);
+    }
+    for (px, py, p) in tmp.enumerate_pixels() {
+        if p[3] > 0 {
+            blend(img, rx0 + px as i32, ry0 + py as i32, [p[0], p[1], p[2]], p[3] as f32 / 255.0);
+        }
+    }
+}
+
 fn draw_rect(img: &mut RgbaImage, m: Map, l: &Layer, fill: Option<[u8; 3]>, stroke: [u8; 3], width: f32, radius: f32, inside: bool) {
     let (x, y, w, h) = m.rect(l.x, l.y, l.w, l.h);
     let (cx, cy, hw, hh) = (x + w / 2.0, y + h / 2.0, w / 2.0, h / 2.0);
@@ -319,6 +364,9 @@ fn draw_text(img: &mut RgbaImage, m: Map, l: &Layer, spec: &Spec, text: &str, si
     let lh = (sf.height() + sf.line_gap()) * if l.fx.line > 0.0 { l.fx.line } else { 1.0 };
     let spacing = l.fx.spacing * m.k();
     let ring = (l.fx.outline * m.k()).max(0.0);
+    if l.fx.arc != 0.0 {
+        return draw_arc_text(img, m, l, &f, &text, size, color, bold);
+    }
     let lines = wrap(&f, size, &text, w, bold);
     // Hebrew and Arabic text is turned into the order it is seen in, and sits on the right.
     let align = if align == 0 && super::bidi::is_rtl(&text) { 2 } else { align };
@@ -362,6 +410,76 @@ fn draw_text(img: &mut RgbaImage, m: Map, l: &Layer, spec: &Spec, text: &str, si
             }
             gx += sf.h_advance(id) + spacing;
             prev = Some(id);
+        }
+    }
+}
+
+/// One line of text bent along a circle: each letter is drawn on its own and turned.
+#[allow(clippy::too_many_arguments)]
+fn draw_arc_text(img: &mut RgbaImage, m: Map, l: &Layer, f: &FontRef, text: &str, size: f32, color: [u8; 3], bold: bool) {
+    let (x, y, w, h) = m.rect(l.x, l.y, l.w, l.h);
+    let shown = super::bidi::visual(&text.replace('\n', " "));
+    let sf = f.as_scaled(PxScale::from(size));
+    let spacing = l.fx.spacing * m.k();
+    let ring = (l.fx.outline * m.k()).max(0.0);
+    let total = line_width(f, size, &shown, bold) + spacing * shown.chars().count() as f32;
+    let span = l.fx.arc.abs().to_radians().clamp(0.05, 5.5);
+    let r = total / span;
+    let up = l.fx.arc > 0.0;
+    let (cx, mid) = (x + w / 2.0, y + h / 2.0);
+    let base = mid + (sf.ascent() + sf.descent()) / 2.0;
+    // Centre of the circle: below the line when it arches up, above when it curves down.
+    let cy = if up { base + r } else { base - r };
+    let mut pen = -total / 2.0;
+    for c in shown.chars() {
+        let id = sf.glyph_id(c);
+        let adv = sf.h_advance(id);
+        let theta = (pen + adv / 2.0) / r;
+        pen += adv + spacing;
+        let (px, py, rot) = if up { (cx + r * theta.sin(), cy - r * theta.cos(), theta) } else { (cx + r * theta.sin(), cy + r * theta.cos(), -theta) };
+        // The letter on its own picture.
+        let g = (adv + ring * 2.0 + size * 0.3).ceil() as u32 + 2;
+        let gh = (size * 1.6 + ring * 2.0).ceil() as u32 + 2;
+        let mut tile = RgbaImage::new(g, gh);
+        let (ox, oy) = ((g as f32 - adv) / 2.0, size * 0.3 + ring);
+        let mut stamp = |dx: f32, dy: f32, col: [u8; 3]| {
+            for pass in 0..if bold { 2 } else { 1 } {
+                let gl = id.with_scale_and_position(size, ab_glyph::point(ox + dx + pass as f32 * size / 24.0, oy + sf.ascent() + dy));
+                if let Some(o) = f.outline_glyph(gl) {
+                    let b = o.px_bounds();
+                    o.draw(|gx, gy, cov| blend(&mut tile, b.min.x as i32 + gx as i32, b.min.y as i32 + gy as i32, col, cov));
+                }
+            }
+        };
+        if ring > 0.0 {
+            for step in 0..12 {
+                let a = step as f32 * std::f32::consts::TAU / 12.0;
+                stamp(a.cos() * ring, a.sin() * ring, l.fx.outline_color);
+            }
+        }
+        stamp(0.0, 0.0, color);
+        // The tile's anchor is the middle of the letter on the baseline; it lands on the arc.
+        let (ax, ay) = (g as f32 / 2.0, oy + sf.ascent());
+        let reach = ((g * g + gh * gh) as f32).sqrt().ceil() as i32;
+        let (s, co) = rot.sin_cos();
+        for dy in -reach..=reach {
+            for dx in -reach..=reach {
+                let (fx_, fy_) = (dx as f32, dy as f32);
+                // Back into the tile: turn the other way.
+                let (u, v) = (fx_ * co + fy_ * s + ax, -fx_ * s + fy_ * co + ay);
+                if u < 0.0 || v < 0.0 || u >= g as f32 - 1.0 || v >= gh as f32 - 1.0 {
+                    continue;
+                }
+                let (u0, v0) = (u.floor() as u32, v.floor() as u32);
+                let (fu, fv) = (u - u0 as f32, v - v0 as f32);
+                let q = |a: u32, b: u32| tile.get_pixel(a, b).0.map(|c| c as f32);
+                let (p00, p10, p01, p11) = (q(u0, v0), q(u0 + 1, v0), q(u0, v0 + 1), q(u0 + 1, v0 + 1));
+                let mix = |i: usize| (p00[i] * (1.0 - fu) + p10[i] * fu) * (1.0 - fv) + (p01[i] * (1.0 - fu) + p11[i] * fu) * fv;
+                let a = mix(3) / 255.0;
+                if a > 0.0 {
+                    blend(img, (px + fx_).round() as i32, (py + fy_).round() as i32, [mix(0) as u8, mix(1) as u8, mix(2) as u8], a * l.opacity);
+                }
+            }
         }
     }
 }
@@ -556,12 +674,12 @@ pub fn render(spec: &Spec, photo: Option<&RgbImage>, w_px: u32, h_px: u32, q: Qu
                 }
             }
             Kind::Image { path } => draw_image(&mut img, m, l, path),
-            Kind::Text { text, size, color, align, bold } => draw_text(&mut img, m, l, spec, text, *size, *color, *align, *bold),
+            Kind::Text { text, size, color, align, bold } => with_fx(&mut img, m, l, |t, m2| draw_text(t, m2, l, spec, text, *size, *color, *align, *bold)),
             Kind::Rect { fill, stroke, width, radius, inside } => draw_rect(&mut img, m, l, *fill, *stroke, *width, *radius, *inside),
             Kind::Shadow { color, blur, dx, dy, radius } => draw_shadow(&mut img, m, l, *color, *blur, *dx, *dy, *radius),
-            Kind::Shape { shape, points, fill, stroke, width, dash, rot } => {
-                super::shapes::draw_shape(&mut img, m.rect(l.x, l.y, l.w, l.h), *shape, *points as u32, *fill, *stroke, *width * m.k(), *dash, *rot, l.opacity)
-            }
+            Kind::Shape { shape, points, fill, stroke, width, dash, rot } => with_fx(&mut img, m, l, |t, m2| {
+                super::shapes::draw_shape(t, m2.rect(l.x, l.y, l.w, l.h), *shape, *points as u32, *fill, *stroke, *width * m2.k(), *dash, *rot, l.opacity)
+            }),
             Kind::Border { style, color, color2, width, inset, radius, seed } => {
                 super::shapes::draw_border(&mut img, m.rect(l.x, l.y, l.w, l.h), *style, *color, *color2, *width * m.k(), *inset * m.k(), *radius * m.k(), *seed, l.opacity)
             }

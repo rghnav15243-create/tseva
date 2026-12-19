@@ -45,6 +45,24 @@ impl FrameState {
     }
 }
 
+/// Shadow, glow and (for text) arc controls; true when something changed.
+fn fx_controls(ui: &mut egui::Ui, fx: &mut super::project::Fx, text: bool) -> bool {
+    let mut ch = false;
+    ui.horizontal(|ui| {
+        ch |= ui.add(egui::DragValue::new(&mut fx.shadow).range(0.0..=6.0).speed(0.02).max_decimals(2).prefix("Shadow ").suffix(" mm")).changed();
+        ch |= ui.add(egui::DragValue::new(&mut fx.shadow_blur).range(0.0..=6.0).speed(0.02).max_decimals(2).prefix("Blur ")).changed();
+        ch |= ui.color_edit_button_srgb(&mut fx.shadow_color).changed();
+    });
+    ui.horizontal(|ui| {
+        ch |= ui.add(egui::DragValue::new(&mut fx.glow).range(0.0..=8.0).speed(0.02).max_decimals(2).prefix("Glow ").suffix(" mm")).changed();
+        ch |= ui.color_edit_button_srgb(&mut fx.glow_color).changed();
+    });
+    if text {
+        ch |= ui.add(egui::Slider::new(&mut fx.arc, -300.0..=300.0).text("Arc")).on_hover_text("Bends one line of text along a circle").changed();
+    }
+    ch
+}
+
 const HANDLES: [(f32, f32); 8] = [(0.0, 0.0), (0.5, 0.0), (1.0, 0.0), (1.0, 0.5), (1.0, 1.0), (0.5, 1.0), (0.0, 1.0), (0.0, 0.5)];
 
 impl MagnetsUi {
@@ -616,6 +634,10 @@ impl MagnetsUi {
                     });
                 });
                 ch |= ui.add(egui::Slider::new(&mut ro, -180.0..=180.0).text("Turn")).changed();
+                let mut fx = l.fx;
+                if fx_controls(ui, &mut fx, false) {
+                    self.edit_layer("Shape effects", |l| l.fx = fx);
+                }
                 if ch {
                     self.edit_layer("Shape", |l| l.kind = Kind::Shape { shape: sh, points: pt, fill: fl, stroke: st, width: wd, dash: da, rot: ro });
                 }
@@ -761,6 +783,7 @@ impl MagnetsUi {
                     fch |= ui.add(egui::DragValue::new(&mut fx.spacing).range(-2.0..=10.0).speed(0.02).max_decimals(2).prefix("Letter space ").suffix(" mm")).changed();
                     fch |= ui.add(egui::DragValue::new(&mut fx.line).range(0.0..=3.0).speed(0.01).max_decimals(2).prefix("Line height x ")).changed();
                 });
+                fch |= fx_controls(ui, &mut fx, true);
                 if fch {
                     self.edit_layer("Text effects", |l| l.fx = fx);
                 }

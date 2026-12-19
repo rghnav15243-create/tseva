@@ -102,7 +102,7 @@ pub fn scale_frame(f: &Frame, size: (f32, f32)) -> Vec<Layer> {
                 Kind::Rect { width, radius, .. } => (*width, *radius) = (*width * k, *radius * k),
                 Kind::Shadow { blur, dx, dy, radius, .. } => (*blur, *dx, *dy, *radius) = (*blur * k, *dx * k, *dy * k, *radius * k),
                 Kind::Photo { radius } => *radius *= k,
-                Kind::Image { .. } => {}
+                Kind::Image { .. } | Kind::Element { .. } => {}
                 Kind::Shape { width, .. } => *width *= k,
                 Kind::Border { width, inset, radius, .. } => (*width, *inset, *radius) = (*width * k, *inset * k, *radius * k),
                 Kind::Scatter { min, max, .. } => (*min, *max) = (*min * k, *max * k),
@@ -683,6 +683,7 @@ pub fn render(spec: &Spec, photo: Option<&RgbImage>, w_px: u32, h_px: u32, q: Qu
             Kind::Border { style, color, color2, width, inset, radius, seed } => {
                 super::shapes::draw_border(&mut img, m.rect(l.x, l.y, l.w, l.h), *style, *color, *color2, *width * m.k(), *inset * m.k(), *radius * m.k(), *seed, l.opacity)
             }
+            Kind::Element { name, color, color2 } => with_fx(&mut img, m, l, |t, m2| super::shapes::draw_element(t, m2.rect(l.x, l.y, l.w, l.h), name, *color, *color2, l.opacity)),
             Kind::Scatter { shape, count, min, max, rot, color, seed } => {
                 let keep: Vec<_> = spec.layers.iter().filter(|p| p.visible && matches!(p.kind, Kind::Photo { .. })).map(|p| m.rect(p.x, p.y, p.w, p.h)).collect();
                 super::shapes::draw_scatter(&mut img, m.rect(l.x, l.y, l.w, l.h), *shape, *count as u32, (*min * m.k(), *max * m.k()), *rot, *color, *seed, &keep, l.opacity)

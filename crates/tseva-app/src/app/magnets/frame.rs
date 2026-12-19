@@ -30,6 +30,14 @@ pub struct FrameState {
     multi: Vec<usize>,
     /// Layers copied with Ctrl+C, for pasting into any frame.
     clip: Vec<Layer>,
+    /// Colours for new library elements, thumbnails, and imported elements.
+    el_c1: [u8; 3],
+    el_c2: [u8; 3],
+    el_thumbs: std::collections::HashMap<String, egui::TextureHandle>,
+    el_mine: Option<Vec<std::path::PathBuf>>,
+    el_cat: usize,
+    el_open: bool,
+    el_remove_white: bool,
     /// An imported frame picture waiting for Accept.
     pending: Option<Pending>,
 }
@@ -96,6 +104,9 @@ fn layer_icon(ui: &mut egui::Ui, l: &Layer) {
         }
         Kind::Shadow { .. } => {
             p.rect_filled(i.translate(vec2(1.5, 1.5)), 1.0, Color32::from_black_alpha(160));
+        }
+        Kind::Element { color, .. } => {
+            p.text(r.center(), egui::Align2::CENTER_CENTER, "✦", egui::FontId::proportional(13.0), c(*color));
         }
         Kind::Image { .. } => {
             p.text(r.center(), egui::Align2::CENTER_CENTER, "▣", egui::FontId::proportional(13.0), Color32::from_gray(210));
@@ -409,6 +420,10 @@ impl MagnetsUi {
             Kind::Shape { .. } => Layer::new("Shape", kind, w * 0.4, h * 0.4, w * 0.2, w * 0.2),
             Kind::Border { .. } => Layer::new("Border", kind, 0.0, 0.0, w, h),
             Kind::Scatter { .. } => Layer::new("Sparkles", kind, w * 0.04, h * 0.04, w * 0.92, h * 0.92),
+            Kind::Element { ref name, .. } => {
+                let (n, s) = (name.clone(), w.min(h) * 0.22);
+                Layer::new(&n, kind, (w - s) / 2.0, (h - s) / 2.0, s, s)
+            }
         };
         let mut at = 0;
         self.edit_frame("Add layer", |f| {
@@ -479,6 +494,8 @@ impl MagnetsUi {
                 self.import_overlay();
             }
         });
+        ui.add_space(6.0);
+        self.element_library(ui);
         ui.add_space(6.0);
         let cats = self.lib.categories();
         let mut pick = None;
@@ -581,6 +598,115 @@ impl MagnetsUi {
         self.frame.open(id);
         self.lib_changed();
         self.changed("Import frame");
+    }
+
+    fn elements_dir(&self) -> std::path::PathBuf {
+        super::project::dir(&self.data).join("elements")
+    }
+
+    /// Built-in elements (drawn from code) and the pictures you imported, ready to drop in.
+    fn element_library(&mut self, ui: &mut egui::Ui) {
+        if self.frame.el_c1 == [0; 3] {
+            self.frame.el_c1 = [226, 70, 110];
+            self.frame.el_c2 = [240, 200, 80];
+        }
+        let open = self.frame.el_open;
+        if ui.button(if open { "Element library ▾" } else { "Element library ▸" }).clicked() {
+            self.frame.el_open = !open;
+        }
+        if !self.frame.el_open {
+            return;
+        }
+        let (c1, c2) = (self.frame.el_c1, self.frame.el_c2);
+        ui.horizontal(|ui| {
+            ui.color_edit_button_srgb(&mut self.frame.el_c1);
+            ui.color_edit_button_srgb(&mut self.frame.el_c2);
+            widgets::dim_text(ui, "Colours");
+        });
+        ui.horizontal_wrapped(|ui| {
+            for (i, c) in super::elements::CATEGORIES.iter().enumerate() {
+                if ui.add(egui::Button::selectable(self.frame.el_cat == i, *c)).clicked() {
+                    self.frame.el_cat = i;
+                }
+            }
+            if ui.add(egui::Button::selectable(self.frame.el_cat == 99, "Mine")).clicked() {
+                self.frame.el_cat = 99;
+            }
+        });
+        let ctx = ui.ctx().clone();
+        let mut add: Option<Kind> = None;
+        let cat = self.frame.el_cat;
+        if cat == 99 {
+            if self.frame.el_mine.is_none() {
+                let mut v: Vec<_> = std::fs::read_dir(self.elements_dir()).map(|r| r.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "png")).collect()).unwrap_or_default();
+                v.sort();
+                self.frame.el_mine = Some(v);
+            }
+            ui.horizontal_wrapped(|ui| {
+                for p in self.frame.el_mine.clone().unwrap_or_default() {
+                    let key = p.to_string_lossy().into_owned();
+                    if !self.frame.el_thumbs.contains_key(&key) {
+                        if let Ok(img) = image::open(&p) {
+                            let t = image::imageops::thumbnail(&img.to_rgba8(), 48, 48);
+                            let ci = egui::ColorImage::from_rgba_unmultiplied([t.width() as usize, t.height() as usize], t.as_raw());
+                            self.frame.el_thumbs.insert(key.clone(), ctx.load_texture(&key, ci, Default::default()));
+                        }
+                    }
+                    if let Some(t) = self.frame.el_thumbs.get(&key) {
+                        if ui.add(egui::Button::image(egui::Image::new(t).fit_to_exact_size(vec2(44.0, 44.0)))).on_hover_text(p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()).clicked() {
+                            add = Some(Kind::Image { path: key });
+                        }
+                    }
+                }
+            });
+            ui.checkbox(&mut self.frame.el_remove_white, "Remove white background when importing");
+            if ui.button("Import element…").on_hover_text("PNG, JPG or SVG; kept in your library").clicked() {
+                self.import_element();
+            }
+        } else {
+            let cat_name = super::elements::CATEGORIES[cat.min(4)];
+            ui.horizontal_wrapped(|ui| {
+                for (name, c) in super::elements::BUILTIN.iter().filter(|(_, c)| *c == cat_name) {
+                    let _ = c;
+                    let key = format!("{name}{c1:?}{c2:?}");
+                    if !self.frame.el_thumbs.contains_key(&key) {
+                        if let Some(img) = super::elements::render(name, 56, c1, c2) {
+                            let ci = egui::ColorImage::from_rgba_unmultiplied([56, 56], img.as_raw());
+                            self.frame.el_thumbs.insert(key.clone(), ctx.load_texture(&key, ci, Default::default()));
+                        }
+                    }
+                    if let Some(t) = self.frame.el_thumbs.get(&key) {
+                        if ui.add(egui::Button::image(egui::Image::new(t).fit_to_exact_size(vec2(44.0, 44.0)))).on_hover_text(*name).clicked() {
+                            add = Some(Kind::Element { name: name.to_string(), color: c1, color2: c2 });
+                        }
+                    }
+                }
+            });
+        }
+        if let Some(k) = add {
+            self.add_layer(k);
+        }
+    }
+
+    fn import_element(&mut self) {
+        let Some(path) = rfd::FileDialog::new().add_filter("Picture", &["png", "jpg", "jpeg", "svg"]).pick_file() else { return };
+        let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let img = if ext == "svg" { std::fs::read(&path).ok().and_then(|d| super::elements::svg_to_image(&d, 800)) } else { image::open(&path).ok().map(|i| i.to_rgba8()) };
+        let Some(mut img) = img else {
+            self.status = "Could not read that picture".into();
+            return;
+        };
+        if self.frame.el_remove_white {
+            shapes::remove_white(&mut img, 18);
+        }
+        let dir = self.elements_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "element".into());
+        if img.save(dir.join(format!("{name}.png"))).is_ok() {
+            self.frame.el_mine = None;
+            self.frame.el_cat = 99;
+            self.status = format!("Saved {name} to your elements");
+        }
     }
 
     /// Turns a picture of a finished frame into a frame: the big white area in the middle
@@ -842,6 +968,21 @@ impl MagnetsUi {
                 }
                 if ch {
                     self.edit_layer("Shape", |l| l.kind = Kind::Shape { shape: sh, points: pt, fill: fl, stroke: st, width: wd, dash: da, rot: ro });
+                }
+            }
+            Kind::Element { name, color, color2 } => {
+                let (mut c1, mut c2) = (color, color2);
+                widgets::dim_text(ui, format!("Library element: {name}"));
+                ui.horizontal(|ui| {
+                    let a = ui.color_edit_button_srgb(&mut c1).changed();
+                    let b = ui.color_edit_button_srgb(&mut c2).changed();
+                    if a || b {
+                        self.edit_layer("Element colours", |l| l.kind = Kind::Element { name: name.clone(), color: c1, color2: c2 });
+                    }
+                });
+                let mut fx = l.fx;
+                if fx_controls(ui, &mut fx, false) {
+                    self.edit_layer("Element effects", |l| l.fx = fx);
                 }
             }
             Kind::Border { style, color, color2, width, inset, radius, seed } => {

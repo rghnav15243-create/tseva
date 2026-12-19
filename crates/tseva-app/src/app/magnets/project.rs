@@ -260,6 +260,8 @@ pub enum Kind {
     /// A border along the layer's edge: see `shapes::BORDER_NAMES`.
     Border { style: u8, color: [u8; 3], color2: [u8; 3], width: f32, inset: f32, radius: f32, seed: u32 },
     /// Shapes sprinkled over the layer's box, never over the photo area.
+    /// A built-in picture from the element library (see `elements::BUILTIN`).
+    Element { name: String, color: [u8; 3], color2: [u8; 3] },
     Scatter { shape: u8, count: u16, min: f32, max: f32, rot: f32, color: [u8; 3], seed: u32 },
 }
 
@@ -274,6 +276,7 @@ impl Kind {
             Kind::Shape { .. } => "Shape",
             Kind::Border { .. } => "Border",
             Kind::Scatter { .. } => "Scatter",
+            Kind::Element { .. } => "Element",
         }
     }
 }

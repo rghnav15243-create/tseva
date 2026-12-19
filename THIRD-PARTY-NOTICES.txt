@@ -37,3 +37,5 @@ assets/fonts/OFL-*.txt). Source: https://github.com/google/fonts (ofl/).
 
 tiny-skia (BSD-3-Clause) draws the frame shapes; qrcodegen (MIT) draws the
 guest upload QR code.
+
+resvg / usvg (Apache-2.0 OR MIT) render imported SVG elements.

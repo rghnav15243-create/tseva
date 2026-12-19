@@ -18,6 +18,7 @@ mod bidi;
 mod crop;
 pub mod color;
 pub mod engine;
+mod elements;
 mod event;
 mod event_extra;
 mod event_ui;

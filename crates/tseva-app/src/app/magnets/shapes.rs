@@ -161,6 +161,12 @@ pub fn draw_shape(img: &mut RgbaImage, b: (f32, f32, f32, f32), shape: u8, point
     });
 }
 
+/// A library element (see `elements`) drawn into the box.
+pub fn draw_element(img: &mut RgbaImage, b: (f32, f32, f32, f32), name: &str, c1: [u8; 3], c2: [u8; 3], opacity: f32) {
+    let (x, y, w, h) = b;
+    with_pixmap(img, x, y, w, h, 0.0, opacity, |pm, _| super::elements::draw(pm, name, pm.width() as f32, pm.height() as f32, c1, c2));
+}
+
 /// Points for glitter along a rectangle's edge: (x, y, radius, brightness), all from the seed.
 pub fn glitter_points(seed: u32, w: f32, h: f32, width: f32) -> Vec<(f32, f32, f32, f32)> {
     let mut r = Rng::new(seed);

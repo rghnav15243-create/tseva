@@ -296,6 +296,9 @@ pub struct Layer {
     /// Font name from `fonts` (empty = the default font).
     #[serde(default)]
     pub font: String,
+    /// Layers with the same non-zero number move and align together.
+    #[serde(default)]
+    pub group: u32,
 }
 
 /// Text effects of a layer (mm).
@@ -327,7 +330,7 @@ impl Default for Fx {
 
 impl Layer {
     pub fn new(name: &str, kind: Kind, x: f32, y: f32, w: f32, h: f32) -> Self {
-        Self { name: name.into(), kind, x, y, w, h, locked: false, visible: true, opacity: 1.0, fx: Fx::default(), font: String::new() }
+        Self { name: name.into(), kind, x, y, w, h, locked: false, visible: true, opacity: 1.0, fx: Fx::default(), font: String::new(), group: 0 }
     }
 }
 

@@ -26,6 +26,10 @@ pub struct FrameState {
     pub layer: Option<usize>,
     drag: Option<Drag>,
     guides: Vec<(bool, f32)>,
+    /// More layers selected along with `layer` (Ctrl+click in the list).
+    multi: Vec<usize>,
+    /// Layers copied with Ctrl+C, for pasting into any frame.
+    clip: Vec<Layer>,
     /// An imported frame picture waiting for Accept.
     pending: Option<Pending>,
 }
@@ -42,6 +46,60 @@ impl FrameState {
     pub fn open(&mut self, id: u64) {
         self.id = Some(id);
         self.layer = None;
+        self.multi.clear();
+    }
+}
+
+/// A tiny picture of what the layer is, for the layer list.
+fn layer_icon(ui: &mut egui::Ui, l: &Layer) {
+    let (r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+    let p = ui.painter_at(r);
+    let c = |rgb: [u8; 3]| Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+    p.rect_filled(r, 3.0, Color32::from_gray(90));
+    let i = r.shrink(3.0);
+    match &l.kind {
+        Kind::Photo { .. } => {
+            p.rect_filled(i, 1.0, Color32::from_rgb(110, 150, 200));
+            p.add(egui::Shape::convex_polygon(vec![i.left_bottom(), pos2(i.center().x, i.top() + 3.0), i.right_bottom()], Color32::from_rgb(70, 110, 70), Stroke::NONE));
+        }
+        Kind::Text { color, .. } => {
+            p.text(r.center(), egui::Align2::CENTER_CENTER, "T", egui::FontId::proportional(13.0), c(*color));
+        }
+        Kind::Rect { fill, stroke, .. } => {
+            if let Some(f) = fill {
+                p.rect_filled(i, 1.0, c(*f));
+            } else {
+                p.rect_stroke(i, 1.0, Stroke::new(1.5, c(*stroke)), egui::StrokeKind::Inside);
+            }
+        }
+        Kind::Shape { fill, stroke, shape, .. } => {
+            let col = c(fill.unwrap_or(*stroke));
+            match *shape {
+                1 => {
+                    p.circle_filled(r.center(), 6.0, col);
+                }
+                0 => {
+                    p.line_segment([i.left_center(), i.right_center()], Stroke::new(2.0, col));
+                }
+                _ => {
+                    p.text(r.center(), egui::Align2::CENTER_CENTER, "★", egui::FontId::proportional(13.0), col);
+                }
+            }
+        }
+        Kind::Border { color, .. } => {
+            p.rect_stroke(i, 2.0, Stroke::new(1.5, c(*color)), egui::StrokeKind::Inside);
+        }
+        Kind::Scatter { color, .. } => {
+            for (dx, dy) in [(-4.0, -3.0), (3.0, -4.0), (0.0, 1.0), (-3.0, 4.0), (4.0, 3.0)] {
+                p.circle_filled(r.center() + vec2(dx, dy), 1.5, c(*color));
+            }
+        }
+        Kind::Shadow { .. } => {
+            p.rect_filled(i.translate(vec2(1.5, 1.5)), 1.0, Color32::from_black_alpha(160));
+        }
+        Kind::Image { .. } => {
+            p.text(r.center(), egui::Align2::CENTER_CENTER, "▣", egui::FontId::proportional(13.0), Color32::from_gray(210));
+        }
     }
 }
 
@@ -174,6 +232,18 @@ impl MagnetsUi {
         if ctx.egui_wants_keyboard_input() {
             return;
         }
+        let (copy, paste) = ctx.input(|i| {
+            (
+                i.events.iter().any(|e| matches!(e, egui::Event::Copy)) || (i.modifiers.command && i.key_pressed(egui::Key::C)),
+                i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))) || (i.modifiers.command && i.key_pressed(egui::Key::V)),
+            )
+        });
+        if copy {
+            self.copy_layers();
+        }
+        if paste {
+            self.paste_layers();
+        }
         let (dx, dy, shift, del, dup) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::ArrowRight) as i32 - i.key_pressed(egui::Key::ArrowLeft) as i32,
@@ -185,10 +255,14 @@ impl MagnetsUi {
         });
         if dx != 0 || dy != 0 {
             let step = if shift { 1.0 } else { 0.1 };
-            self.edit_layer("Nudge layer", |l| {
-                if !l.locked {
-                    l.x += dx as f32 * step;
-                    l.y += dy as f32 * step;
+            let sel = self.selection();
+            self.edit_frame("Nudge layers", |f| {
+                for i in sel {
+                    let l = &mut f.layers[i];
+                    if !l.locked {
+                        l.x += dx as f32 * step;
+                        l.y += dy as f32 * step;
+                    }
                 }
             });
         }
@@ -198,6 +272,106 @@ impl MagnetsUi {
         if dup {
             self.duplicate_layer();
         }
+    }
+
+    /// The selected layers: the main one plus the Ctrl+clicked, bottom to top.
+    fn selection(&self) -> Vec<usize> {
+        let n = self.cur_frame().map_or(0, |f| f.layers.len());
+        let mut v: Vec<usize> = self.frame.layer.into_iter().chain(self.frame.multi.iter().copied()).filter(|i| *i < n).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    fn copy_layers(&mut self) {
+        let sel = self.selection();
+        if let Some(f) = self.cur_frame() {
+            let c: Vec<Layer> = sel.iter().map(|i| f.layers[*i].clone()).collect();
+            if !c.is_empty() {
+                self.frame.clip = c;
+                self.status = format!("Copied {} layer(s)", self.frame.clip.len());
+            }
+        }
+    }
+
+    fn paste_layers(&mut self) {
+        if self.frame.clip.is_empty() {
+            return;
+        }
+        let clip = self.frame.clip.clone();
+        let mut first = 0;
+        self.edit_frame("Paste layers", |f| {
+            first = f.layers.len();
+            for mut l in clip {
+                (l.x, l.y) = (l.x + 2.0, l.y + 2.0);
+                f.layers.push(l);
+            }
+        });
+        let n = self.frame.clip.len();
+        self.frame.layer = Some(first);
+        self.frame.multi = (first + 1..first + n).collect();
+    }
+
+    /// Align (0 left, 1 centre, 2 right, 3 top, 4 middle, 5 bottom), spread (6 across, 7 down),
+    /// group (8) or ungroup (9) the selected layers.
+    fn arrange(&mut self, op: u8) {
+        let sel = self.selection();
+        if sel.len() < 2 {
+            return;
+        }
+        self.edit_frame("Arrange layers", |f| {
+            let b = |f: &Frame| sel.iter().fold((f32::MAX, f32::MAX, f32::MIN, f32::MIN), |a, i| {
+                let l = &f.layers[*i];
+                (a.0.min(l.x), a.1.min(l.y), a.2.max(l.x + l.w), a.3.max(l.y + l.h))
+            });
+            let (x0, y0, x1, y1) = b(f);
+            match op {
+                0..=5 => {
+                    for i in &sel {
+                        let l = &mut f.layers[*i];
+                        match op {
+                            0 => l.x = x0,
+                            1 => l.x = (x0 + x1) / 2.0 - l.w / 2.0,
+                            2 => l.x = x1 - l.w,
+                            3 => l.y = y0,
+                            4 => l.y = (y0 + y1) / 2.0 - l.h / 2.0,
+                            _ => l.y = y1 - l.h,
+                        }
+                    }
+                }
+                6 | 7 if sel.len() > 2 => {
+                    let mut order = sel.clone();
+                    let key = |f: &Frame, i: usize| if op == 6 { f.layers[i].x } else { f.layers[i].y };
+                    order.sort_by(|a, c| key(f, *a).total_cmp(&key(f, *c)));
+                    let total: f32 = order.iter().map(|i| if op == 6 { f.layers[*i].w } else { f.layers[*i].h }).sum();
+                    let span = if op == 6 { x1 - x0 } else { y1 - y0 };
+                    let gap = (span - total) / (order.len() - 1) as f32;
+                    let mut at = if op == 6 { x0 } else { y0 };
+                    for i in order {
+                        let l = &mut f.layers[i];
+                        if op == 6 {
+                            l.x = at;
+                            at += l.w + gap;
+                        } else {
+                            l.y = at;
+                            at += l.h + gap;
+                        }
+                    }
+                }
+                8 => {
+                    let g = f.layers.iter().map(|l| l.group).max().unwrap_or(0) + 1;
+                    for i in &sel {
+                        f.layers[*i].group = g;
+                    }
+                }
+                9 => {
+                    for i in &sel {
+                        f.layers[*i].group = 0;
+                    }
+                }
+                _ => {}
+            }
+        });
     }
 
     fn delete_layer(&mut self) {
@@ -522,9 +696,20 @@ impl MagnetsUi {
                 if ui.checkbox(&mut vis, "").on_hover_text("Visible").changed() {
                     self.edit_frame("Show or hide layer", |f| f.layers[i].visible = vis);
                 }
-                let label = l.name.clone();
-                if ui.add(egui::Button::selectable(sel == Some(i), label)).on_hover_text(l.kind.label()).clicked() {
-                    sel = Some(i);
+                layer_icon(ui, l);
+                let label = if l.group > 0 { format!("{} [{}]", l.name, l.group) } else { l.name.clone() };
+                let on = sel == Some(i) || self.frame.multi.contains(&i);
+                if ui.add(egui::Button::selectable(on, label)).on_hover_text(format!("{} (Ctrl+click adds to the selection)", l.kind.label())).clicked() {
+                    if ui.input(|inp| inp.modifiers.command) && sel.is_some() {
+                        if let Some(p) = self.frame.multi.iter().position(|x| *x == i) {
+                            self.frame.multi.remove(p);
+                        } else if sel != Some(i) {
+                            self.frame.multi.push(i);
+                        }
+                    } else {
+                        sel = Some(i);
+                        self.frame.multi = if l.group > 0 { (0..n).filter(|j| *j != i && f.layers[*j].group == l.group).collect() } else { Vec::new() };
+                    }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.add_enabled(i > 0, egui::Button::new("↓").small()).on_hover_text("Send back").clicked() {
@@ -541,6 +726,23 @@ impl MagnetsUi {
             });
         }
         self.frame.layer = sel;
+        if !self.selection().is_empty() {
+            ui.add_space(4.0);
+            let many = self.selection().len() > 1;
+            ui.horizontal_wrapped(|ui| {
+                for (op, label, tip) in [(0u8, "⇤", "Align left"), (1, "↔", "Centre across"), (2, "⇥", "Align right"), (3, "⤒", "Align top"), (4, "↕", "Centre down"), (5, "⤓", "Align bottom"), (6, "⋯", "Spread evenly across"), (7, "⋮", "Spread evenly down")] {
+                    if ui.add_enabled(many, egui::Button::new(label).small()).on_hover_text(tip).clicked() {
+                        self.arrange(op);
+                    }
+                }
+                if ui.add_enabled(many, egui::Button::new("Group").small()).clicked() {
+                    self.arrange(8);
+                }
+                if ui.add_enabled(many, egui::Button::new("Ungroup").small()).clicked() {
+                    self.arrange(9);
+                }
+            });
+        }
         if let Some((a, b)) = swap {
             self.edit_frame("Reorder layers", |f| f.layers.swap(a, b));
             self.frame.layer = Some(b);
@@ -898,11 +1100,42 @@ impl MagnetsUi {
         }
         let trim = Rect::from_min_max(to_screen(0.0, 0.0), to_screen(mw, mh));
         p.rect_stroke(trim, 0.0, Stroke::new(1.0, Color32::WHITE), egui::StrokeKind::Middle);
+        // mm rulers along the top and left edges.
+        {
+            let bar = Color32::from_black_alpha(150);
+            p.rect_filled(Rect::from_min_max(canvas.min, pos2(canvas.max.x, canvas.min.y + 13.0)), 0.0, bar);
+            p.rect_filled(Rect::from_min_max(canvas.min, pos2(canvas.min.x + 13.0, canvas.max.y)), 0.0, bar);
+            let font = egui::FontId::proportional(9.0);
+            for mm in 0..=(mw.max(mh).ceil() as i32) {
+                let len = if mm % 10 == 0 { 9.0 } else if mm % 5 == 0 { 6.0 } else { 3.0 };
+                if k < 3.0 && mm % 5 != 0 {
+                    continue;
+                }
+                let t = Stroke::new(1.0, Color32::from_white_alpha(200));
+                if (mm as f32) <= mw {
+                    let x = to_screen(mm as f32, 0.0).x;
+                    p.line_segment([pos2(x, canvas.min.y), pos2(x, canvas.min.y + len)], t);
+                    if mm % 10 == 0 && mm > 0 {
+                        p.text(pos2(x + 2.0, canvas.min.y + 1.0), egui::Align2::LEFT_TOP, mm.to_string(), font.clone(), Color32::WHITE);
+                    }
+                }
+                if (mm as f32) <= mh {
+                    let y = to_screen(0.0, mm as f32).y;
+                    p.line_segment([pos2(canvas.min.x, y), pos2(canvas.min.x + len, y)], t);
+                    if mm % 10 == 0 && mm > 0 {
+                        p.text(pos2(canvas.min.x + 1.0, y + 1.0), egui::Align2::LEFT_TOP, mm.to_string(), font.clone(), Color32::WHITE);
+                    }
+                }
+            }
+        }
         let sf = Rect::from_min_max(to_screen(safe, safe), to_screen(mw - safe, mh - safe));
         p.add(egui::Shape::dashed_line(&[sf.left_top(), sf.right_top(), sf.right_bottom(), sf.left_bottom(), sf.left_top()], Stroke::new(1.0, Color32::from_rgb(90, 200, 250)), 6.0, 4.0));
         // Selection and handles.
         let sel = self.frame.layer.filter(|i| *i < frame.layers.len());
         let rect_of = |l: &Layer| Rect::from_min_max(to_screen(l.x, l.y), to_screen(l.x + l.w, l.y + l.h));
+        for j in self.frame.multi.iter().filter(|j| **j < frame.layers.len()) {
+            p.rect_stroke(rect_of(&frame.layers[*j]), 0.0, Stroke::new(1.0, Color32::from_rgb(250, 200, 80)), egui::StrokeKind::Middle);
+        }
         if let Some(i) = sel {
             let r = rect_of(&frame.layers[i]);
             p.rect_stroke(r, 0.0, Stroke::new(1.5, theme::ACCENT), egui::StrokeKind::Middle);

@@ -368,6 +368,44 @@ pub fn find_photo_area(img: &mut RgbaImage, tol: u8, feather: u32) -> Option<(u3
     Some((x0, y0, x1 - x0 + 1, y1 - y0 + 1))
 }
 
+/// The bounding box (x, y, w, h) of the biggest see-through region of a picture, if it is big
+/// enough (5% of the picture) to be a photo area.
+pub fn largest_transparent(img: &RgbaImage) -> Option<(u32, u32, u32, u32)> {
+    let (w, h) = img.dimensions();
+    let mut seen = vec![false; (w * h) as usize];
+    let mut best: Option<(u64, (u32, u32, u32, u32))> = None;
+    for sy in 0..h {
+        for sx in 0..w {
+            let i = (sy * w + sx) as usize;
+            if seen[i] || img.get_pixel(sx, sy)[3] >= 24 {
+                continue;
+            }
+            seen[i] = true;
+            let mut stack = vec![(sx, sy)];
+            let (mut x0, mut y0, mut x1, mut y1, mut n) = (sx, sy, sx, sy, 0u64);
+            while let Some((x, y)) = stack.pop() {
+                n += 1;
+                (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+                for (dx, dy) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
+                    let (nx, ny) = (x as i32 + dx, y as i32 + dy);
+                    if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
+                        continue;
+                    }
+                    let j = (ny as u32 * w + nx as u32) as usize;
+                    if !seen[j] && img.get_pixel(nx as u32, ny as u32)[3] < 24 {
+                        seen[j] = true;
+                        stack.push((nx as u32, ny as u32));
+                    }
+                }
+            }
+            if best.is_none_or(|b| n > b.0) {
+                best = Some((n, (x0, y0, x1 - x0 + 1, y1 - y0 + 1)));
+            }
+        }
+    }
+    best.filter(|b| b.0 * 20 >= w as u64 * h as u64).map(|b| b.1)
+}
+
 /// Makes near-white pixels transparent (for imported clip-art on a white page).
 pub fn remove_white(img: &mut RgbaImage, tol: u8) {
     for p in img.pixels_mut() {
@@ -420,6 +458,23 @@ mod tests {
         find_photo_area(&mut img, 10, 3).unwrap();
         let (a1, a2, a3) = (img.get_pixel(9, 30)[3], img.get_pixel(8, 30)[3], img.get_pixel(7, 30)[3]);
         assert!(a1 < a2 && a2 < a3 && a3 < 255, "{a1} {a2} {a3}");
+    }
+
+    #[test]
+    fn the_biggest_see_through_part_is_the_photo_area() {
+        let mut img = RgbaImage::from_pixel(100, 100, Rgba([30, 40, 90, 255]));
+        for y in 20..80 {
+            for x in 20..80 {
+                img.put_pixel(x, y, Rgba([0, 0, 0, 0]));
+            }
+        }
+        for y in 0..4 {
+            for x in 0..4 {
+                img.put_pixel(x, y, Rgba([0, 0, 0, 0]));
+            }
+        }
+        assert_eq!(largest_transparent(&img), Some((20, 20, 60, 60)));
+        assert_eq!(largest_transparent(&RgbaImage::from_pixel(10, 10, Rgba([1, 1, 1, 255]))), None);
     }
 
     #[test]

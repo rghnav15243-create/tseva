@@ -293,6 +293,9 @@ pub struct Layer {
     /// Text effects.
     #[serde(default)]
     pub fx: Fx,
+    /// Font name from `fonts` (empty = the default font).
+    #[serde(default)]
+    pub font: String,
 }
 
 /// Text effects of a layer (mm).
@@ -315,7 +318,7 @@ impl Default for Fx {
 
 impl Layer {
     pub fn new(name: &str, kind: Kind, x: f32, y: f32, w: f32, h: f32) -> Self {
-        Self { name: name.into(), kind, x, y, w, h, locked: false, visible: true, opacity: 1.0, fx: Fx::default() }
+        Self { name: name.into(), kind, x, y, w, h, locked: false, visible: true, opacity: 1.0, fx: Fx::default(), font: String::new() }
     }
 }
 

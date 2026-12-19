@@ -26,6 +26,16 @@ pub struct FrameState {
     pub layer: Option<usize>,
     drag: Option<Drag>,
     guides: Vec<(bool, f32)>,
+    /// An imported frame picture waiting for Accept.
+    pending: Option<Pending>,
+}
+
+struct Pending {
+    path: std::path::PathBuf,
+    img: image::RgbaImage,
+    area: Option<(u32, u32, u32, u32)>,
+    note: &'static str,
+    tex: Option<egui::TextureHandle>,
 }
 
 impl FrameState {
@@ -99,7 +109,47 @@ impl MagnetsUi {
             }
             self.frame_canvas(ctx, ui);
         });
+        self.import_dialog(ctx);
         self.frame_keys(ctx);
+    }
+
+    fn import_dialog(&mut self, ctx: &egui::Context) {
+        let Some(p) = &mut self.frame.pending else { return };
+        if p.tex.is_none() {
+            let (w, h) = p.img.dimensions();
+            let k = (720.0 / w as f32).min(1.0);
+            let small = image::imageops::resize(&p.img, (w as f32 * k) as u32, (h as f32 * k) as u32, image::imageops::FilterType::Triangle);
+            let ci = egui::ColorImage::from_rgba_unmultiplied([small.width() as usize, small.height() as usize], small.as_raw());
+            p.tex = Some(ctx.load_texture("frame_import", ci, Default::default()));
+        }
+        let mut accept = false;
+        let mut cancel = false;
+        egui::Modal::new(egui::Id::unique("frame_import")).show(ctx, |ui| {
+            ui.set_width(740.0);
+            ui.label(RichText::new("Import frame image").size(16.0).strong());
+            widgets::dim_text(ui, p.note);
+            if let Some(t) = &p.tex {
+                let size = t.resolution_vec2();
+                let (r, _) = ui.allocate_exact_size(size, Sense::hover());
+                let pt = ui.painter_at(r);
+                pt.rect_filled(r, 0.0, Color32::from_gray(120));
+                pt.image(t.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                if let Some((x, y, w, h)) = p.area {
+                    let (iw, ih) = p.img.dimensions();
+                    let a = Rect::from_min_size(r.min + vec2(x as f32 / iw as f32 * size.x, y as f32 / ih as f32 * size.y), vec2(w as f32 / iw as f32 * size.x, h as f32 / ih as f32 * size.y));
+                    pt.rect_stroke(a, 0.0, Stroke::new(2.0, Color32::from_rgb(255, 80, 80)), egui::StrokeKind::Inside);
+                }
+            }
+            ui.horizontal(|ui| {
+                accept = ui.button("Accept").clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if cancel {
+            self.frame.pending = None;
+        } else if accept {
+            self.accept_import();
+        }
     }
 
     fn frame_keys(&mut self, ctx: &egui::Context) {
@@ -349,26 +399,37 @@ impl MagnetsUi {
             return;
         };
         let mut rgba = img.to_rgba8();
-        let area = shapes::find_photo_area(&mut rgba, 14, 2);
-        let (iw, ih) = rgba.dimensions();
+        // Already see-through: use that part. Otherwise look for a big white middle.
+        let (area, note) = if let Some(a) = shapes::largest_transparent(&rgba) {
+            (Some(a), "Photo area: the see-through part of the picture")
+        } else if let Some(a) = shapes::find_photo_area(&mut rgba, 14, 2) {
+            (Some(a), "Photo area: the white middle, made see-through")
+        } else {
+            (None, "No photo area found; the picture is used as it is")
+        };
+        self.frame.pending = Some(Pending { path: path.to_path_buf(), img: rgba, area, note, tex: None });
+    }
+
+    pub(super) fn accept_import(&mut self) {
+        let Some(p) = self.frame.pending.take() else { return };
+        let (iw, ih) = p.img.dimensions();
         let (a, b) = self.project.settings.size();
         let (w, h) = if iw >= ih { (a.max(b), a.min(b)) } else { (a.min(b), a.max(b)) };
         let tmp = std::env::temp_dir().join(format!("tseva-frame-{}.png", std::process::id()));
-        if rgba.save(&tmp).is_err() {
+        if p.img.save(&tmp).is_err() {
             return;
         }
         let stored = self.store_asset(&tmp);
         let _ = std::fs::remove_file(&tmp);
         let Some(stored) = stored else { return };
         let mut layers = Vec::new();
-        if let Some((x, y, bw, bh)) = area {
+        if let Some((x, y, bw, bh)) = p.area {
             let (sx, sy) = (w / iw as f32, h / ih as f32);
             layers.push(Layer::new("Photo", Kind::Photo { radius: 0.0 }, x as f32 * sx, y as f32 * sy, bw as f32 * sx, bh as f32 * sy));
-        } else {
-            self.status = "No white photo area found; the picture is used as it is".into();
         }
+        self.status = p.note.into();
         layers.push(Layer::new("Frame picture", Kind::Image { path: stored }, 0.0, 0.0, w, h));
-        let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Imported frame".into());
+        let name = p.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Imported frame".into());
         let id = self.lib.add(Frame { id: 0, name, category: "Imported".into(), design: (w, h), landscape_variant: None, layers });
         self.frame.open(id);
         self.lib_changed();
@@ -662,6 +723,34 @@ impl MagnetsUi {
                 if ch {
                     self.edit_layer("Edit text", |l| l.kind = Kind::Text { text: t, size: sz, color: col, align: al, bold: bo });
                 }
+                // Font picker: Hebrew-capable fonts first.
+                super::fonts::warm();
+                let cur = if l.font.is_empty() { "Default".to_string() } else { l.font.clone() };
+                egui::ComboBox::from_label("Font").selected_text(cur).width(190.0).show_ui(ui, |ui| {
+                    if ui.selectable_label(l.font.is_empty(), "Default").clicked() {
+                        self.edit_layer("Font", |l| l.font.clear());
+                    }
+                    match super::fonts::list() {
+                        None => {
+                            ui.label("Looking for fonts…");
+                            ui.ctx().request_repaint();
+                        }
+                        Some(list) => {
+                            let mut shown_other = false;
+                            for i in list {
+                                if !i.hebrew && !shown_other {
+                                    shown_other = true;
+                                    ui.separator();
+                                    widgets::dim_text(ui, "No Hebrew letters");
+                                }
+                                if ui.selectable_label(l.font == i.name, &i.name).clicked() {
+                                    let n = i.name.clone();
+                                    self.edit_layer("Font", |l| l.font = n);
+                                }
+                            }
+                        }
+                    }
+                });
                 let mut fx = l.fx;
                 let mut fch = false;
                 ui.horizontal(|ui| {

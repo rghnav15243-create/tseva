@@ -21,6 +21,7 @@ pub mod engine;
 mod event;
 mod event_extra;
 mod event_ui;
+mod fonts;
 mod frame;
 mod grid;
 mod ingest;
@@ -1075,6 +1076,7 @@ impl MagnetsUi {
                 let up = std::path::Path::new(r"C:\Users\User\.claude\uploads\fa31fbff-1821-4c93-ac6b-94a248215068\c1cbb72a-image.png");
                 if up.exists() {
                     self.import_frame_path(up);
+                    self.accept_import();
                     id = self.frame.id;
                 }
             }

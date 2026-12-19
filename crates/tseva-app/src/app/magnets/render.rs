@@ -308,7 +308,7 @@ fn wrap(f: &FontRef, size: f32, text: &str, max: f32, bold: bool) -> Vec<String>
 }
 
 fn draw_text(img: &mut RgbaImage, m: Map, l: &Layer, spec: &Spec, text: &str, size_mm: f32, color: [u8; 3], align: u8, bold: bool) {
-    let Some(f) = font() else { return };
+    let Some(f) = super::fonts::named(&l.font).or_else(font) else { return };
     let text = expand_tokens(text, spec);
     if text.trim().is_empty() {
         return;

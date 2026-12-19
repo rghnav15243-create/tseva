@@ -32,6 +32,8 @@ pub struct Analysis {
     pub detail: f32,
     pub luma: f32,
     pub full: (u32, u32),
+    /// Share of the pixels that are blown out (all channels 250 or more), 0..1.
+    pub clipped: f32,
 }
 
 pub fn tier_of(edge: u32) -> usize {
@@ -312,7 +314,19 @@ fn analyse(sh: &Shared, p: &Photo) -> Analysis {
         Some(None) => (Vec::new(), true),
         None => (Vec::new(), false),
     };
-    Analysis { faces, faces_known, detail: a.detail, luma: a.mean_luma, full: p.full }
+    Analysis { faces, faces_known, detail: a.detail, luma: a.mean_luma, full: p.full, clipped: clipped_share(&p.img) }
+}
+
+/// Share of pixels with all three channels at 250 or more (every 2nd pixel is looked at).
+pub fn clipped_share(img: &RgbImage) -> f32 {
+    let (mut n, mut hot) = (0u32, 0u32);
+    for p in img.pixels().step_by(2) {
+        n += 1;
+        if p[0] >= 250 && p[1] >= 250 && p[2] >= 250 {
+            hot += 1;
+        }
+    }
+    if n == 0 { 0.0 } else { hot as f32 / n as f32 }
 }
 
 /// Full-quality art for export and print: decodes only as much of the photo as the size needs.

@@ -36,6 +36,10 @@ pub struct Spec {
     /// The canvas includes the bleed (export, print); else just the trim area.
     pub with_bleed: bool,
     pub part: Part,
+    /// Normalise the exposure of the photo.
+    pub auto_exp: bool,
+    /// Enlarge with a sharper filter.
+    pub upscale: bool,
 }
 
 impl Spec {
@@ -55,6 +59,8 @@ impl Spec {
             event: p.event.clone(),
             with_bleed,
             part,
+            auto_exp: m.auto_exp,
+            upscale: m.upscale,
         }
     }
 
@@ -69,7 +75,8 @@ impl Spec {
 }
 
 pub fn frame_of<'a>(m: &'a Magnet, lib: &'a FrameLib) -> Option<&'a Frame> {
-    m.detached.as_ref().or_else(|| m.frame.and_then(|id| lib.get(id)))
+    // A landscape photo uses the frame's landscape variant when it has one.
+    m.detached.as_ref().or_else(|| m.frame.and_then(|id| lib.get(id)).map(|f| if m.land { f.landscape_variant.and_then(|v| lib.get(v)).unwrap_or(f) } else { f }))
 }
 
 /// The frame's layers moved and scaled from the size it was drawn for to `size`.
@@ -303,9 +310,13 @@ fn draw_text(img: &mut RgbaImage, m: Map, l: &Layer, spec: &Spec, text: &str, si
     let sf = f.as_scaled(PxScale::from(size));
     let lh = sf.height() + sf.line_gap();
     let lines = wrap(&f, size, &text, w, bold);
+    // Hebrew and Arabic text is turned into the order it is seen in, and sits on the right.
+    let align = if align == 0 && super::bidi::is_rtl(&text) { 2 } else { align };
     // Vertically centred in the layer's box.
     let top = y + (h - lh * lines.len() as f32) / 2.0;
     for (li, line) in lines.iter().enumerate() {
+        let shown = super::bidi::visual(line);
+        let line = &shown;
         let lw = line_width(&f, size, line, bold);
         let mut gx = match align {
             0 => x,
@@ -418,7 +429,7 @@ fn draw_image(img: &mut RgbaImage, m: Map, l: &Layer, path: &str) {
 }
 
 /// Draws the photo (turned already) into the placeholder `area` (px).
-fn draw_photo(img: &mut RgbaImage, photo: &RgbImage, area: (f32, f32, f32, f32), radius: f32, crop: &Crop, opacity: f32, filter: FilterType) {
+fn draw_photo(img: &mut RgbaImage, photo: &RgbImage, area: (f32, f32, f32, f32), radius: f32, crop: &Crop, opacity: f32, filter: FilterType, upscale: bool) {
     let (iw, ih) = (photo.width() as f32, photo.height() as f32);
     let (ax, ay, aw, ah) = area;
     let (dest, src) = if crop.fit {
@@ -434,7 +445,14 @@ fn draw_photo(img: &mut RgbaImage, photo: &RgbImage, area: (f32, f32, f32, f32),
     let (dx, dy) = (dest.0.round() as i32, dest.1.round() as i32);
     let (dw, dh) = ((dest.2.round() as u32).max(1), (dest.3.round() as u32).max(1));
     let part = imageops::crop_imm(photo, src.0, src.1, src.2, src.3).to_image();
-    let part = if part.dimensions() == (dw, dh) { part } else { imageops::resize(&part, dw, dh, filter) };
+    let part = if part.dimensions() == (dw, dh) {
+        part
+    } else if upscale && dw > src.2 {
+        // Too few pixels: the best filter, then a light sharpen to bring the edges back.
+        imageops::unsharpen(&imageops::resize(&part, dw, dh, FilterType::Lanczos3), 0.7, 1)
+    } else {
+        imageops::resize(&part, dw, dh, filter)
+    };
     let (cx, cy, hw, hh) = (ax + aw / 2.0, ay + ah / 2.0, aw / 2.0, ah / 2.0);
     for (x, y, p) in part.enumerate_pixels() {
         let (px, py) = (dx + x as i32, dy + y as i32);
@@ -465,11 +483,14 @@ pub fn render(spec: &Spec, photo: Option<&RgbImage>, w_px: u32, h_px: u32, q: Qu
     }
     let first_photo = spec.layers.iter().position(|l| l.visible && matches!(l.kind, Kind::Photo { .. }));
     let filter = if q == Quality::Fast { FilterType::Triangle } else { FilterType::Lanczos3 };
-    let oriented = photo.map(|p| orient(p, &spec.crop));
+    let oriented = photo.map(|p| {
+        let o = orient(p, &spec.crop);
+        if spec.auto_exp { std::borrow::Cow::Owned(auto_levels(&o)) } else { o }
+    });
     let draw_main = |img: &mut RgbaImage, area: (f32, f32, f32, f32), radius_mm: f32, opacity: f32| {
         if let Some(p) = &oriented {
             let a = m.rect(area.0, area.1, area.2, area.3);
-            draw_photo(img, p, a, radius_mm * m.k(), &spec.crop, opacity, filter);
+            draw_photo(img, p, a, radius_mm * m.k(), &spec.crop, opacity, filter, spec.upscale);
         }
     };
     // The photo's place in the layer order; without a photo layer it comes first, full size.
@@ -533,6 +554,47 @@ pub fn render(spec: &Spec, photo: Option<&RgbImage>, w_px: u32, h_px: u32, q: Qu
     img
 }
 
+/// A quick exposure fix: stretches the tones between the 1st and 99.5th percentile, then
+/// lifts or lowers the middle so the average sits near a pleasant 45 %.
+pub fn auto_levels(img: &RgbImage) -> RgbImage {
+    let mut hist = [0u32; 256];
+    let step = ((img.width() as usize * img.height() as usize) / 40000).max(1);
+    let mut n = 0u32;
+    for p in img.pixels().step_by(step) {
+        let l = (p[0] as u32 * 54 + p[1] as u32 * 183 + p[2] as u32 * 19) >> 8;
+        hist[l.min(255) as usize] += 1;
+        n += 1;
+    }
+    if n == 0 {
+        return img.clone();
+    }
+    let pct = |q: f32| {
+        let want = (n as f32 * q) as u32;
+        let mut acc = 0;
+        for (i, h) in hist.iter().enumerate() {
+            acc += h;
+            if acc > want {
+                return i as f32;
+            }
+        }
+        255.0
+    };
+    let (lo, hi) = (pct(0.01), pct(0.995));
+    if hi - lo < 24.0 {
+        return img.clone();
+    }
+    let mean: f32 = hist.iter().enumerate().map(|(i, h)| ((i as f32 - lo) / (hi - lo)).clamp(0.0, 1.0) * *h as f32).sum::<f32>() / n as f32;
+    let g = if mean > 0.02 && mean < 0.98 { (0.45f32.ln() / mean.ln()).clamp(0.6, 1.6) } else { 1.0 };
+    let lut: Vec<u8> = (0..256).map(|v| (((v as f32 - lo) / (hi - lo)).clamp(0.0, 1.0).powf(g) * 255.0 + 0.5) as u8).collect();
+    let mut out = img.clone();
+    for p in out.pixels_mut() {
+        for c in p.0.iter_mut() {
+            *c = lut[*c as usize];
+        }
+    }
+    out
+}
+
 /// Flattens on the magnet's background colour.
 pub fn flatten(img: &RgbaImage, bg: [u8; 3]) -> RgbImage {
     let mut out = RgbImage::new(img.width(), img.height());
@@ -578,6 +640,8 @@ mod tests {
             event: "Party".into(),
             with_bleed: true,
             part: Part::All,
+            auto_exp: false,
+            upscale: false,
         }
     }
 
@@ -595,6 +659,31 @@ mod tests {
         assert_eq!([mid[0], mid[1], mid[2]], [200, 0, 0]);
         let edge = img.get_pixel(w / 2, h - 3);
         assert_eq!([edge[0], edge[1], edge[2]], [0, 0, 255]);
+    }
+
+    #[test]
+    fn auto_levels_brightens_a_dark_photo_and_leaves_a_flat_one() {
+        let mut dark = RgbImage::from_pixel(64, 64, image::Rgb([20, 20, 20]));
+        for x in 0..64 {
+            for y in 0..8 {
+                dark.put_pixel(x, y, image::Rgb([90, 90, 90]));
+            }
+        }
+        let fixed = auto_levels(&dark);
+        let mean = |i: &RgbImage| i.pixels().map(|p| p[0] as u32).sum::<u32>() / (64 * 64);
+        assert!(mean(&fixed) > mean(&dark));
+        let flat = RgbImage::from_pixel(8, 8, image::Rgb([100, 100, 100]));
+        assert_eq!(auto_levels(&flat), flat);
+    }
+
+    #[test]
+    fn hebrew_text_draws_from_the_right() {
+        let layer = Layer::new("t", Kind::Text { text: "שלום".into(), size: 6.0, color: [0, 0, 0], align: 0, bold: false }, 0.0, 30.0, 50.0, 10.0);
+        let img = render(&spec(vec![layer]), None, 200, 280, Quality::Fast);
+        if font().is_some_and(|f| f.glyph_id('ש').0 != 0) {
+            let dark_x: Vec<u32> = img.enumerate_pixels().filter(|(_, _, p)| p[0] < 100).map(|(x, _, _)| x).collect();
+            assert!(!dark_x.is_empty() && *dark_x.iter().min().unwrap() > 100);
+        }
     }
 
     #[test]

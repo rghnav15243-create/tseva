@@ -185,6 +185,7 @@ impl MagnetsUi {
                     name: "New frame".into(),
                     category: "My frames".into(),
                     design: (w, h),
+                    landscape_variant: None,
                     layers: vec![Layer::new("Photo", Kind::Photo { radius: 0.0 }, w * 0.08, h * 0.06, w * 0.84, h * 0.7)],
                 });
                 self.frame.open(id);
@@ -237,6 +238,24 @@ impl MagnetsUi {
                 let mut c = f.category.clone();
                 if ui.add(egui::TextEdit::singleline(&mut c).desired_width(130.0)).changed() {
                     self.edit_frame("Edit category", |f| f.category = c);
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Landscape variant").on_hover_text("Photos that are wider than tall use this frame instead");
+                let cur = f.landscape_variant.and_then(|v| self.lib.get(v)).map_or("None".to_string(), |v| v.name.clone());
+                let mut pick = None;
+                egui::ComboBox::from_id_salt("frame_landscape").width(130.0).selected_text(cur).show_ui(ui, |ui| {
+                    if ui.selectable_label(f.landscape_variant.is_none(), "None").clicked() {
+                        pick = Some(None);
+                    }
+                    for o in self.lib.frames.iter().filter(|o| o.id != f.id) {
+                        if ui.selectable_label(f.landscape_variant == Some(o.id), &o.name).clicked() {
+                            pick = Some(Some(o.id));
+                        }
+                    }
+                });
+                if let Some(v) = pick {
+                    self.edit_frame("Landscape variant", |f| f.landscape_variant = v);
                 }
             });
             ui.horizontal_wrapped(|ui| {
@@ -294,7 +313,7 @@ impl MagnetsUi {
         layers.push(Layer::new("Photo", Kind::Photo { radius: 0.0 }, hole.0 * w, hole.1 * h, hole.2 * w, hole.3 * h));
         layers.push(Layer::new("Overlay", Kind::Image { path: stored }, 0.0, 0.0, w, h));
         let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Overlay".into());
-        let id = self.lib.add(Frame { id: 0, name, category: "Imported".into(), design: (w, h), layers });
+        let id = self.lib.add(Frame { id: 0, name, category: "Imported".into(), design: (w, h), landscape_variant: None, layers });
         self.frame.open(id);
         self.lib_changed();
         self.changed("Import frame");

@@ -29,6 +29,7 @@ ab_glyph = "0.2"
 rfd = "0.18"
 blake3 = "1"
 dirs = "7"
+qrcodegen = "1"
 
 [build-dependencies]
 embed-resource = "3"

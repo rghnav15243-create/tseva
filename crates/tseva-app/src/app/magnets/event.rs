@@ -5,13 +5,21 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Rect, RichText, Sense};
+use tseva_print as tp;
 
 use super::engine::Prio;
-use super::project::{self, Cutter, EventSetup, PrintLog, Status};
+use super::ingest::{self, Arrival, Ingest};
+use super::operator::{self, Act};
+use super::orders::{self, Group, SheetPlan};
+use super::printq::{self, Hub, HouseArt, HOUSE_ID};
+use super::project::{self, Cutter, EventSetup, PrintLog, PrinterRole, Status};
+use super::upload::UploadServer;
 use super::{is_photo, MagnetsUi};
 use crate::theme;
 use crate::widgets;
@@ -22,20 +30,44 @@ pub enum Screen {
     Setup,
     Live,
     Report,
+    Sources,
+    Kiosk,
+    Costs,
+    History,
 }
 
-/// The print job that is running (kept so a failed one can be retried).
-pub struct Inflight {
-    pick: Vec<u64>,
+/// A print job on its way: kept until it has printed, so it can be retried or sent to
+/// another printer.
+pub struct EJob {
+    /// Magnets that count as printed when it is done.
     mark: Vec<u64>,
-    over: HashMap<u64, u32>,
+    /// Spoiled magnets this job prints again.
+    spoil: Vec<u64>,
     reprint: bool,
+    layout: tp::Layout,
+    opts: tp::LayoutOptions,
+    art: Arc<HouseArt>,
+    size: (f32, f32),
+    sheets: u32,
+    slots: u32,
+    magnets: u32,
+    copies: u32,
+    dpi: f32,
+    printer: usize,
+    tried: Vec<usize>,
+    attempts: u32,
 }
 
 /// The "fill the empty slots" question before a partial sheet is printed.
 pub struct FillDlg {
     pub empty: u32,
     pub choice: u8,
+}
+
+/// What the operator is asked a PIN for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PinAsk {
+    Unlock,
 }
 
 pub struct EventState {
@@ -52,7 +84,34 @@ pub struct EventState {
     pub last_added: Vec<u64>,
     /// The printer reported a problem; the queue waits for Retry.
     pub paused: Option<String>,
-    inflight: Option<Inflight>,
+    /// Print jobs that have not finished, by id.
+    jobs: HashMap<u64, EJob>,
+    next_job: u64,
+    /// The job that failed everywhere and waits for Retry.
+    failed: Option<u64>,
+    /// Magnets that are in a job that has not finished (not in the queue any more).
+    pub busy: HashSet<u64>,
+    hub: Option<Hub>,
+    /// Told to the operator: a sheet went to another printer.
+    pub notice: Option<String>,
+    pub ingest: Option<Ingest>,
+    pub upload: Option<UploadServer>,
+    pub upload_msg: String,
+    pub qr: Vec<Vec<bool>>,
+    /// Sources screen shows made-up data (screenshots).
+    pub demo_sources: bool,
+    /// Operator lock.
+    pub locked: bool,
+    pub pin_ask: Option<PinAsk>,
+    pub pin_buf: String,
+    pub pin_new: String,
+    pub pin_msg: String,
+    pub prev_light: Option<bool>,
+    pub preview_rect: Option<Rect>,
+    pub key_wait: Option<Act>,
+    pub key_msg: String,
+    pub hist_q: String,
+    pub new_watch: String,
     cull_tx: Option<Sender<(u64, PathBuf)>>,
     cull_rx: Option<Receiver<(u64, Option<tseva_cull::Analysis>)>>,
     cull: HashMap<u64, tseva_cull::Analysis>,
@@ -81,7 +140,28 @@ impl Default for EventState {
             resume: false,
             last_added: Vec::new(),
             paused: None,
-            inflight: None,
+            jobs: HashMap::new(),
+            next_job: 1,
+            failed: None,
+            busy: HashSet::new(),
+            hub: None,
+            notice: None,
+            ingest: None,
+            upload: None,
+            upload_msg: String::new(),
+            qr: Vec::new(),
+            demo_sources: false,
+            locked: false,
+            pin_ask: None,
+            pin_buf: String::new(),
+            pin_new: String::new(),
+            pin_msg: String::new(),
+            prev_light: None,
+            preview_rect: None,
+            key_wait: None,
+            key_msg: String::new(),
+            hist_q: String::new(),
+            new_watch: String::new(),
             cull_tx: None,
             cull_rx: None,
             cull: HashMap::new(),
@@ -143,7 +223,7 @@ impl MagnetsUi {
     /// with their own size are left out.
     pub fn pending(&self) -> Vec<u64> {
         let size = self.project.settings.size();
-        self.project.magnets.iter().filter(|m| m.decision == 1 && m.printed_n == 0 && m.qty > 0 && !m.hidden && self.project.settings_of(m).size() == size).map(|m| m.uid).collect()
+        self.project.magnets.iter().filter(|m| m.decision == 1 && m.printed_n == 0 && m.qty > 0 && !m.hidden && !self.event.busy.contains(&m.uid) && self.project.settings_of(m).size() == size).map(|m| m.uid).collect()
     }
 
     pub fn pending_copies(&self) -> u32 {
@@ -186,7 +266,13 @@ impl MagnetsUi {
         // Photos already in the folder are not new, unless this is a resumed event and they
         // have no magnet yet (they arrived while the app was closed).
         let have: HashSet<PathBuf> = self.project.magnets.iter().map(|m| PathBuf::from(&m.path)).collect();
-        self.event.known = if resume { have } else { list_photos(&self.event.folder).into_iter().map(|p| p.0).collect() };
+        self.event.known = if resume { have } else { self.watch_dirs().iter().flat_map(|d| list_photos(d)).map(|p| p.0).collect() };
+        let dir = self.incoming_dir();
+        if !resume {
+            let _ = std::fs::remove_file(dir.join("seen.txt"));
+        }
+        self.event.ingest = Some(Ingest::start(dir, self.ctx.clone()));
+        self.event.busy.clear();
         self.event.watching.clear();
         self.event.active = true;
         self.event.resume = false;
@@ -215,6 +301,10 @@ impl MagnetsUi {
 
     pub fn end_event(&mut self) {
         self.event.active = false;
+        // The guest upload server and the card watcher stop with the event.
+        self.event.upload = None;
+        self.event.ingest = None;
+        self.event.qr.clear();
         self.project.ev.on = false;
         self.event.screen = Screen::Report;
         self.event_saved("End event");
@@ -263,12 +353,28 @@ impl MagnetsUi {
 
     // ------------------------------------------------------------ arrivals and bursts
 
+    /// The folders that are watched: the hot folder and the extra ones.
+    pub fn watch_dirs(&self) -> Vec<String> {
+        let mut v = vec![self.event.folder.clone()];
+        v.extend(self.project.ev.watch.iter().cloned());
+        v.retain(|d| !d.trim().is_empty());
+        v
+    }
+
+    /// Where copies from cards and guest uploads of this event are kept.
+    pub fn incoming_dir(&self) -> PathBuf {
+        let name = if self.project.event.trim().is_empty() { self.project.name.clone() } else { self.project.event.clone() };
+        project::dir(&self.data).join("incoming").join(super::layout_ui::sanitize(&name))
+    }
+
     pub fn poll_event(&mut self, ctx: &egui::Context) {
         self.poll_cull();
         self.poll_warm();
-        self.finish_print();
+        self.poll_print();
+        self.booth_theme(ctx);
         self.guest_screen(ctx);
-        if self.project.ev.on && self.event.paused.is_none() && self.layout.job.is_none() {
+        self.poll_arrivals();
+        if self.project.ev.on && self.event.paused.is_none() {
             self.auto_print_if_full();
         }
         if !self.event.active || self.event.last_poll.is_some_and(|t| t.elapsed() < Duration::from_millis(500)) {
@@ -277,19 +383,21 @@ impl MagnetsUi {
         self.event.last_poll = Some(Instant::now());
         let mut ready = Vec::new();
         let mut now = HashMap::new();
-        for (p, size, ms) in list_photos(&self.event.folder) {
-            if self.event.known.contains(&p) {
-                continue;
-            }
-            // Still being written until the size stays the same for two looks.
-            let stable = match self.event.watching.get(&p) {
-                Some((s, n)) if *s == size && size > 0 => n + 1,
-                _ => 0,
-            };
-            if stable >= 1 {
-                ready.push((ms, p));
-            } else {
-                now.insert(p, (size, stable));
+        for dir in self.watch_dirs() {
+            for (p, size, ms) in list_photos(&dir) {
+                if self.event.known.contains(&p) {
+                    continue;
+                }
+                // Still being written until the size stays the same for two looks.
+                let stable = match self.event.watching.get(&p) {
+                    Some((s, n)) if *s == size && size > 0 => n + 1,
+                    _ => 0,
+                };
+                if stable >= 1 {
+                    ready.push((ms, p));
+                } else {
+                    now.insert(p, (size, stable));
+                }
             }
         }
         for (_, p) in &ready {
@@ -297,10 +405,25 @@ impl MagnetsUi {
         }
         self.event.watching = now;
         ready.sort();
+        // The hashing (duplicate check) happens on a worker; the photos come back in poll_arrivals.
+        if let Some(ing) = &self.event.ingest {
+            for (ms, p) in ready {
+                ing.submit(Arrival { path: p, ms, source: ingest::SRC_HOT, guest: String::new() });
+            }
+        }
+    }
+
+    /// New photos from every source that passed the duplicate check become magnets.
+    fn poll_arrivals(&mut self) {
+        let Some(ing) = &mut self.event.ingest else { return };
+        let arrived = ing.poll();
+        if arrived.is_empty() {
+            return;
+        }
         let mut kept = Vec::new();
         let look = self.project.ev.look_text.clone();
-        for (ms, p) in ready {
-            let uids = self.add_photos(vec![(p.clone(), 0, look.clone())]);
+        for a in arrived {
+            let uids = self.add_photos(vec![(a.path.clone(), 0, look.clone())]);
             for u in uids {
                 let n = self.project.ev.next_num.max(1);
                 self.project.ev.next_num = n + 1;
@@ -308,11 +431,19 @@ impl MagnetsUi {
                 if let Some(m) = self.project.get_mut(u) {
                     m.status = Status::Ready;
                     m.num = n;
-                    m.shot_ms = if ms > 0 { ms } else { project::unix_ms() };
+                    m.shot_ms = if a.ms > 0 { a.ms } else { project::unix_ms() };
+                    m.source = match a.source {
+                        ingest::SRC_GUEST => "Guest upload".into(),
+                        ingest::SRC_CARD => "Card".into(),
+                        _ => String::new(),
+                    };
+                    if !a.guest.is_empty() {
+                        m.caption = a.guest.clone();
+                    }
                 }
                 if !self.project.ev.low_power {
                     if let Some(tx) = &self.event.cull_tx {
-                        let _ = tx.send((u, p.clone()));
+                        let _ = tx.send((u, a.path.clone()));
                     }
                 }
                 kept.push(u);
@@ -333,6 +464,51 @@ impl MagnetsUi {
         }
     }
 
+    /// Dark booth mode: the dark theme while the live screen is up, the old theme after.
+    fn booth_theme(&mut self, ctx: &egui::Context) {
+        let want = self.project.ev.on && self.project.ev.booth && self.tab == super::Tab::Event && self.event.screen == Screen::Live;
+        if want && self.event.prev_light.is_none() {
+            self.event.prev_light = Some(crate::theme::is_light());
+            crate::theme::set_light(ctx, false);
+        } else if !want {
+            if let Some(l) = self.event.prev_light.take() {
+                crate::theme::set_light(ctx, l);
+            }
+        }
+    }
+
+    /// The photo is landscape after the crop's turn (picks the frame's landscape variant).
+    pub fn refresh_land(&mut self, uid: u64) {
+        let Some(m) = self.project.get(uid) else { return };
+        let Some(a) = self.analysis_of(m) else { return };
+        let (w, h) = super::render::turned_dims(a.full.0, a.full.1, &m.crop);
+        let land = w > h;
+        if land != m.land {
+            if let Some(m) = self.project.get_mut(uid) {
+                m.land = land;
+            }
+            self.touch(uid);
+        }
+    }
+
+    /// Switches on the sharper enlargement when the photo has too few pixels for the size.
+    pub fn ensure_upscale(&mut self, uid: u64) {
+        if !self.project.ev.auto_upscale {
+            return;
+        }
+        let Some(m) = self.project.get(uid) else { return };
+        if m.upscale {
+            return;
+        }
+        let Some(a) = self.analysis_of(m) else { return };
+        if super::qc::effective_dpi(a, &m.crop, self.area_of(m)) < super::qc::DPI_WARN {
+            if let Some(m) = self.project.get_mut(uid) {
+                m.upscale = true;
+            }
+            self.touch(uid);
+        }
+    }
+
     fn poll_cull(&mut self) {
         let mut got = Vec::new();
         if let Some(rx) = &self.event.cull_rx {
@@ -343,8 +519,12 @@ impl MagnetsUi {
         for (uid, a) in got {
             let Some(a) = a else { continue };
             self.event.cull.insert(uid, a);
+            let (face_copies, face_max) = (self.project.ev.face_copies, self.project.ev.face_max.max(1));
             if let Some(m) = self.project.get_mut(uid) {
                 m.score = quality(&a);
+                if face_copies && !m.qty_manual && m.decision == 0 && m.printed_n == 0 {
+                    m.qty = (a.faces as u32).clamp(1, face_max);
+                }
             }
             self.burst_update(uid);
         }
@@ -412,8 +592,9 @@ impl MagnetsUi {
         self.project.magnets.iter().rev().find(|m| m.decision == 0 && !m.hidden && m.uid != from && m.printed_n == 0).map(|m| m.uid)
     }
 
-    fn approve(&mut self, uid: u64) {
+    pub(super) fn approve(&mut self, uid: u64) {
         let Some(m) = self.project.get_mut(uid) else { return };
+        m.guest_choice = 0;
         if m.printed_n > 0 {
             self.status = "Already printed. Use Reprint to print it again".into();
             return;
@@ -434,8 +615,9 @@ impl MagnetsUi {
         self.auto_print_if_full();
     }
 
-    fn skip(&mut self, uid: u64) {
+    pub(super) fn skip(&mut self, uid: u64) {
         let Some(m) = self.project.get_mut(uid) else { return };
+        m.guest_choice = 0;
         if m.printed_n > 0 {
             return;
         }
@@ -455,6 +637,7 @@ impl MagnetsUi {
             return;
         }
         m.qty = n.clamp(1, 99);
+        m.qty_manual = true;
         m.decision = 1;
         self.event_saved("Copies");
         self.auto_print_if_full();
@@ -486,152 +669,345 @@ impl MagnetsUi {
 
     // ------------------------------------------------------------ printing
 
-    fn launch(&mut self, pick: Vec<u64>, mark: Vec<u64>, over: HashMap<u64, u32>, reprint: bool) {
-        if self.layout.job.is_some() || pick.is_empty() {
+    /// The order a magnet belongs to: a client order id, else its guest number.
+    pub fn order_key(m: &project::Magnet) -> String {
+        if !m.order.trim().is_empty() {
+            m.order.trim().to_string()
+        } else if m.num > 0 {
+            format!("#{}", m.num)
+        } else {
+            format!("m{}", m.uid)
+        }
+    }
+
+    /// Printers of this event with their roles. Without a list: the chosen printer.
+    pub fn roles(&self) -> Vec<PrinterRole> {
+        let r: Vec<PrinterRole> = self.project.ev.printers.iter().filter(|r| !r.name.is_empty()).cloned().collect();
+        if r.is_empty() {
+            vec![PrinterRole { name: self.prefs.printer.clone(), w: 0.0, h: 0.0, paper: self.project.layout.paper.clone() }]
+        } else {
+            r
+        }
+    }
+
+    /// The copies of these magnets spread over sheets (orders together when that is on).
+    pub fn plan_for(&self, uids: &[u64], over: &HashMap<u64, u32>) -> Vec<SheetPlan> {
+        let cap = self.sheet_capacity().max(1);
+        let groups: Vec<Group> = orders::group_items(uids.iter().filter_map(|u| self.project.get(*u)).map(|m| (Self::order_key(m), m.ev_tag.clone(), m.uid, over.get(&m.uid).copied().unwrap_or(m.qty))));
+        orders::plan_sheets(&groups, cap, self.project.ev.keep_orders)
+    }
+
+    /// Hands the sheets to the printers. Magnets in `mark` count as printed when it is done.
+    fn launch(&mut self, mut plans: Vec<SheetPlan>, mark: Vec<u64>, spoil: Vec<u64>, reprint: bool) {
+        plans.retain(|p| !p.is_empty());
+        if plans.is_empty() {
             return;
         }
         if self.paper_left().is_some_and(|l| l <= 0) {
             self.event.paused = Some("Out of paper. Load paper and press + Reload".into());
             return;
         }
-        self.event.inflight = Some(Inflight { pick: pick.clone(), mark: mark.clone(), over: over.clone(), reprint });
-        self.layout.qty_override = over;
-        self.layout.force_auto = true;
-        self.load_printers();
-        let copies = self.prefs.copies;
-        self.start_print_with(pick, Vec::new(), copies, mark);
+        let mut uids: Vec<u64> = Vec::new();
+        for (id, _) in plans.iter().flatten() {
+            if *id != HOUSE_ID && !uids.contains(id) {
+                uids.push(*id);
+            }
+        }
+        for u in uids.clone() {
+            self.ensure_upscale(u);
+        }
+        let o = self.opts();
+        let mut sizes: HashMap<u64, tp::SizeMm> = uids.iter().filter_map(|u| self.project.get(*u).map(|m| (*u, self.project.settings_of(m).size()))).map(|(u, (w, h))| (u, tp::SizeMm { w, h })).collect();
+        let (w, h) = self.project.settings.size();
+        let mut cards = HashMap::new();
+        if plans.iter().flatten().any(|i| i.0 == HOUSE_ID) {
+            let e = &self.project.ev;
+            match printq::house_card(e.house_kind, &e.house_logo, &e.house_text, self.project.settings.px()) {
+                Some(c) => {
+                    cards.insert(HOUSE_ID, c);
+                    sizes.insert(HOUSE_ID, tp::SizeMm { w, h });
+                }
+                None => {
+                    self.status = "The house card could not be made, its slots stay empty".into();
+                    plans.iter_mut().for_each(|p| p.retain(|i| i.0 != HOUSE_ID));
+                    plans.retain(|p| !p.is_empty());
+                }
+            }
+        }
+        let layout = orders::layout_from_plans(&plans, &sizes, &o);
+        if layout.sheets.is_empty() {
+            self.status = "Nothing to print".into();
+            return;
+        }
+        let copies = self.prefs.copies.max(1);
+        let art = Arc::new(HouseArt { inner: self.art_for(&uids, true, Arc::new(AtomicBool::new(false))), cards });
+        let slots: u32 = plans.iter().flatten().map(|i| i.1).sum::<u32>() * copies;
+        let magnets = if reprint { uids.len() as u32 } else { mark.iter().filter_map(|u| self.project.get(*u)).map(|m| m.qty).sum() };
+        let id = self.event.next_job;
+        self.event.next_job += 1;
+        if !reprint {
+            self.event.busy.extend(mark.iter().copied());
+        }
+        let job = EJob { mark, spoil, reprint, sheets: layout.sheets.len() as u32, layout, opts: o, art, size: (w, h), slots, magnets, copies, dpi: self.project.settings.dpi, printer: 0, tried: Vec::new(), attempts: 0 };
+        self.event.jobs.insert(id, job);
+        self.dispatch(id, None);
     }
 
-    /// Prints the whole sheets that are full.
+    /// Sends a job to a printer: the one asked for, else the router's choice.
+    fn dispatch(&mut self, id: u64, force: Option<usize>) {
+        let roles = self.roles();
+        let policy = self.project.ev.policy;
+        let ctx = self.ctx.clone();
+        let hub = self.event.hub.get_or_insert_with(|| Hub::new(ctx));
+        let queued: Vec<usize> = roles.iter().map(|r| hub.queued(&r.name)).collect();
+        let Some(job) = self.event.jobs.get_mut(&id) else { return };
+        let mut rr = hub.rr;
+        let idx = force.or_else(|| printq::route(&roles, policy, job.size, &queued, &mut rr, &job.tried));
+        hub.rr = rr;
+        let Some(idx) = idx.filter(|i| !roles[*i].name.is_empty()) else {
+            self.event.paused = Some("No printer is available. Choose a printer on the setup card".into());
+            self.event.failed = Some(id);
+            return;
+        };
+        job.printer = idx;
+        let name = roles[idx].name.clone();
+        let cal = match self.prefs.calibration.get(&name) {
+            Some(c) => tp::Calibration { offset_x: c[0], offset_y: c[1], scale_x: c[2], scale_y: c[3] },
+            None => tp::Calibration::default(),
+        };
+        hub.submit(printq::Work { id, printer: name, layout: job.layout.clone(), opts: job.opts.clone(), art: job.art.clone(), copies: job.copies, cal, dpi: job.dpi, doc: format!("{} magnets", self.project.name) });
+    }
+
+    /// Prints the whole sheets that are full (an order is never cut in two for this).
+    pub fn printing(&self) -> bool {
+        self.event.hub.as_ref().is_some_and(|h| h.busy())
+    }
+
     fn print_full_sheets(&mut self) {
-        if self.layout.job.is_some() || self.event.paused.is_some() {
+        if self.event.paused.is_some() {
             return;
         }
         let cap = self.sheet_capacity().max(1);
-        let sheets = self.pending_copies() / cap;
-        if sheets == 0 {
-            return;
-        }
-        let mut total = 0;
-        let mut v = Vec::new();
-        for u in self.pending() {
-            let q = self.project.get(u).map_or(1, |m| m.qty);
-            if total + q > sheets * cap && !v.is_empty() {
-                break;
-            }
-            total += q;
-            v.push(u);
-        }
-        self.launch(v.clone(), v, HashMap::new(), false);
+        let pending = self.pending();
+        let plans = self.plan_for(&pending, &HashMap::new());
+        let (full, _) = orders::split_full(plans, cap);
+        let qty: HashMap<u64, u32> = pending.iter().filter_map(|u| self.project.get(*u)).map(|m| (m.uid, m.qty)).collect();
+        let full = orders::complete_sheets(full, &qty);
+        let mark: Vec<u64> = full.iter().flatten().map(|i| i.0).collect::<HashSet<u64>>().into_iter().collect();
+        self.launch(full, mark, Vec::new(), false);
     }
 
     fn auto_print_if_full(&mut self) {
-        if self.project.auto_print && self.layout.job.is_none() && self.pending_copies() >= self.sheet_capacity().max(1) {
+        if self.project.auto_print && self.pending_copies() >= self.sheet_capacity().max(1) {
             self.print_full_sheets();
         }
     }
 
-    /// "Print now": everything queued; a partial sheet first asks what to do with the gaps.
+    pub fn house_ready(&self) -> bool {
+        let e = &self.project.ev;
+        if e.house_kind == 0 { std::path::Path::new(&e.house_logo).is_file() } else { !e.house_text.trim().is_empty() }
+    }
+
+    /// "Print now": everything queued; partial sheets are filled as the event setup says.
     pub fn print_now(&mut self) {
-        if self.layout.job.is_some() {
-            return;
-        }
-        let q = self.pending_copies();
-        let cap = self.sheet_capacity().max(1);
-        if q == 0 {
+        let pending = self.pending();
+        if pending.is_empty() {
             self.status = "Nothing in the queue".into();
             return;
         }
-        if q % cap != 0 {
-            self.event.fill = Some(FillDlg { empty: cap - q % cap, choice: 0 });
-        } else {
-            let p = self.pending();
-            self.launch(p.clone(), p, HashMap::new(), false);
+        let cap = self.sheet_capacity().max(1);
+        let plans = self.plan_for(&pending, &HashMap::new());
+        let empty: u32 = orders::free_slots(&plans, cap).iter().sum();
+        if empty == 0 {
+            return self.launch(plans, pending, Vec::new(), false);
+        }
+        match self.project.ev.fill_mode {
+            0 => self.launch(plans, pending, Vec::new(), false),
+            1 if self.house_ready() => self.print_with_fill(empty, 3),
+            2 => self.print_with_fill(empty, 1),
+            _ => self.event.fill = Some(FillDlg { empty, choice: 0 }),
         }
     }
 
+    /// choice: 0 leave empty, 1 spares, 2 best photos of the night, 3 house card.
     fn print_with_fill(&mut self, empty: u32, choice: u8) {
+        let _ = empty;
         let pending = self.pending();
-        let mut over: HashMap<u64, u32> = HashMap::new();
-        let mut pick = pending.clone();
-        match choice {
-            1 if !pending.is_empty() => {
-                let mut left = empty;
-                let mut i = 0;
-                while left > 0 {
-                    let u = pending[i % pending.len()];
-                    let base = over.get(&u).copied().unwrap_or_else(|| self.project.get(u).map_or(1, |m| m.qty));
-                    over.insert(u, base + 1);
-                    left -= 1;
-                    i += 1;
-                }
-            }
-            2 => {
-                let mut best: Vec<(u64, f32)> = self.project.magnets.iter().filter(|m| !m.hidden && m.decision != 2 && m.score > 0.0 && !pending.contains(&m.uid)).map(|m| (m.uid, m.score)).collect();
-                best.sort_by(|a, b| b.1.total_cmp(&a.1));
-                for (u, _) in best.into_iter().take(empty as usize) {
-                    over.insert(u, 1);
-                    pick.push(u);
-                }
-            }
-            _ => {}
+        let cap = self.sheet_capacity().max(1);
+        let mut plans = self.plan_for(&pending, &HashMap::new());
+        let free = orders::free_slots(&plans, cap);
+        let mut best: Vec<(u64, f32)> = Vec::new();
+        if choice == 2 {
+            best = self.project.magnets.iter().filter(|m| !m.hidden && m.decision != 2 && m.score > 0.0 && !pending.contains(&m.uid) && !self.event.busy.contains(&m.uid)).map(|m| (m.uid, m.score)).collect();
+            best.sort_by(|a, b| b.1.total_cmp(&a.1));
         }
-        self.launch(pick, pending, over, false);
+        let mut best = best.into_iter().map(|b| b.0);
+        for (plan, f) in plans.iter_mut().zip(free) {
+            match choice {
+                1 => orders::fill_spares(plan, f),
+                3 => orders::fill_with(plan, HOUSE_ID, f),
+                2 => {
+                    for _ in 0..f {
+                        if let Some(u) = best.next() {
+                            plan.push((u, 1));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.launch(plans, pending, Vec::new(), false);
     }
 
-    /// Prints a magnet or a whole printed sheet again.
+    /// Prints magnets again (one copy set each, or the given number of copies).
     pub fn reprint(&mut self, uids: Vec<u64>) {
-        if self.layout.job.is_some() {
-            self.status = "Wait for the current print to finish".into();
+        self.project.ev.reprints += uids.len() as u32;
+        let plans = self.plan_for(&uids, &HashMap::new());
+        self.launch(plans, Vec::new(), Vec::new(), true);
+    }
+
+    /// Prints the spoiled magnets again, as many copies as were spoiled.
+    pub fn reprint_spoiled(&mut self) {
+        let uids: Vec<u64> = self.project.magnets.iter().filter(|m| m.spoil_pending && m.spoiled > 0).map(|m| m.uid).collect();
+        if uids.is_empty() {
+            self.status = "No spoiled magnets waiting".into();
             return;
         }
+        let over: HashMap<u64, u32> = uids.iter().filter_map(|u| self.project.get(*u)).map(|m| (m.uid, m.spoiled)).collect();
         self.project.ev.reprints += uids.len() as u32;
-        self.launch(uids, Vec::new(), HashMap::new(), true);
+        let plans = self.plan_for(&uids, &over);
+        self.launch(plans, Vec::new(), uids, true);
     }
 
-    /// Takes the end of a print job: counts paper, logs it, or pauses the queue.
-    fn finish_print(&mut self) {
+    /// Marks printed copies as spoiled (the whole magnet's copies) with a reason.
+    pub fn mark_spoiled(&mut self, uids: &[u64], reason: &str) {
+        for u in uids {
+            if let Some(m) = self.project.get_mut(*u) {
+                m.spoiled = m.qty.max(1);
+                m.spoil_reason = reason.to_string();
+                m.spoil_pending = true;
+            }
+        }
+        self.event_saved("Spoiled");
+    }
+
+    /// Takes the end of print jobs: counts paper, logs it, retries, fails over or pauses.
+    fn poll_print(&mut self) {
+        self.take_tab_print();
+        let Some(hub) = &self.event.hub else { return };
+        let done = hub.poll();
+        for d in done {
+            if !self.event.jobs.contains_key(&d.id) || !self.project.ev.on {
+                self.event.jobs.remove(&d.id);
+                continue;
+            }
+            match d.res {
+                Ok(()) => self.job_done(d.id, &d.printer),
+                Err(e) => self.job_failed(d.id, &d.printer, e),
+            }
+        }
+    }
+
+    /// A print started from the Print tab while the event runs still counts for the event.
+    fn take_tab_print(&mut self) {
         let Some(d) = self.layout.done.take() else { return };
         if !self.project.ev.on {
             return;
         }
-        let inflight = self.event.inflight.take();
-        if d.ok {
-            let t = project::unix_secs();
-            let copies = self.prefs.copies.max(1);
-            let mut n = 0;
-            for u in &d.printed {
-                if let Some(m) = self.project.get_mut(*u) {
-                    m.printed_n += 1;
-                    m.printed_at = t;
-                    m.collected = false;
-                    n += m.qty;
-                }
+        if !d.ok {
+            self.status = d.text;
+            return;
+        }
+        let (t, copies) = (project::unix_secs(), self.prefs.copies.max(1));
+        let mut n = 0;
+        for u in &d.printed {
+            if let Some(m) = self.project.get_mut(*u) {
+                m.printed_n += 1;
+                m.printed_at = t;
+                m.collected = false;
+                n += m.qty;
             }
-            let reprint = inflight.as_ref().is_some_and(|i| i.reprint);
-            if reprint {
-                n = inflight.as_ref().map_or(0, |i| i.pick.len() as u32);
+        }
+        self.project.ev.paper_used += d.sheets as u32 * copies;
+        self.project.ev.log.push(PrintLog { t, magnets: n, sheets: d.sheets as u32 * copies, reprint: false, slots: n * copies, printer: self.prefs.printer.clone() });
+        self.event_saved("Printed");
+    }
+
+    fn job_done(&mut self, id: u64, printer: &str) {
+        let Some(job) = self.event.jobs.remove(&id) else { return };
+        let t = project::unix_secs();
+        for u in &job.mark {
+            self.event.busy.remove(u);
+            if let Some(m) = self.project.get_mut(*u) {
+                m.printed_n += 1;
+                m.printed_at = t;
+                m.collected = false;
             }
-            self.project.ev.paper_used += d.sheets as u32 * copies;
-            self.project.ev.log.push(PrintLog { t, magnets: n, sheets: d.sheets as u32 * copies, reprint });
-            self.event.paused = None;
-            self.event_saved("Printed");
-            if let Some(l) = self.paper_left() {
-                if l <= 5 {
-                    self.status = if l <= 0 { "Out of paper".into() } else { format!("Only {l} sheets of paper left") };
-                }
+        }
+        for u in &job.spoil {
+            if let Some(m) = self.project.get_mut(*u) {
+                m.spoil_pending = false;
             }
-        } else {
-            self.event.paused = Some(d.text);
-            self.event.inflight = inflight;
-            self.event_saved("Print failed");
+        }
+        self.project.ev.paper_used += job.sheets * job.copies;
+        self.project.ev.log.push(PrintLog { t, magnets: job.magnets, sheets: job.sheets * job.copies, reprint: job.reprint, slots: job.slots, printer: printer.to_string() });
+        self.event.paused = None;
+        self.status = format!("Printed {} sheet{} on {printer}", job.sheets, if job.sheets == 1 { "" } else { "s" });
+        self.event_saved("Printed");
+        if let Some(l) = self.paper_left() {
+            if l <= 5 {
+                self.status = if l <= 0 { "Out of paper".into() } else { format!("Only {l} sheets of paper left") };
+            }
+        }
+    }
+
+    /// One more try on the same printer, then the next printer with the same paper, then pause.
+    fn job_failed(&mut self, id: u64, printer: &str, err: String) {
+        let roles = self.roles();
+        let idx = roles.iter().position(|r| r.name == printer).unwrap_or(0);
+        let Some(job) = self.event.jobs.get_mut(&id) else { return };
+        job.attempts += 1;
+        if job.attempts == 1 {
+            self.status = format!("{printer}: {err}. Trying again");
+            return self.dispatch(id, Some(idx));
+        }
+        job.tried.push(idx);
+        job.attempts = 0;
+        let tried = job.tried.clone();
+        let queued: Vec<usize> = roles.iter().map(|r| self.event.hub.as_ref().map_or(0, |h| h.queued(&r.name))).collect();
+        match printq::failover(&roles, idx, &tried, &queued) {
+            Some(next) => {
+                self.event.notice = Some(format!("{printer} failed ({err}). The sheet went to {}", roles[next].name));
+                self.dispatch(id, Some(next));
+            }
+            None => {
+                self.event.paused = Some(format!("{printer}: {err}"));
+                self.event.failed = Some(id);
+                self.event_saved("Print failed");
+            }
         }
     }
 
     fn retry(&mut self) {
         self.event.paused = None;
-        if let Some(i) = self.event.inflight.take() {
-            self.launch(i.pick, i.mark, i.over, i.reprint);
+        if let Some(id) = self.event.failed.take() {
+            if let Some(j) = self.event.jobs.get_mut(&id) {
+                j.tried.clear();
+                j.attempts = 0;
+            }
+            self.dispatch(id, None);
+        }
+    }
+
+    /// Gives up on the failed job: its magnets go back to the queue.
+    fn drop_failed(&mut self) {
+        self.event.paused = None;
+        if let Some(id) = self.event.failed.take() {
+            if let Some(j) = self.event.jobs.remove(&id) {
+                for u in j.mark {
+                    self.event.busy.remove(&u);
+                }
+            }
         }
     }
 
@@ -726,30 +1102,47 @@ impl MagnetsUi {
             Screen::Setup => self.setup_screen(ctx, root),
             Screen::Live => self.live_screen(ctx, root),
             Screen::Report => self.report_screen(ctx, root),
+            Screen::Sources => self.sources_screen(ctx, root),
+            Screen::Kiosk => self.kiosk_screen(ctx, root),
+            Screen::Costs => self.costs_screen(ctx, root),
+            Screen::History => self.history_screen(ctx, root),
         }
         self.fill_dialog(ctx);
+        self.pin_dialog(ctx);
         if self.event.screen == Screen::Live {
             self.event_keys(ctx);
+            self.booth_dim(ctx);
         }
     }
 
+    /// Dark booth mode: everything but the live picture is dimmed.
+    fn booth_dim(&mut self, ctx: &egui::Context) {
+        let (true, Some(r)) = (self.project.ev.booth && self.project.ev.on, self.event.preview_rect) else { return };
+        let all = ctx.content_rect();
+        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("booth_dim")));
+        let dim = Color32::from_black_alpha(185);
+        let r = r.expand(6.0);
+        p.rect_filled(Rect::from_min_max(all.min, pos2(all.max.x, r.min.y)), 0.0, dim);
+        p.rect_filled(Rect::from_min_max(pos2(all.min.x, r.max.y), all.max), 0.0, dim);
+        p.rect_filled(Rect::from_min_max(pos2(all.min.x, r.min.y), pos2(r.min.x, r.max.y)), 0.0, dim);
+        p.rect_filled(Rect::from_min_max(pos2(r.max.x, r.min.y), pos2(all.max.x, r.max.y)), 0.0, dim);
+    }
+
     fn event_keys(&mut self, ctx: &egui::Context) {
-        if ctx.egui_wants_keyboard_input() {
+        if ctx.egui_wants_keyboard_input() || self.event.key_wait.is_some() || self.event.pin_ask.is_some() {
             return;
         }
         let nums = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6, egui::Key::Num7, egui::Key::Num8, egui::Key::Num9];
-        let (space, x, left, right, p, newest, digit) = ctx.input(|i| {
+        let map = self.prefs.keys.clone();
+        let (hit, digit) = ctx.input(|i| {
             let plain = !i.modifiers.command && !i.modifiers.alt;
+            let hit = |a: Act| plain && i.key_pressed(operator::key_for(&map, a));
             (
-                plain && i.key_pressed(egui::Key::Space),
-                plain && i.key_pressed(egui::Key::X),
-                plain && i.key_pressed(egui::Key::ArrowLeft),
-                plain && i.key_pressed(egui::Key::ArrowRight),
-                plain && i.key_pressed(egui::Key::P),
-                plain && i.key_pressed(egui::Key::N),
+                [Act::Approve, Act::Skip, Act::Print, Act::Newest, Act::Prev, Act::Next, Act::AutoExp, Act::Orient].map(hit),
                 if plain { nums.iter().position(|k| i.key_pressed(*k)) } else { None },
             )
         });
+        let [space, x, p, newest, left, right, auto_exp, orient] = hit;
         let cur = self.cur;
         if space {
             if let Some(u) = cur {
@@ -776,6 +1169,32 @@ impl MagnetsUi {
         if p {
             self.print_now();
         }
+        if let (true, Some(u)) = (auto_exp, cur) {
+            self.toggle_auto_exp(u);
+        }
+        if let (true, Some(u)) = (orient, cur) {
+            self.turn_photo(u);
+        }
+    }
+
+    pub fn toggle_auto_exp(&mut self, uid: u64) {
+        if let Some(m) = self.project.get_mut(uid) {
+            m.auto_exp = !m.auto_exp;
+            self.touch(uid);
+            self.changed("Auto exposure");
+        }
+    }
+
+    /// Turns the photo a quarter turn (portrait to landscape and back).
+    pub fn turn_photo(&mut self, uid: u64) {
+        if let Some(m) = self.project.get_mut(uid) {
+            m.crop.rot = (m.crop.rot + 1) % 4;
+            m.crop.cx = 0.5;
+            m.crop.cy = 0.5;
+            self.touch(uid);
+            self.refresh_land(uid);
+            self.changed("Turn photo");
+        }
     }
 
     fn fill_dialog(&mut self, ctx: &egui::Context) {
@@ -789,6 +1208,10 @@ impl MagnetsUi {
             ui.radio_value(&mut d.choice, 0, "Leave them empty");
             ui.radio_value(&mut d.choice, 1, "Fill with extra copies of the people in the queue");
             ui.radio_value(&mut d.choice, 2, "Fill with the best photos of the night");
+            if self.project.ev.house_kind == 0 || !self.project.ev.house_text.trim().is_empty() {
+                let ok = self.house_ready();
+                ui.add_enabled(ok, egui::RadioButton::new(d.choice == 3, if self.project.ev.house_kind == 0 { "Fill with the logo card" } else { "Fill with the QR card" })).clicked().then(|| d.choice = 3);
+            }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 if ui.add(egui::Button::new(RichText::new("Print").color(Color32::WHITE)).fill(theme::ACCENT)).clicked() {
@@ -819,6 +1242,11 @@ impl MagnetsUi {
                     egui::Frame::new().fill(theme::panel()).corner_radius(12.0).inner_margin(16.0).show(ui, |ui| {
                         ui.set_width(648.0);
                         self.setup_card(ctx, ui);
+                    });
+                    ui.add_space(12.0);
+                    egui::Frame::new().fill(theme::panel()).corner_radius(12.0).inner_margin(16.0).show(ui, |ui| {
+                        ui.set_width(648.0);
+                        self.setup_extra(ctx, ui);
                     });
                 });
             });
@@ -1063,7 +1491,16 @@ impl MagnetsUi {
             if self.event.active {
                 widgets::dim_text(ui, "· watching the hot folder");
             }
+            let locked = self.event.locked;
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if locked {
+                    if ui.add(egui::Button::new(RichText::new("Unlock").color(Color32::WHITE)).fill(theme::ACCENT)).on_hover_text("Enter the PIN to change settings").clicked() {
+                        self.event.pin_ask = Some(PinAsk::Unlock);
+                        self.event.pin_buf.clear();
+                    }
+                    widgets::dim_text(ui, "Locked");
+                    return;
+                }
                 if ui.button("End event").on_hover_text("Stops watching and shows the report").clicked() {
                     self.end_event();
                 }
@@ -1073,10 +1510,30 @@ impl MagnetsUi {
                 if ui.button("Report").clicked() {
                     self.event.screen = Screen::Report;
                 }
+                if ui.button("History").on_hover_text("Search what was printed, reprint, mark spoiled").clicked() {
+                    self.event.screen = Screen::History;
+                }
+                if ui.button("Costs").on_hover_text("Sheets, magnets, waste, cost and profit").clicked() {
+                    self.event.screen = Screen::Costs;
+                }
+                if ui.button("Sources").on_hover_text("Cards, watch folders and guest uploads").clicked() {
+                    self.event.screen = Screen::Sources;
+                }
+                if ui.button("Kiosk").on_hover_text("The guest screen: pickup numbers and approval").clicked() {
+                    self.event.screen = Screen::Kiosk;
+                }
+                if !self.prefs.pin.is_empty() && ui.button("Lock").on_hover_text("Only the event keys work until the PIN is entered").clicked() {
+                    self.event.locked = true;
+                }
                 let big = self.project.ev.big;
                 if ui.selectable_label(big, "Big buttons").on_hover_text("Touch-friendly screen with only Approve, Skip, Copies and Print").clicked() {
                     self.project.ev.big = !big;
                     self.event_saved("Big buttons");
+                }
+                let booth = self.project.ev.booth;
+                if ui.selectable_label(booth, "Dark booth").on_hover_text("Dark theme, everything but the live picture dimmed").clicked() {
+                    self.project.ev.booth = !booth;
+                    self.event_saved("Dark booth");
                 }
                 let low = self.project.ev.low_power;
                 if ui.selectable_label(low, "Low power").on_hover_text("Smaller previews and no burst picking").clicked() {
@@ -1105,7 +1562,7 @@ impl MagnetsUi {
                         if ui.add(egui::Button::new(RichText::new("Retry").color(Color32::WHITE)).fill(theme::ACCENT)).clicked() {
                             retry = true;
                         }
-                        if ui.button("Dismiss").clicked() {
+                        if ui.button("Give up").on_hover_text("The magnets go back to the queue").clicked() {
                             dismiss = true;
                         }
                     });
@@ -1115,10 +1572,42 @@ impl MagnetsUi {
                 self.retry();
             }
             if dismiss {
-                self.event.paused = None;
+                self.drop_failed();
             }
             ui.add_space(6.0);
-        } else if let Some(l) = self.paper_left().filter(|l| *l <= 5) {
+        }
+        if let Some(n) = self.event.notice.clone() {
+            let mut close = false;
+            egui::Frame::new().fill(Color32::from_rgb(200, 130, 20).gamma_multiply(0.45)).corner_radius(10.0).inner_margin(8.0).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(n);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| close = ui.button("OK").clicked());
+                });
+            });
+            if close {
+                self.event.notice = None;
+            }
+            ui.add_space(6.0);
+        }
+        if let Some(card) = self.event.ingest.as_ref().filter(|i| i.import.is_none()).and_then(|i| i.cards.first().cloned()) {
+            let mut go = false;
+            egui::Frame::new().fill(theme::ACCENT.gamma_multiply(0.25)).corner_radius(10.0).inner_margin(8.0).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(format!("A memory card was inserted ({card})"));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| go = ui.add(egui::Button::new(RichText::new(format!("Import from card {card}")).color(Color32::WHITE)).fill(theme::ACCENT)).clicked());
+                });
+            });
+            if go {
+                let ctx = self.ctx.clone();
+                if let Some(i) = &mut self.event.ingest {
+                    i.import_card(&card, ctx);
+                }
+            }
+            ui.add_space(6.0);
+        }
+        if let (None, Some(l)) = (&self.event.paused, self.paper_left().filter(|l| *l <= 5)) {
             egui::Frame::new().fill(Color32::from_rgb(200, 130, 20).gamma_multiply(0.45)).corner_radius(10.0).inner_margin(8.0).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(if l <= 0 { "Out of paper. Load paper, then press + Reload".to_string() } else { format!("Only {l} sheets of paper left") });
@@ -1136,9 +1625,11 @@ impl MagnetsUi {
             return;
         };
         self.cur = Some(uid);
+        self.ensure_upscale(uid);
         let Some(m) = self.project.get(uid) else { return };
         let (mw, mh) = self.project.settings_of(m).size();
-        let (num, decision, qty, printed, collected, burst, name) = (m.num, m.decision, m.qty, m.printed_n, m.collected, m.burst, if m.caption.is_empty() { m.stem() } else { m.caption.clone() });
+        let (num, decision, qty, printed, collected, burst, name) = (m.num, m.decision, m.qty, m.printed_n, m.collected, m.burst, super::bidi::visual(&if m.caption.is_empty() { m.stem() } else { m.caption.clone() }));
+        let (auto_exp, upscaled, guest_choice, source, spoiled) = (m.auto_exp, m.upscale, m.guest_choice, m.source.clone(), m.spoiled);
         let hint_h = 54.0;
         let avail = vec2(area.width() - 20.0, area.height() - hint_h - 30.0 - if burst != 0 { 60.0 } else { 0.0 });
         let k = (avail.x / mw).min(avail.y / mh).max(0.1);
@@ -1147,6 +1638,7 @@ impl MagnetsUi {
         let ppp = ctx.pixels_per_point();
         let scale = if self.project.ev.low_power { 0.6 } else { 1.0 };
         let id = self.preview_min(uid, (size.x * ppp * scale) as u32, Prio::Editor).map(|t| t.hs[0].id());
+        self.event.preview_rect = Some(rect);
         let resp = ui.allocate_rect(rect, Sense::click_and_drag());
         let p = ui.painter_at(area);
         p.rect_filled(rect.translate(vec2(0.0, 4.0)).expand(2.0), 6.0, Color32::from_black_alpha(60));
@@ -1180,6 +1672,33 @@ impl MagnetsUi {
             p.rect_filled(r, 8.0, col);
             p.text(r.center(), Align2::CENTER_CENTER, text, FontId::proportional(16.0), Color32::WHITE);
         }
+        // Small badges: what is switched on for this magnet and what the guest chose.
+        let mut badges: Vec<(String, Color32)> = Vec::new();
+        match guest_choice {
+            1 => badges.push((format!("Guest approved ×{qty}"), theme::GREEN)),
+            2 => badges.push(("Guest wants a retake".into(), theme::RED)),
+            _ => {}
+        }
+        if auto_exp {
+            badges.push(("Auto exposure".into(), Color32::from_rgb(90, 90, 100)));
+        }
+        if upscaled {
+            badges.push(("Upscaled".into(), Color32::from_rgb(90, 90, 100)));
+        }
+        if !source.is_empty() {
+            badges.push((source, Color32::from_rgb(130, 80, 200)));
+        }
+        if spoiled > 0 {
+            badges.push(("Spoiled".into(), theme::RED));
+        }
+        let mut by = rect.max.y - 10.0;
+        for (t, c) in badges {
+            let w = 14.0 + 7.5 * t.chars().count() as f32;
+            let r = Rect::from_min_size(pos2(rect.min.x + 10.0, by - 26.0), vec2(w, 26.0));
+            p.rect_filled(r, 7.0, c);
+            p.text(r.center(), Align2::CENTER_CENTER, t, FontId::proportional(13.0), Color32::WHITE);
+            by -= 32.0;
+        }
         // Drag moves the picture, the wheel zooms: a quick tweak without leaving the screen.
         let (drag, scroll) = ui.input(|i| (resp.drag_delta(), if resp.hovered() { i.smooth_scroll_delta.y } else { 0.0 }));
         if drag != egui::Vec2::ZERO || scroll != 0.0 {
@@ -1196,7 +1715,18 @@ impl MagnetsUi {
         let mut y = rect.max.y + 8.0;
         p.text(pos2(area.center().x, y + 10.0), Align2::CENTER_CENTER, name, FontId::proportional(15.0), theme::text());
         y += 24.0;
-        p.text(pos2(area.center().x, y + 8.0), Align2::CENTER_CENTER, "Space add to queue  ·  X skip  ·  1-9 copies  ·  ← → browse  ·  N newest  ·  P print now  ·  drag / wheel to adjust", FontId::proportional(12.0), theme::text_dim());
+        let hint = format!(
+            "{} add to queue  ·  {} skip  ·  1-9 copies  ·  {} {} browse  ·  {} newest  ·  {} print now  ·  {} auto exposure  ·  {} turn  ·  drag / wheel to adjust",
+            self.key_name(Act::Approve),
+            self.key_name(Act::Skip),
+            self.key_name(Act::Prev),
+            self.key_name(Act::Next),
+            self.key_name(Act::Newest),
+            self.key_name(Act::Print),
+            self.key_name(Act::AutoExp),
+            self.key_name(Act::Orient)
+        );
+        p.text(pos2(area.center().x, y + 8.0), Align2::CENTER_CENTER, hint, FontId::proportional(12.0), theme::text_dim());
         y += 24.0;
         if burst != 0 {
             let members: Vec<u64> = self.project.magnets.iter().filter(|m| m.burst == burst).map(|m| m.uid).collect();
@@ -1219,6 +1749,15 @@ impl MagnetsUi {
                     x += 40.0;
                 }
             }
+        }
+    }
+
+    pub fn key_name(&self, a: Act) -> String {
+        let k = operator::key_for(&self.prefs.keys, a);
+        match k {
+            egui::Key::ArrowLeft => "←".into(),
+            egui::Key::ArrowRight => "→".into(),
+            k => k.name().to_string(),
         }
     }
 
@@ -1291,7 +1830,7 @@ impl MagnetsUi {
                     self.set_copies(u, qty + 1);
                 }
             }
-            let busy = self.layout.job.is_some();
+            let busy = self.printing();
             if self.big_button(ui, vec2(w, h), if busy { "Printing…" } else { "Print" }, theme::ACCENT, !busy && q > 0) {
                 self.print_now();
             }
@@ -1326,7 +1865,7 @@ impl MagnetsUi {
             ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(r.width() * f, r.height())), 7.0, theme::GREEN);
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                let busy = self.layout.job.is_some();
+                let busy = self.printing();
                 let on = !busy && q > 0;
                 if ui.add_enabled(on, egui::Button::new(RichText::new(if busy { "Printing…" } else { "Print now" }).color(Color32::WHITE)).fill(theme::ACCENT).min_size(vec2(110.0, 30.0))).on_hover_text("P").clicked() {
                     self.print_now();
@@ -1340,6 +1879,11 @@ impl MagnetsUi {
             if let Some(j) = &self.layout.job {
                 let (d, t) = (j.done_count(), j.total_count());
                 ui.add(egui::ProgressBar::new(d as f32 / t.max(1) as f32).desired_width(ui.available_width()).text(format!("{} {d} of {t}", j.what)));
+            }
+            if let Some(h) = &self.event.hub {
+                for (name, jobs, d, t) in h.status() {
+                    ui.add(egui::ProgressBar::new(d as f32 / t.max(1) as f32).desired_width(ui.available_width()).text(format!("{name}: {d} of {t}{}", if jobs > 1 { format!(" (+{} waiting)", jobs - 1) } else { String::new() })));
+                }
             }
             ui.add_space(10.0);
 
@@ -1368,6 +1912,7 @@ impl MagnetsUi {
                 ui.label(format!("Total: {:.2}", self.project.ev.price * printed as f32));
             }
             ui.add_space(10.0);
+            self.side_extras(ui);
             self.waiting_list(ui);
         });
     }

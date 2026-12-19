@@ -4467,6 +4467,7 @@ dependencies = [
  "eframe",
  "embed-resource",
  "image",
+ "lcms2",
  "raw-window-handle",
  "rayon",
  "rfd",

@@ -36,6 +36,8 @@ pub struct Spec {
     /// The canvas includes the bleed (export, print); else just the trim area.
     pub with_bleed: bool,
     pub part: Part,
+    /// Photos for the photo areas after the first.
+    pub extras: Vec<super::project::PhotoKey>,
     /// Normalise the exposure of the photo.
     pub auto_exp: bool,
     /// Enlarge with a sharper filter.
@@ -61,6 +63,7 @@ impl Spec {
             event: p.event.clone(),
             with_bleed,
             part,
+            extras: m.extra.iter().map(|(p, e)| super::project::PhotoKey { path: p.clone(), edit: e.clone() }).collect(),
             auto_exp: m.auto_exp,
             upscale: m.upscale,
             lut: super::lut::cached(&p.lut_path),
@@ -616,6 +619,23 @@ pub enum Quality {
 }
 
 /// Draws the magnet at `w_px` × `h_px` (the canvas: trim only, or trim plus bleed).
+/// A photo for a collage area, kept in a small cache so a sheet does not decode it again.
+fn extra_photo(key: &super::project::PhotoKey, edge: u32) -> Option<std::sync::Arc<RgbImage>> {
+    static CACHE: std::sync::Mutex<Vec<(super::project::PhotoKey, u32, std::sync::Arc<RgbImage>)>> = std::sync::Mutex::new(Vec::new());
+    let edge = edge.clamp(300, 2400);
+    if let Some(hit) = CACHE.lock().ok()?.iter().find(|(k, e, _)| k == key && *e >= edge) {
+        return Some(hit.2.clone());
+    }
+    let p = std::sync::Arc::new(super::engine::load_photo(key, edge).ok()?.img);
+    let mut c = CACHE.lock().ok()?;
+    c.retain(|(k, _, _)| k != key);
+    c.push((key.clone(), edge, p.clone()));
+    if c.len() > 24 {
+        c.remove(0);
+    }
+    Some(p)
+}
+
 pub fn render(spec: &Spec, photo: Option<&RgbImage>, w_px: u32, h_px: u32, q: Quality) -> RgbaImage {
     let b = if spec.with_bleed { spec.bleed } else { 0.0 };
     let (spanx, spany) = (spec.size.0 + 2.0 * b, spec.size.1 + 2.0 * b);
@@ -670,7 +690,15 @@ pub fn render(spec: &Spec, photo: Option<&RgbImage>, w_px: u32, h_px: u32, q: Qu
             // More placeholders show the same photo.
             Kind::Photo { radius } => {
                 if spec.part == Part::All {
-                    draw_main(&mut img, (l.x, l.y, l.w, l.h), *radius, l.opacity);
+                    // The n-th photo area after the first shows the n-th extra photo, if given.
+                    let nth = spec.layers[..i].iter().filter(|p| p.visible && matches!(p.kind, Kind::Photo { .. })).count().saturating_sub(1);
+                    match spec.extras.get(nth).and_then(|k| extra_photo(k, w_px.max(h_px))) {
+                        Some(p) => {
+                            let o = orient(&p, &Crop::default());
+                            draw_photo(&mut img, &o, m.rect(l.x, l.y, l.w, l.h), *radius * m.k(), &Crop::default(), l.opacity, filter, false, spec.lut.as_deref());
+                        }
+                        None => draw_main(&mut img, (l.x, l.y, l.w, l.h), *radius, l.opacity),
+                    }
                 }
             }
             Kind::Image { path } => draw_image(&mut img, m, l, path),
@@ -797,6 +825,7 @@ mod tests {
             event: "Party".into(),
             with_bleed: true,
             part: Part::All,
+            extras: Vec::new(),
             auto_exp: false,
             upscale: false,
             lut: None,

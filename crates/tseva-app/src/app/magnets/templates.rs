@@ -56,6 +56,22 @@ fn build(t: &T, land: bool) -> Frame {
     Frame { id: 0, name: format!("{} ({})", t.name, if land { "landscape" } else { "portrait" }), category: t.category.into(), layers, design: (w, h), landscape_variant: None }
 }
 
+/// Frames with several photo areas: a strip of three and a 2 x 2 collage (portrait).
+pub fn multi() -> Vec<Frame> {
+    let white = Layer::new("Background", Kind::Rect { fill: Some([255, 255, 255]), stroke: [255, 255, 255], width: 0.0, radius: 0.0, inside: true }, -5.0, -5.0, 84.0, 115.0);
+    let photo = |n: usize, x: f32, y: f32, w: f32, h: f32| Layer::new(&format!("Photo {n}"), Kind::Photo { radius: 0.0 }, x, y, w, h);
+    let mut strip = vec![white.clone()];
+    for i in 0..3 {
+        strip.push(photo(i + 1, 5.0, 5.0 + i as f32 * 31.0, 64.0, 29.0));
+    }
+    let mut collage = vec![white];
+    for i in 0..4 {
+        collage.push(photo(i + 1, 4.0 + (i % 2) as f32 * 33.0, 4.0 + (i / 2) as f32 * 47.0, 33.0 - 1.0, 46.0));
+    }
+    let mk = |name: &str, layers| Frame { id: 0, name: name.into(), category: "Collage".into(), layers, design: (74.0, 105.0), landscape_variant: None };
+    vec![mk("Strip (3 photos)", strip), mk("Collage (4 photos)", collage)]
+}
+
 /// All ready-made frames: each style in portrait and landscape.
 pub fn all() -> Vec<Frame> {
     TEMPLATES.iter().flat_map(|t| [build(t, false), build(t, true)]).collect()
@@ -74,5 +90,8 @@ mod tests {
             assert!(p.x >= 0.0 && p.y >= 0.0 && p.x + p.w <= f.design.0 && p.y + p.h <= f.design.1, "{}", f.name);
         }
         assert_eq!(all().len(), 12);
+        let m = multi();
+        assert_eq!(m[0].layers.iter().filter(|l| matches!(l.kind, Kind::Photo { .. })).count(), 3);
+        assert_eq!(m[1].layers.iter().filter(|l| matches!(l.kind, Kind::Photo { .. })).count(), 4);
     }
 }

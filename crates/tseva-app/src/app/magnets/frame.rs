@@ -475,7 +475,7 @@ impl MagnetsUi {
             }
             ui.menu_button("Templates ▾", |ui| {
                 widgets::dim_text(ui, "Adds a copy to your library");
-                for t in templates::all() {
+                for t in templates::all().into_iter().chain(templates::multi()) {
                     if ui.button(&t.name).clicked() {
                         ui.close();
                         let id = self.lib.add(t);

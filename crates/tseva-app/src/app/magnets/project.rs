@@ -177,6 +177,9 @@ pub struct Magnet {
     pub qty_manual: bool,
     /// What the guest chose on the guest screen: 0 nothing, 1 approved, 2 wants a retake.
     pub guest_choice: u8,
+    /// Photos (path, edits) for the photo areas after the first, in order; a missing one
+    /// shows the main photo.
+    pub extra: Vec<(String, String)>,
 }
 
 impl Default for Magnet {
@@ -215,6 +218,7 @@ impl Default for Magnet {
             spoil_reason: String::new(),
             spoil_pending: false,
             qty_manual: false,
+            extra: Vec::new(),
             guest_choice: 0,
         }
     }

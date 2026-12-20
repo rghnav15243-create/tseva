@@ -25,6 +25,7 @@ mod crop;
 mod masks;
 mod catalogs;
 mod lr_import;
+mod reliability;
 mod import;
 mod photo_menu;
 mod workflow;
@@ -296,6 +297,8 @@ pub struct TsevaApp {
     catalog_dialog: Option<catalogs::CatalogDialog>,
     /// Import Lightroom Catalog… dialog.
     lr_import: Option<lr_import::LrImportUi>,
+    /// Integrity, backups and recovery, crash notice, interrupted imports (reliability.rs).
+    rel: reliability::State,
     focus: photo_menu::FocusCache,
     confirm_remove: Option<Vec<i64>>,
     /// Before-settings of the last sync, for undo.
@@ -406,7 +409,8 @@ impl TsevaApp {
         // The catalog last used (File > Open / New Catalog), else the default one.
         let catalog_path = catalogs::recent(&data_dir).into_iter().find(|p| p.is_file()).unwrap_or_else(|| data_dir.join("catalog.sqlite"));
         catalogs::remember(&data_dir, &catalog_path);
-        let catalog = Catalog::open(&catalog_path).expect("cannot open catalog");
+        let rel = reliability::State::start(&data_dir);
+        let (catalog, recovery) = reliability::open_checked(&catalog_path, &data_dir);
         let cache = Arc::new(ThumbCache::new(data_dir.join("thumbs")));
         let loader = Loader::new(cc.egui_ctx.clone(), cache, DISPLAY_EDGE);
         let last = catalog.setting("last_folder").ok().flatten().map(PathBuf::from);
@@ -512,6 +516,7 @@ impl TsevaApp {
             importer: None,
             catalog_dialog: None,
             lr_import: None,
+            rel,
             focus: Default::default(),
             confirm_remove: None,
             last_sync: None,
@@ -526,6 +531,7 @@ impl TsevaApp {
             merge: Default::default(),
             mag: None,
         };
+        app.rel.recovery = recovery;
         if let Some(f) = start_folder.or(last).filter(|f| f.is_dir()) {
             app.open_folder(&cc.egui_ctx, f);
         }
@@ -534,6 +540,7 @@ impl TsevaApp {
 
     fn screenshot_hook(&mut self, ctx: &egui::Context) {
         let mode = std::env::var("TSEVA_SCREENSHOT_VIEW").unwrap_or_default();
+        self.reliability_screenshot(&mode);
         self.video_screenshot_setup(&mode, self.shot.as_ref().map_or(0, |s| s.1));
         if mode == "cull" && self.shot.as_ref().is_some_and(|s| s.1 == 5) && self.selected.is_some() {
             self.choose_best(); // as if the button was pressed
@@ -1792,6 +1799,7 @@ impl eframe::App for TsevaApp {
         self.poll_find(ctx);
         self.recompute_groups();
         self.autosave(ctx);
+        self.reliability_ui(ctx);
         if self.view != View::Magnets {
             for a in Self::collect_actions(ctx) {
                 self.apply(ctx, a);
@@ -1808,6 +1816,7 @@ impl eframe::App for TsevaApp {
         }
         let bar = |m: i8| egui::Frame::new().fill(theme::panel()).inner_margin(egui::Margin::symmetric(10, m));
         egui::Panel::top("header").frame(bar(5)).show(root, |ui| self.header(ctx, ui));
+        self.reliability_banner(ctx, root);
         if self.view == View::Grid && self.show_filter_bar {
             egui::Panel::top("filterbar")
                 .frame(egui::Frame::new().fill(theme::ui(Color32::from_rgb(34, 34, 36))).inner_margin(egui::Margin::symmetric(10, 5)))

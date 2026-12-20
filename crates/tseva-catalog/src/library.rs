@@ -363,7 +363,7 @@ impl Catalog {
         rows.collect()
     }
 
-    fn keyword_id(&self, name: &str) -> Result<i64, DbError> {
+    pub(crate) fn keyword_id(&self, name: &str) -> Result<i64, DbError> {
         self.conn.execute("INSERT OR IGNORE INTO keywords (name) VALUES (?1)", [name])?;
         self.conn.query_row("SELECT id FROM keywords WHERE name = ?1", [name], |r| r.get(0))
     }

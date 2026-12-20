@@ -13,6 +13,8 @@ pub use rusqlite::Error as DbError;
 
 mod library;
 mod people;
+pub mod reliability;
+pub mod transfer;
 pub use people::{FaceRow, NewFace, Person};
 pub mod xmp;
 pub mod lrcat;

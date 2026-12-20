@@ -186,29 +186,31 @@ fn add_ai(a: &mut Analysis, path: &Path, img: &image::RgbImage, m: &tseva_ai::Mo
     }
     // Small subjects: measure on the full-size preview (decoded once, only if needed).
     let small = boxes.iter().any(|b| b.w.max(b.h) < SMALL_SUBJECT);
-    let mut full: Option<(image::GrayImage, f32)> = None;
+    let mut full: Option<(FullPreview, f32)> = None;
     if small {
-      timing::time("full preview", || {
-        if let Ok(mut raw) = RawFile::open(path) {
-            let flip = raw.info().flip;
-            if let Ok(big) = raw.preview().map_err(|e| Error(e.to_string())).and_then(decode_preview) {
-                // Grey first: rotating one channel instead of three is much cheaper.
-                let big = orient(DynamicImage::ImageLuma8(big.to_luma8()), flip).to_luma8();
-                let s = big.width() as f32 / img.width() as f32;
-                if s > 1.2 {
-                    full = Some((big, s));
+        timing::time("full preview", || {
+            if let Ok(mut raw) = RawFile::open(path) {
+                let flip = raw.info().flip;
+                if let Ok(big) = raw.preview().map_err(|e| Error(e.to_string())).and_then(decode_preview) {
+                    let big = FullPreview { rgb: big.into_rgb8(), flip };
+                    let s = big.size().0 as f32 / img.width() as f32;
+                    if s > 1.2 {
+                        full = Some((big, s));
+                    }
                 }
             }
-        }
-      });
+        });
     }
     let mut vals = Vec::new();
     for b in boxes.drain(..) {
-        let (src, s) = match &full {
-            Some((g, s)) if b.w.max(b.h) < SMALL_SUBJECT => (g, *s),
-            _ => (&gray, 1.0),
-        };
-        if let Some(v) = timing::time("crop sharp", || crop_sharpness(src, &b, s)) {
+        let v = timing::time("crop sharp", || match &full {
+            Some((big, s)) if b.w.max(b.h) < SMALL_SUBJECT => {
+                let (w, h) = big.size();
+                crop_rect(w, h, &b, *s).map(|r| crop_sharpness_of(big.grey_crop(r)))
+            }
+            _ => crop_sharpness(&gray, &b, 1.0),
+        });
+        if let Some(v) = v {
             vals.push(v);
         }
     }
@@ -241,35 +243,81 @@ pub fn key_faces(faces: Vec<tseva_ai::Face>, gray: &GrayImage) -> Vec<tseva_ai::
         .collect()
 }
 
-/// Laplacian variance inside box `b` (given in analysis-image pixels, scaled by `s` into `g`).
-fn crop_sharpness(g: &GrayImage, b: &tseva_ai::BBox, s: f32) -> Option<f32> {
-    let x = ((b.x * s).max(0.0) as u32).min(g.width().saturating_sub(2));
-    let y = ((b.y * s).max(0.0) as u32).min(g.height().saturating_sub(2));
-    let w = ((b.w * s) as u32).min(g.width() - x);
-    let h = ((b.h * s) as u32).min(g.height() - y);
+/// The full-size preview, kept as decoded RGB. Grey crops are cut from it on demand, so
+/// the whole frame (often 24 megapixels) never has to be turned grey or rotated upright.
+struct FullPreview {
+    rgb: image::RgbImage,
+    /// EXIF-style orientation code, as for [orient].
+    flip: i32,
+}
+
+impl FullPreview {
+    /// Width and height after turning the picture upright.
+    fn size(&self) -> (u32, u32) {
+        let (w, h) = self.rgb.dimensions();
+        if matches!(self.flip, 5 | 6) { (h, w) } else { (w, h) }
+    }
+
+    /// The grey pixels of an upright rectangle (x, y, w, h), identical to cutting the same
+    /// rectangle from the upright grey picture.
+    fn grey_crop(&self, (x, y, w, h): (u32, u32, u32, u32)) -> GrayImage {
+        let (sw, sh) = self.rgb.dimensions();
+        // The same rectangle in the picture as stored, and how to turn the cut-out upright.
+        let (rect, turn): ((u32, u32, u32, u32), fn(&GrayImage) -> GrayImage) = match self.flip {
+            3 => ((sw - x - w, sh - y - h, w, h), |g| imageops::rotate180(g)),
+            6 => ((y, sh - x - w, h, w), |g| imageops::rotate90(g)),
+            5 => ((sw - y - h, x, h, w), |g| imageops::rotate270(g)),
+            _ => ((x, y, w, h), |g| g.clone()),
+        };
+        let part = imageops::crop_imm(&self.rgb, rect.0, rect.1, rect.2, rect.3).to_image();
+        turn(&DynamicImage::ImageRgb8(part).to_luma8())
+    }
+}
+
+/// The rectangle (x, y, w, h) of box `b` (analysis-image pixels, scaled by `s`) inside a
+/// picture of the given size, or None if it is too small to measure.
+fn crop_rect(width: u32, height: u32, b: &tseva_ai::BBox, s: f32) -> Option<(u32, u32, u32, u32)> {
+    let x = ((b.x * s).max(0.0) as u32).min(width.saturating_sub(2));
+    let y = ((b.y * s).max(0.0) as u32).min(height.saturating_sub(2));
+    let w = ((b.w * s) as u32).min(width - x);
+    let h = ((b.h * s) as u32).min(height - y);
     if w < 8 || h < 8 {
         return None;
     }
-    let crop = imageops::crop_imm(g, x, y, w, h).to_image();
+    Some((x, y, w, h))
+}
+
+/// Laplacian variance inside box `b` (given in analysis-image pixels, scaled by `s` into `g`).
+fn crop_sharpness(g: &GrayImage, b: &tseva_ai::BBox, s: f32) -> Option<f32> {
+    let (x, y, w, h) = crop_rect(g.width(), g.height(), b, s)?;
+    Some(crop_sharpness_of(imageops::crop_imm(g, x, y, w, h).to_image()))
+}
+
+/// Laplacian variance of a crop, after resampling it to a standard size.
+fn crop_sharpness_of(crop: GrayImage) -> f32 {
+    let (w, h) = crop.dimensions();
     let k = SUBJECT_EDGE as f32 / w.max(h) as f32;
     let crop = imageops::resize(&crop, ((w as f32 * k) as u32).max(8), ((h as f32 * k) as u32).max(8), imageops::FilterType::Triangle);
-    Some(laplacian_var(&crop))
+    laplacian_var(&crop)
 }
 
 fn laplacian_var(g: &GrayImage) -> f32 {
     let (w, h) = (g.width() as usize, g.height() as usize);
     let px = g.as_raw();
-    let (mut s, mut q, mut n) = (0f64, 0f64, 0f64);
+    // Whole-number sums: exactly what f64 sums would give here (every partial sum is far
+    // below 2^53), but quicker.
+    let (mut s, mut q, mut n) = (0i64, 0i64, 0i64);
     for y in 1..h.saturating_sub(1) {
+        let row = &px[y * w..(y + 1) * w];
+        let (above, below) = (&px[(y - 1) * w..y * w], &px[(y + 1) * w..(y + 2) * w]);
         for x in 1..w.saturating_sub(1) {
-            let i = y * w + x;
-            let l = (4 * px[i] as i32 - px[i - 1] as i32 - px[i + 1] as i32 - px[i - w] as i32 - px[i + w] as i32) as f64;
-            s += l;
-            q += l * l;
-            n += 1.0;
+            let l = 4 * row[x] as i32 - row[x - 1] as i32 - row[x + 1] as i32 - above[x] as i32 - below[x] as i32;
+            s += l as i64;
+            q += (l * l) as i64;
         }
+        n += w.saturating_sub(2) as i64;
     }
-    if n == 0.0 { 0.0 } else { (q / n - (s / n).powi(2)).max(0.0) as f32 }
+    if n == 0 { 0.0 } else { (q as f64 / n as f64 - (s as f64 / n as f64).powi(2)).max(0.0) as f32 }
 }
 
 pub fn analyze(img: &DynamicImage) -> Analysis {
@@ -302,32 +350,36 @@ pub fn analyze_gray(g: &GrayImage) -> Analysis {
 
     // Laplacian variance, overall and per tile.
     let t = TILES as usize;
-    let mut tile_sum = vec![0f64; t * t];
-    let mut tile_sq = vec![0f64; t * t];
-    let mut tile_n = vec![0u32; t * t];
-    let (mut all_sum, mut all_sq, mut all_n) = (0f64, 0f64, 0u64);
+    // Whole-number sums: exactly what f64 sums would give here (every partial sum is far
+    // below 2^53), but quicker.
+    let mut tile_sum = vec![0i64; t * t];
+    let mut tile_sq = vec![0i64; t * t];
+    let mut tile_n = vec![0i64; t * t];
     let w_us = w as usize;
+    let tile_col: Vec<usize> = (0..w_us).map(|x| (x * t / w_us).min(t - 1)).collect();
     for y in 1..h.saturating_sub(1) as usize {
         let ty = (y * t / h as usize).min(t - 1);
-        let row = y * w_us;
+        let row = &px[y * w_us..(y + 1) * w_us];
+        let (above, below) = (&px[(y - 1) * w_us..y * w_us], &px[(y + 1) * w_us..(y + 2) * w_us]);
+        let tiles = ty * t;
         for x in 1..w_us.saturating_sub(1) {
-            let c = px[row + x] as i32;
-            let l = 4 * c - px[row + x - 1] as i32 - px[row + x + 1] as i32 - px[row - w_us + x] as i32
-                - px[row + w_us + x] as i32;
-            let l = l as f64;
-            let tx = (x * t / w_us).min(t - 1);
-            let ti = ty * t + tx;
-            tile_sum[ti] += l;
-            tile_sq[ti] += l * l;
+            let l = 4 * row[x] as i32 - row[x - 1] as i32 - row[x + 1] as i32 - above[x] as i32 - below[x] as i32;
+            let ti = tiles + tile_col[x];
+            tile_sum[ti] += l as i64;
+            tile_sq[ti] += (l * l) as i64;
             tile_n[ti] += 1;
-            all_sum += l;
-            all_sq += l * l;
-            all_n += 1;
         }
     }
-    let var = |s: f64, q: f64, n: f64| if n > 0.0 { (q / n - (s / n).powi(2)).max(0.0) } else { 0.0 };
-    let sharpness = var(all_sum, all_sq, all_n as f64) as f32;
-    let mut tiles: Vec<f32> = (0..t * t).map(|i| var(tile_sum[i], tile_sq[i], tile_n[i] as f64) as f32).collect();
+    let (all_sum, all_sq, all_n) = (tile_sum.iter().sum::<i64>(), tile_sq.iter().sum::<i64>(), tile_n.iter().sum::<i64>());
+    let var = |s: i64, q: i64, n: i64| {
+        if n > 0 {
+            (q as f64 / n as f64 - (s as f64 / n as f64).powi(2)).max(0.0)
+        } else {
+            0.0
+        }
+    };
+    let sharpness = var(all_sum, all_sq, all_n) as f32;
+    let mut tiles: Vec<f32> = (0..t * t).map(|i| var(tile_sum[i], tile_sq[i], tile_n[i]) as f32).collect();
     tiles.sort_by(|a, b| a.total_cmp(b));
     let detail = tiles[(tiles.len() * 9 / 10).min(tiles.len() - 1)];
 
@@ -634,6 +686,34 @@ pub fn rank(group: &[Analysis]) -> Vec<Verdict> {
 mod tests {
     use super::*;
     use image::Luma;
+
+    /// Some deterministic noise, so every pixel differs.
+    fn noisy_rgb(w: u32, h: u32) -> image::RgbImage {
+        image::RgbImage::from_fn(w, h, |x, y| {
+            let v = x.wrapping_mul(2654435761).wrapping_add(y.wrapping_mul(40503)).wrapping_mul(2246822519);
+            image::Rgb([(v >> 8) as u8, (v >> 16) as u8, (v >> 24) as u8])
+        })
+    }
+
+    #[test]
+    fn grey_crop_matches_upright_picture() {
+        let rgb = noisy_rgb(70, 45);
+        for flip in [0, 1, 3, 5, 6] {
+            let upright = orient(DynamicImage::ImageRgb8(rgb.clone()), flip).to_luma8();
+            let full = FullPreview { rgb: rgb.clone(), flip };
+            assert_eq!(full.size(), upright.dimensions(), "flip {flip}");
+            for rect in [(0, 0, 20, 10), (5, 7, 30, 30), (40, 3, 25, 20), (0, 30, 25, 15), (10, 0, 8, 40)] {
+                let (x, y, w, h) = rect;
+                if x + w > upright.width() || y + h > upright.height() {
+                    continue;
+                }
+                let want = imageops::crop_imm(&upright, x, y, w, h).to_image();
+                let got = full.grey_crop(rect);
+                assert_eq!(got.dimensions(), want.dimensions(), "flip {flip} rect {rect:?}");
+                assert_eq!(got.as_raw(), want.as_raw(), "flip {flip} rect {rect:?}");
+            }
+        }
+    }
 
     /// A synthetic "photo": fine checker texture in the middle, flat elsewhere.
     fn textured(w: u32, h: u32) -> GrayImage {

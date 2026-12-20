@@ -8,6 +8,9 @@ use std::time::Instant;
 
 use tseva_raw::{is_photo_extension, DevelopOptions, Preview, RawFile};
 
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod merge;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;

@@ -15,3 +15,4 @@ tseva-ai = { path = "../tseva-ai" }
 tseva-merge = { path = "../tseva-merge" }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 png = "0.17"
+mimalloc = "0.1"

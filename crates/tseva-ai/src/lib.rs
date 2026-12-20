@@ -210,7 +210,9 @@ fn load(dir: &Path, file: &str) -> Result<Plan> {
     if !p.is_file() {
         return Err(AiError(format!("model missing: {}", p.display())));
     }
-    Ok(tract_onnx::onnx().model_for_path(&p)?.into_optimized()?.into_runnable()?)
+    let model = timing::time("load: read", || tract_onnx::onnx().model_for_path(&p))?;
+    let model = timing::time("load: optimise", || model.into_optimized())?;
+    Ok(model.into_runnable()?)
 }
 
 const COCO: [&str; 80] = [
@@ -245,12 +247,15 @@ fn fit_square(img: &RgbImage, size: u32) -> (RgbImage, f32) {
 /// NCHW f32 tensor, BGR channel order, `(v - mean[c]) / std[c]` (mean/std given in BGR order).
 fn bgr_tensor(img: &RgbImage, mean: [f32; 3], std: [f32; 3]) -> Tensor {
     let (w, h) = (img.width() as usize, img.height() as usize);
+    // Every channel value maps to one of 256 results: work them out once (same arithmetic).
+    let lut: [[f32; 256]; 3] = std::array::from_fn(|c| std::array::from_fn(|v| (v as f32 - mean[c]) / std[c]));
     let mut data = vec![0f32; 3 * w * h];
+    let (b_plane, rest) = data.split_at_mut(w * h);
+    let (g_plane, r_plane) = rest.split_at_mut(w * h);
     for (i, p) in img.pixels().enumerate() {
-        let bgr = [p[2], p[1], p[0]];
-        for c in 0..3 {
-            data[c * w * h + i] = (bgr[c] as f32 - mean[c]) / std[c];
-        }
+        b_plane[i] = lut[0][p[2] as usize];
+        g_plane[i] = lut[1][p[1] as usize];
+        r_plane[i] = lut[2][p[0] as usize];
     }
     tract_ndarray::Array4::from_shape_vec((1, 3, h, w), data).expect("shape").into()
 }
@@ -359,15 +364,28 @@ pub(crate) fn yunet_detect(yunet: &Plan, img: &RgbImage, min_score: f32) -> Resu
 
 impl Models {
     pub fn load(dir: &Path) -> Result<Self> {
-        Ok(Self {
-            yunet: load(dir, YUNET_FILE)?,
-            eye: load(dir, EYE_FILE)?,
-            fer: load(dir, FER_FILE)?,
-            nanodet: load(dir, NANODET_FILE)?,
-            mesh: match (load(dir, MESH_FILE), load(dir, BLEND_FILE)) {
-                (Ok(m), Ok(b)) => Some((m, b)),
-                _ => None,
-            },
+        // Reading and optimising a model takes tens to hundreds of milliseconds, and the
+        // models are independent: load them side by side.
+        std::thread::scope(|s| {
+            let yunet = s.spawn(|| load(dir, YUNET_FILE));
+            let eye = s.spawn(|| load(dir, EYE_FILE));
+            let fer = s.spawn(|| load(dir, FER_FILE));
+            let mesh = s.spawn(|| load(dir, MESH_FILE));
+            let blend = s.spawn(|| load(dir, BLEND_FILE));
+            let nanodet = load(dir, NANODET_FILE);
+            let done = |h: std::thread::ScopedJoinHandle<'_, Result<Plan>>| {
+                h.join().unwrap_or_else(|_| Err(AiError("model loading panicked".into())))
+            };
+            Ok(Self {
+                yunet: done(yunet)?,
+                eye: done(eye)?,
+                fer: done(fer)?,
+                nanodet: nanodet?,
+                mesh: match (done(mesh), done(blend)) {
+                    (Ok(m), Ok(b)) => Some((m, b)),
+                    _ => None,
+                },
+            })
         })
     }
 

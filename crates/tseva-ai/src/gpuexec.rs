@@ -1096,11 +1096,13 @@ impl<'a> Run<'a> {
 
     // --- convolutions and pooling ------------------------------------------------------------
 
-    /// (channels, height, width) offset of a spatial tensor: 4 axes with batch 1, or 3 without.
-    fn chw(shape: &[usize], format: &DataFormat) -> G<(usize, usize, usize)> {
+    /// (batch, channels, height, width, channels last) of a spatial tensor.
+    fn chw(shape: &[usize], format: &DataFormat) -> G<(usize, usize, usize, usize, bool)> {
         match (format, shape.len()) {
-            (DataFormat::NCHW, 4) if shape[0] == 1 => Ok((shape[1], shape[2], shape[3])),
-            (DataFormat::CHW, 3) => Ok((shape[0], shape[1], shape[2])),
+            (DataFormat::NCHW, 4) => Ok((shape[0], shape[1], shape[2], shape[3], false)),
+            (DataFormat::CHW, 3) => Ok((1, shape[0], shape[1], shape[2], false)),
+            (DataFormat::NHWC, 4) => Ok((shape[0], shape[3], shape[1], shape[2], true)),
+            (DataFormat::HWC, 3) => Ok((1, shape[2], shape[0], shape[1], true)),
             _ => no(),
         }
     }
@@ -1159,28 +1161,40 @@ impl<'a> Run<'a> {
         }
         let osh = self.out_shape(node)?;
         let ish = self.shape(node.inputs[0])?;
-        let (cin, ih, iw) = Self::chw(&ish, &c.pool_spec.data_format)?;
-        let (cout, oh, ow) = Self::chw(&osh, &c.pool_spec.data_format)?;
+        let (nb, cin, ih, iw, last) = Self::chw(&ish, &c.pool_spec.data_format)?;
+        let (_, cout, oh, ow, _) = Self::chw(&osh, &c.pool_spec.data_format)?;
         let ksh = self.shape(node.inputs[1])?;
         let ([kh, kw], [sy, sx], [py, px], [dy, dx]) = Self::spec(&c.pool_spec)?;
-        if ksh.len() != 4 || ksh[0] != cout || ksh[1] * c.group != cin || ksh[2] != kh || ksh[3] != kw || self.slots[node.inputs[1].node][node.inputs[1].slot].as_ref().is_none() {
+        if ksh.len() != 4 || ksh[0] != cout || ksh[1] * c.group != cin || ksh[2] != kh || ksh[3] != kw || (c.group != 1 && nb != 1) || nb > 65535 {
             return no();
         }
         self.const_data(node.inputs[1])?;
         let w = self.gbuf(node.inputs[1])?;
         let bias = self.bias(node, 2, cout)?;
-        let a = self.gbuf(node.inputs[0])?;
-        let out = self.cx.alloc(cout * oh * ow)?;
+        let mut a = self.gbuf(node.inputs[0])?;
+        if last {
+            // Channels-last data is turned to channels-first for the kernels, and back.
+            let t = self.cx.alloc(nb * cin * ih * iw)?;
+            self.copy_region(&a, 0, &[(ih * iw * cin) as isize, 1, (iw * cin) as isize, cin as isize], &t, 0, &contiguous(&[nb, cin, ih, iw]), &[nb, cin, ih, iw])?;
+            a = t;
+        }
+        let total = nb * cout * oh * ow;
+        let out = self.cx.alloc(total)?;
         let has_bias = bias.is_some() as usize;
         if c.group == 1 {
-            let pm = Pm::new().u(0, cout).u(1, oh * ow).u(2, cin * kh * kw).u(3, ih).u(4, iw).u(5, ow).u(6, kh).u(7, kw).u(8, sy).u(9, sx).u(10, py).u(11, px).u(12, dy).u(13, dx).u(14, has_bias);
-            self.dispatch("conv", pm, [Some(&a), Some(&w), bias.as_ref()], &out, ((oh * ow).div_ceil(64) as u32, cout.div_ceil(64) as u32, 1));
+            let pm = Pm::new().u(0, cout).u(1, oh * ow).u(2, cin * kh * kw).u(3, ih).u(4, iw).u(5, ow).u(6, kh).u(7, kw).u(8, sy).u(9, sx).u(10, py).u(11, px).u(12, dy).u(13, dx).u(14, has_bias).u(15, cin * ih * iw).u(16, cout * oh * ow);
+            self.dispatch("conv", pm, [Some(&a), Some(&w), bias.as_ref()], &out, ((oh * ow).div_ceil(64) as u32, cout.div_ceil(64) as u32, nb as u32));
         } else {
-            let n = cout * oh * ow;
-            let pm = Pm::new().u(0, n).u(1, cout).u(2, ksh[1]).u(3, ih).u(4, iw).u(5, oh).u(6, ow).u(7, kh).u(8, kw).u(9, sy).u(10, sx).u(11, py).u(12, px).u(13, dy).u(14, dx).u(15, has_bias).u(16, cout / c.group);
-            self.dispatch("gconv", pm, [Some(&a), Some(&w), bias.as_ref()], &out, flat_groups(n));
+            let pm = Pm::new().u(0, total).u(1, cout).u(2, ksh[1]).u(3, ih).u(4, iw).u(5, oh).u(6, ow).u(7, kh).u(8, kw).u(9, sy).u(10, sx).u(11, py).u(12, px).u(13, dy).u(14, dx).u(15, has_bias).u(16, cout / c.group);
+            self.dispatch("gconv", pm, [Some(&a), Some(&w), bias.as_ref()], &out, flat_groups(total));
         }
-        self.put(node, out, osh);
+        if last {
+            let t = self.cx.alloc(total)?;
+            self.copy_region(&out, 0, &contiguous(&[nb, cout, oh, ow]), &t, 0, &[(oh * ow * cout) as isize, 1, (ow * cout) as isize, cout as isize], &[nb, cout, oh, ow])?;
+            self.put(node, t, osh);
+        } else {
+            self.put(node, out, osh);
+        }
         Ok(())
     }
 
@@ -1190,8 +1204,11 @@ impl<'a> Run<'a> {
         }
         let osh = self.out_shape(node)?;
         let ish = self.shape(node.inputs[0])?;
-        let (cin, ih, iw) = Self::chw(&ish, &d.pool_spec.data_format)?;
-        let (cout, oh, ow) = Self::chw(&osh, &d.pool_spec.data_format)?;
+        let (nb, cin, ih, iw, last) = Self::chw(&ish, &d.pool_spec.data_format)?;
+        let (_, cout, oh, ow, _) = Self::chw(&osh, &d.pool_spec.data_format)?;
+        if nb != 1 || last {
+            return no();
+        }
         let ksh = self.shape(node.inputs[1])?;
         let ([kh, kw], [sy, sx], [py, px], [dy, dx]) = Self::spec(&d.pool_spec)?;
         if ksh.len() != 4 || ksh[2] != kh || ksh[3] != kw {
@@ -1217,8 +1234,12 @@ impl<'a> Run<'a> {
         }
         let osh = self.out_shape(node)?;
         let ish = self.shape(node.inputs[0])?;
-        let (c, ih, iw) = Self::chw(&ish, &m.pool_spec.data_format)?;
-        let (_, oh, ow) = Self::chw(&osh, &m.pool_spec.data_format)?;
+        let (nb, c, ih, iw, last) = Self::chw(&ish, &m.pool_spec.data_format)?;
+        let (_, _, oh, ow, _) = Self::chw(&osh, &m.pool_spec.data_format)?;
+        if last {
+            return no();
+        }
+        let c = nb * c;
         let ([kh, kw], [sy, sx], [py, px], _) = Self::spec(&m.pool_spec)?;
         let a = self.gbuf(node.inputs[0])?;
         let n = c * oh * ow;

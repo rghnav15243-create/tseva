@@ -199,7 +199,7 @@ fn bmm(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) l: ve
 
 // Convolution (one group) as a tiled product: o[co, y, x] = bias + Σ w[co, ci, ky, kx]·in[ci, …].
 // a = input, b = weights (O, I, kh, kw), c = bias. U0 cout, U1 oh·ow, U2 cin·kh·kw, U3 ih, U4 iw,
-// U5 ow, U6 kh, U7 kw, U8/9 stride y/x, U10/11 padding y/x, U12/13 dilation y/x, U14 has bias.
+// U5 ow, U6 kh, U7 kw, U8/9 stride y/x, U10/11 padding y/x, U12/13 dilation y/x, U14 has bias, U15/16 batch strides of input / output (workgroup z = batch).
 @compute @workgroup_size(16, 16)
 fn conv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) l: vec3<u32>) {
     let M = U(0u);
@@ -213,6 +213,7 @@ fn conv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) l: v
     let kk = kh * kw;
     let n0 = wg.x * 64u;
     let m0 = wg.y * 64u;
+    let ibase = wg.z * U(15u);
     let t = l.y * 16u + l.x;
     var acc: array<f32, 16>;
     for (var k0 = 0u; k0 < K; k0 += 16u) {
@@ -237,7 +238,7 @@ fn conv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) l: v
                 let ox = n - oy * ow;
                 let iy = i32(oy * U(8u) + ky * U(12u)) - i32(U(10u));
                 let ix = i32(ox * U(9u) + kx * U(13u)) - i32(U(11u));
-                if (iy >= 0 && iy < ih && ix >= 0 && ix < iw) { bv = a[(ci * u32(ih) + u32(iy)) * u32(iw) + u32(ix)]; }
+                if (iy >= 0 && iy < ih && ix >= 0 && ix < iw) { bv = a[ibase + (ci * u32(ih) + u32(iy)) * u32(iw) + u32(ix)]; }
             }
             Bs[kb * 64u + nb] = bv;
         }
@@ -263,7 +264,7 @@ fn conv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) l: v
         for (var j = 0u; j < 4u; j++) {
             let n = n0 + l.x + j * 16u;
             if (n >= N) { continue; }
-            o[m * N + n] = acc[i * 4u + j] + bias;
+            o[wg.z * U(16u) + m * N + n] = acc[i * 4u + j] + bias;
         }
     }
 }

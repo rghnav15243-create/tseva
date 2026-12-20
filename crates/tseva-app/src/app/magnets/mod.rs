@@ -936,7 +936,9 @@ impl MagnetsUi {
     }
 }
 
-pub const PHOTO_EXT: [&str; 12] = ["jpg", "jpeg", "png", "tif", "tiff", "heic", "arw", "cr2", "cr3", "dng", "nef", "raf"];
+pub const PHOTO_EXT: [&str; 34] = [
+    "jpg", "jpeg", "png", "tif", "tiff", "heic", "heif", "arw", "srf", "sr2", "cr3", "cr2", "crw", "dng", "nef", "nrw", "raf", "orf", "ori", "rw2", "raw", "rwl", "pef", "srw", "3fr", "fff", "iiq", "erf", "kdc", "dcr", "mrw", "mos", "mef", "gpr",
+];
 
 pub fn is_photo(p: &Path) -> bool {
     p.extension().is_some_and(|e| tseva_raw::is_photo_extension(&e.to_string_lossy()))

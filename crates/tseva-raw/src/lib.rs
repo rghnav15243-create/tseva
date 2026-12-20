@@ -801,7 +801,12 @@ impl Drop for OwnedImage {
 
 /// File extensions TSEVA treats as RAW.
 pub fn is_raw_extension(ext: &str) -> bool {
-    matches!(ext.to_ascii_lowercase().as_str(), "arw" | "cr3" | "cr2" | "dng" | "nef" | "raf")
+    // Every common RAW type LibRaw decodes: Sony, Canon, Nikon, Fujifilm, DNG, Olympus/OM,
+    // Panasonic, Leica, Pentax, Samsung, Hasselblad, Phase One, Kodak, Minolta, Mamiya, GoPro.
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "arw" | "srf" | "sr2" | "cr3" | "cr2" | "crw" | "dng" | "nef" | "nrw" | "raf" | "orf" | "ori" | "rw2" | "raw" | "rwl" | "pef" | "srw" | "3fr" | "fff" | "iiq" | "erf" | "kdc" | "dcr" | "mrw" | "mos" | "mef" | "gpr"
+    )
 }
 
 /// Non-RAW photo formats TSEVA opens: JPEG, PNG, TIFF, HEIC/HEIF.

@@ -282,10 +282,7 @@ impl TsevaApp {
     pub(super) fn rotate_quarter(&mut self, dir: i32) {
         let Some(d) = &mut self.dev else { return };
         let before = d.params.clone();
-        let p = &mut d.params;
-        let c = [p.crop_l, p.crop_t, p.crop_r, p.crop_b];
-        [p.crop_l, p.crop_t, p.crop_r, p.crop_b] = if dir > 0 { [c[3], c[0], c[1], c[2]] } else { [c[1], c[2], c[3], c[0]] };
-        p.rot90 = ((p.rot90 as i32 + dir).rem_euclid(4)) as f32;
+        turn_params(&mut d.params, dir);
         d.undo.push(before);
         d.redo.clear();
         d.dirty = true;
@@ -293,4 +290,33 @@ impl TsevaApp {
         self.zoomed = false;
         self.commit_develop();
     }
+
+    /// Rotate Left / Right outside Edit: turns every selected photo (videos are skipped).
+    pub(super) fn rotate_selected(&mut self, dir: i32) {
+        let videos: std::collections::HashSet<i64> = self.records.iter().filter(|r| r.is_video()).map(|r| r.id).collect();
+        let ids: Vec<i64> = self.selection().into_iter().filter(|id| !videos.contains(id)).collect();
+        let mut done = Vec::new();
+        let mut before = Vec::new();
+        for id in ids {
+            before.push((id, self.catalog.edit_params(id).ok().flatten().unwrap_or_default()));
+            let mut p = self.params_of(id);
+            turn_params(&mut p, dir);
+            if self.catalog.set_edit_params(id, &p.to_text()).is_ok() {
+                done.push(id);
+            }
+        }
+        if !done.is_empty() {
+            // Ctrl+Z puts the settings back, as after a sync.
+            self.last_sync = Some(before);
+            self.refresh_edited_thumbs(&done);
+            self.status = format!("Rotated {} photo{}", done.len(), if done.len() == 1 { "" } else { "s" });
+        }
+    }
+}
+
+/// A quarter turn of the settings: the photo and its crop turn together.
+fn turn_params(p: &mut tseva_develop::Params, dir: i32) {
+    let c = [p.crop_l, p.crop_t, p.crop_r, p.crop_b];
+    [p.crop_l, p.crop_t, p.crop_r, p.crop_b] = if dir > 0 { [c[3], c[0], c[1], c[2]] } else { [c[1], c[2], c[3], c[0]] };
+    p.rot90 = ((p.rot90 as i32 + dir).rem_euclid(4)) as f32;
 }

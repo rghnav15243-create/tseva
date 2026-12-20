@@ -1275,7 +1275,7 @@ impl TsevaApp {
                 }
             }
             Action::RotateLeft | Action::RotateRight if self.view == View::Develop => self.rotate_quarter(if matches!(a, Action::RotateRight) { 1 } else { -1 }),
-            Action::RotateLeft | Action::RotateRight => {}
+            Action::RotateLeft | Action::RotateRight => self.rotate_selected(if matches!(a, Action::RotateRight) { 1 } else { -1 }),
             Action::SelectAll => {
                 self.also = (0..self.visible.len()).filter_map(|p| self.record_at(p).map(|r| r.id)).filter(|id| Some(*id) != self.selected).collect();
                 self.status = format!("{} photos selected", self.also.len() + 1);

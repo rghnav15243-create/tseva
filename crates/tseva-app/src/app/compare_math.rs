@@ -276,7 +276,7 @@ mod tests {
             for (i, a) in cells.iter().enumerate() {
                 assert!(AREA.expand(0.01).contains_rect(*a), "n={n} cell {i} outside");
                 for b in &cells[i + 1..] {
-                    assert!(!a.shrink(0.5).intersects(*b.shrink(0.5)), "n={n} overlap");
+                    assert!(!a.shrink(0.5).intersects(b.shrink(0.5)), "n={n} overlap");
                 }
             }
             assert!(cols >= 1);

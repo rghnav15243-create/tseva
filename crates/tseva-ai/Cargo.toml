@@ -7,4 +7,9 @@ description = "Local AI models for culling: faces, eyes, expressions, subjects"
 
 [dependencies]
 tract-onnx = "0.23"
+# Runs the models on the graphics card (the editing engine's shared device).
+tseva-develop = { path = "../tseva-develop" }
+wgpu = "30"
+bytemuck = "1"
+pollster = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }

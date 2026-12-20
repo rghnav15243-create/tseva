@@ -27,7 +27,7 @@ const LONG: u32 = 640;
 
 pub struct Landscape {
     path: PathBuf,
-    plan: OnceLock<Option<(Plan, u32, u32)>>,
+    plan: OnceLock<Option<(crate::gpuexec::Runner, u32, u32)>>,
 }
 
 impl Landscape {
@@ -48,10 +48,12 @@ impl Landscape {
         let (plan, pw, ph) = self
             .plan
             .get_or_init(|| {
-                crate::timing::time("landscape load", || depth::load_fixed(&self.path, &[(f32::datum_type(), &[1, 3, mh as usize, mw as usize]), (i64::datum_type(), &[1, 64, 64])]))
-                    .map(|p| (p, mw, mh))
-                    .map_err(|e| eprintln!("landscape model: {e}"))
-                    .ok()
+                let shape = [1, 3, mh as usize, mw as usize];
+                let path = self.path.clone();
+                let r = crate::timing::time("landscape load", || {
+                    crate::gpuexec::Runner::new(&self.path, &[(f32::datum_type(), &shape), (i64::datum_type(), &[1, 64, 64])], move || depth::load_fixed(&path, &[(f32::datum_type(), &shape), (i64::datum_type(), &[1, 64, 64])]))
+                });
+                Some((r, mw, mh))
             })
             .as_ref()?;
         let (pw, ph) = (*pw, *ph);

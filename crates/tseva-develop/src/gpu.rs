@@ -210,6 +210,12 @@ pub fn compute_gpu_name() -> Option<String> {
     gpu().map(|g| g.name.clone())
 }
 
+/// The shared graphics device, its queue and the largest buffer it takes (bytes), for compute
+/// work outside this crate (the AI models). `None` when there's no usable card or TSEVA_GPU=0.
+pub fn compute_device() -> Option<(&'static wgpu::Device, &'static wgpu::Queue, u64)> {
+    gpu().map(|g| (&g.device, &g.queue, g.max_bytes))
+}
+
 fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,

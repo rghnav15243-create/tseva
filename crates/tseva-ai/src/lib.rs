@@ -15,6 +15,7 @@ use image::RgbImage;
 use tract_onnx::prelude::*;
 
 mod denoise_model;
+pub mod gpuexec;
 mod depth;
 mod inpaint;
 mod landscape;
@@ -809,4 +810,9 @@ mod tests {
         assert!(m.faces(&img).unwrap().is_empty());
         assert!(m.subjects(&img).unwrap().is_empty());
     }
+}
+
+/// The CPU plan for a model at fixed input shapes (for comparing with the card).
+pub fn load_fixed_pub(path: &Path, inputs: &[(DatumType, &[usize])]) -> Result<std::sync::Arc<TypedSimplePlan>> {
+    depth::load_fixed(path, inputs)
 }

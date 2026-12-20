@@ -15,7 +15,7 @@ pub const INPAINT_SIZE: usize = 512;
 
 pub struct Inpainter {
     dir: PathBuf,
-    plan: OnceLock<Option<(Plan, bool)>>,
+    plan: OnceLock<Option<(crate::gpuexec::Runner, bool)>>,
     /// One fill at a time: each run takes a lot of memory and all the cores already.
     busy: Mutex<()>,
 }
@@ -25,17 +25,16 @@ impl Inpainter {
         (dir.join(LAMA_FILE).is_file() || dir.join(MIGAN_FILE).is_file()).then(|| Self { dir: dir.to_path_buf(), plan: OnceLock::new(), busy: Mutex::new(()) })
     }
 
-    fn plan(&self) -> Option<&(Plan, bool)> {
+    fn plan(&self) -> Option<&(crate::gpuexec::Runner, bool)> {
         self.plan
             .get_or_init(|| {
                 let n = INPAINT_SIZE;
                 let lama = self.dir.join(LAMA_FILE);
-                let r = if lama.is_file() {
-                    depth::load_fixed(&lama, &[(f32::datum_type(), &[1, 3, n, n]), (f32::datum_type(), &[1, 1, n, n])]).map(|p| (p, true))
-                } else {
-                    depth::load_fixed(&self.dir.join(MIGAN_FILE), &[(u8::datum_type(), &[1, 3, n, n]), (u8::datum_type(), &[1, 1, n, n])]).map(|p| (p, false))
-                };
-                r.map_err(|e| eprintln!("inpainting model: {e}")).ok()
+                let (path, dt, is_lama) = if lama.is_file() { (lama, f32::datum_type(), true) } else { (self.dir.join(MIGAN_FILE), u8::datum_type(), false) };
+                let p2 = path.clone();
+                let shapes = [[1, 3, n, n], [1, 1, n, n]];
+                let r = crate::gpuexec::Runner::new(&path, &[(dt, &shapes[0]), (dt, &shapes[1])], move || depth::load_fixed(&p2, &[(dt, &shapes[0]), (dt, &shapes[1])]));
+                Some((r, is_lama))
             })
             .as_ref()
     }

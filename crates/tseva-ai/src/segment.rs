@@ -16,20 +16,24 @@ pub struct Segmenter {
     subject: OnceLock<Option<Plan>>,
     person: OnceLock<Option<Plan>>,
     nanodet: OnceLock<Option<Plan>>,
-    sam: OnceLock<Option<(Plan, Plan)>>,
+    sam: OnceLock<Option<(crate::gpuexec::Runner, Plan)>>,
     /// The last image's SAM embedding (encoding is the slow half): a key for the image, the
     /// embedding and its scale.
     sam_emb: std::sync::Mutex<Option<(u64, TValue, f32)>>,
 }
 
 /// The SAM models with fixed input sizes: a 1024² image, and one box (two corner points).
-fn load_sam(dir: &Path) -> Result<(Plan, Plan)> {
+fn load_sam(dir: &Path) -> Result<(crate::gpuexec::Runner, Plan)> {
     let (e, d) = (dir.join(SAM_ENCODER_FILE), dir.join(SAM_DECODER_FILE));
     if !e.is_file() || !d.is_file() {
         return Err(AiError("SAM model missing".into()));
     }
     let fact = |s: &[usize]| InferenceFact::dt_shape(f32::datum_type(), s);
-    let enc = tract_onnx::onnx().model_for_path(&e)?.with_input_fact(0, fact(&[1024, 1024, 3]))?.into_optimized()?.into_runnable()?;
+    let e2 = e.clone();
+    let enc = crate::gpuexec::Runner::new(&e, &[(f32::datum_type(), &[1024, 1024, 3])], move || {
+        let fact = |s: &[usize]| InferenceFact::dt_shape(f32::datum_type(), s);
+        Ok(tract_onnx::onnx().model_for_path(&e2)?.with_input_fact(0, fact(&[1024, 1024, 3]))?.into_optimized()?.into_runnable()?)
+    });
     let mut dec = tract_onnx::onnx()
         .model_for_path(&d)?
         .with_input_fact(0, fact(&[1, 256, 64, 64]))?
@@ -96,7 +100,7 @@ impl Segmenter {
     }
 
     /// The SAM image embedding, reused while the same image is asked about again.
-    fn sam_embed(&self, enc: &Plan, img: &RgbImage) -> Option<(TValue, f32)> {
+    fn sam_embed(&self, enc: &crate::gpuexec::Runner, img: &RgbImage) -> Option<(TValue, f32)> {
         let (w, h) = (img.width() as usize, img.height() as usize);
         let mut key: u64 = 0xcbf29ce484222325 ^ ((w as u64) << 32 | h as u64);
         for b in img.as_raw().iter().step_by(97) {

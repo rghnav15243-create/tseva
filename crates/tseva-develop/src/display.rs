@@ -324,4 +324,14 @@ mod tests {
         println!("single thread: {:.1} Mpx/s", 0.4 / t.elapsed().as_secs_f64());
         println!("2400x1600 apply (best of 20): {best:.2} ms");
     }
+
+    /// Writes the built-in Display P3 / Adobe RGB profiles to $TSEVA_WRITE_ICC_DIR (for manual tests).
+    #[test]
+    fn write_test_profiles() {
+        let Some(dir) = std::env::var_os("TSEVA_WRITE_ICC_DIR") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("DisplayP3.icc"), icc_profile(ColorSpace::DisplayP3)).unwrap();
+        std::fs::write(dir.join("AdobeRGB.icc"), icc_profile(ColorSpace::AdobeRgb)).unwrap();
+    }
 }

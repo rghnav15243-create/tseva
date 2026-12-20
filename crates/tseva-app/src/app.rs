@@ -41,6 +41,8 @@ mod lens_blur;
 mod gen_remove;
 mod merge;
 mod magnets;
+#[allow(dead_code)]
+mod compare_math;
 
 /// GPU memory guard: ~384x256 RGBA thumbnails, about 400 KB each.
 const MAX_THUMB_TEXTURES: usize = 1200;
@@ -1381,6 +1383,7 @@ impl TsevaApp {
                         Kind::Display => {
                             self.displays.insert(done.id, to_texture(ctx, name, &img));
                         }
+                        Kind::Tile => {}
                         Kind::Full => {
                             if self.selected == Some(done.id) {
                                 self.full = Some((done.id, to_texture(ctx, name, &img)));

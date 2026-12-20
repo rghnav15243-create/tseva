@@ -155,20 +155,21 @@ pub fn segmented(ui: &mut Ui, selected: &mut usize, labels: &[&str]) -> bool {
     let total = widths.iter().sum::<f32>() + 4.0;
     let (rect, _) = ui.allocate_exact_size(vec2(total, 28.0), Sense::hover());
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, 7.0, theme::ui(Color32::from_rgb(46, 46, 49)));
+    let (track, chosen) = theme::segment_colors();
+    p.rect_filled(rect, 7.0, track);
     let mut x = rect.min.x + 2.0;
     let mut changed = false;
     for (i, (l, w)) in labels.iter().zip(&widths).enumerate() {
         let seg = Rect::from_min_size(pos2(x, rect.min.y + 2.0), vec2(*w, rect.height() - 4.0));
         let resp = ui.interact(seg, ui.scope_id().with(("seg", i, *l)), Sense::click());
         if *selected == i {
-            p.rect_filled(seg.translate(vec2(0.0, 1.0)), 6.0, Color32::from_black_alpha(60));
-            p.rect_filled(seg, 6.0, theme::ui(Color32::from_rgb(92, 92, 96)));
+            p.rect_filled(seg.translate(vec2(0.0, 1.0)), 6.0, Color32::from_black_alpha(if theme::is_light() { 22 } else { 60 }));
+            p.rect_filled(seg, 6.0, chosen);
         } else if resp.hovered() {
-            p.rect_filled(seg, 6.0, theme::ui(Color32::from_rgb(58, 58, 62)));
+            p.rect_filled(seg, 6.0, theme::ui(Color32::from_rgb(56, 56, 60)));
         }
-        let col = if *selected == i { theme::text() } else { theme::text_dim() };
-        p.text(seg.center(), Align2::CENTER_CENTER, *l, font.clone(), col);
+        let (col, f) = if *selected == i { (theme::text(), theme::semibold(13.0)) } else { (theme::text_dim(), font.clone()) };
+        p.text(seg.center(), Align2::CENTER_CENTER, *l, f, col);
         if resp.clicked() && *selected != i {
             *selected = i;
             changed = true;
@@ -182,20 +183,21 @@ pub fn segmented(ui: &mut Ui, selected: &mut usize, labels: &[&str]) -> bool {
 pub fn tabs(ui: &mut Ui, selected: &mut usize, labels: &[&str]) -> bool {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, 8.0, theme::ui(Color32::from_rgb(40, 40, 43)));
+    let (track, chosen) = theme::segment_colors();
+    p.rect_filled(rect, 8.0, track);
     let w = (rect.width() - 4.0) / labels.len() as f32;
     let mut changed = false;
     for (i, l) in labels.iter().enumerate() {
         let seg = Rect::from_min_size(pos2(rect.min.x + 2.0 + w * i as f32, rect.min.y + 2.0), vec2(w, rect.height() - 4.0));
         let resp = ui.interact(seg, ui.scope_id().with(("tab", i, *l)), Sense::click());
         if *selected == i {
-            p.rect_filled(seg.translate(vec2(0.0, 1.0)), 7.0, Color32::from_black_alpha(70));
-            p.rect_filled(seg, 7.0, theme::ui(Color32::from_rgb(88, 88, 93)));
+            p.rect_filled(seg.translate(vec2(0.0, 1.0)), 7.0, Color32::from_black_alpha(if theme::is_light() { 22 } else { 70 }));
+            p.rect_filled(seg, 7.0, chosen);
         } else if resp.hovered() {
             p.rect_filled(seg, 7.0, theme::ui(Color32::from_rgb(54, 54, 58)));
         }
-        let col = if *selected == i { theme::text() } else { theme::text_dim() };
-        p.text(seg.center(), Align2::CENTER_CENTER, *l, FontId::proportional(14.0), col);
+        let (col, f) = if *selected == i { (theme::text(), theme::semibold(13.5)) } else { (theme::text_dim(), FontId::proportional(13.5)) };
+        p.text(seg.center(), Align2::CENTER_CENTER, *l, f, col);
         if resp.clicked() && *selected != i {
             *selected = i;
             changed = true;
@@ -301,8 +303,12 @@ pub fn slider_fmt(
     p.line_segment([pos2(to_x(default), cy - 4.0), pos2(to_x(default), cy + 4.0)], Stroke::new(1.0, theme::ui(Color32::from_rgb(90, 90, 95))));
     let k = pos2(to_x(*v), cy);
     let r = if resp.hovered() || resp.dragged() { 7.0 } else { 6.0 };
-    p.circle_filled(k + vec2(0.0, 1.0), r + 1.0, Color32::from_black_alpha(80));
-    p.circle_filled(k, r, Color32::from_rgb(236, 236, 240));
+    let light = theme::is_light();
+    p.circle_filled(k + vec2(0.0, 1.0), r + 1.0, Color32::from_black_alpha(if light { 45 } else { 80 }));
+    p.circle_filled(k, r, if light { Color32::WHITE } else { Color32::from_rgb(236, 236, 240) });
+    if light {
+        p.circle_stroke(k, r, Stroke::new(0.75, Color32::from_rgb(200, 200, 206)));
+    }
     resp
 }
 
@@ -333,8 +339,8 @@ pub fn section(ui: &mut Ui, title: &str, right: impl FnOnce(&mut Ui)) -> bool {
 pub fn section_with(ui: &mut Ui, title: &str, open_at_first: bool, right: impl FnOnce(&mut Ui)) -> bool {
     let id = egui::Id::unique(("section", title));
     let mut open = ui.data_mut(|d| *d.get_persisted_mut_or(id, open_at_first));
-    ui.add_space(4.0);
-    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+    ui.add_space(6.0);
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
     let head = Rect::from_min_max(row.min, pos2(row.max.x - 70.0, row.max.y));
     let resp = ui.interact(head, id.with("head"), Sense::click());
     if resp.clicked() {
@@ -350,7 +356,8 @@ pub fn section_with(ui: &mut Ui, title: &str, open_at_first: bool, right: impl F
         vec![c + vec2(-1.5, -3.5), c + vec2(2.0, 0.0), c + vec2(-1.5, 3.5)]
     };
     p.add(Shape::line(pts, Stroke::new(1.5, theme::text_dim())));
-    p.text(row.left_center() + vec2(16.0, 1.0), Align2::LEFT_CENTER, title, FontId::proportional(13.5), theme::text());
+    let title_col = if resp.hovered() { theme::text() } else { theme::text().gamma_multiply(0.92) };
+    p.text(row.left_center() + vec2(16.0, 1.0), Align2::LEFT_CENTER, title, theme::semibold(14.0), title_col);
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(row.max.x - 120.0, row.min.y + 3.0), row.max - vec2(0.0, 3.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
     right(&mut child);
     open

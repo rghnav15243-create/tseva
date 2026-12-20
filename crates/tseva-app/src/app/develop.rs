@@ -321,6 +321,26 @@ impl TsevaApp {
                 let tex = render_texture(&self.egui_ctx, small, &d.params, format!("edited-{}", d.id));
                 self.edited_thumbs.insert(d.id, tex);
             }
+            let (id, text) = (d.id, (!d.params.is_default()).then(|| d.params.to_text()));
+            self.edit_changed(id, text);
+        }
+    }
+
+    /// A photo's edit changed (None: no edit): View redraws it from the new settings.
+    pub(super) fn edit_changed(&mut self, id: i64, text: Option<String>) {
+        if let Ok(mut m) = self.loader.edits.write() {
+            let same = m.get(&id) == text.as_ref();
+            match text {
+                Some(t) => m.insert(id, t),
+                None => m.remove(&id),
+            };
+            if same {
+                return;
+            }
+        }
+        self.displays.remove(&id);
+        if self.full.as_ref().is_some_and(|f| f.0 == id) {
+            self.full = None;
         }
     }
 
@@ -1702,6 +1722,16 @@ impl TsevaApp {
         };
         if let Some(only) = only {
             edits.retain(|(id, _)| only.contains(id));
+            // Photos whose edit was cleared.
+            for id in only {
+                if !edits.iter().any(|(e, _)| e == id) {
+                    self.edit_changed(*id, None);
+                }
+            }
+        }
+        for (id, t) in &edits {
+            let p = Params::from_text(t);
+            self.edit_changed(*id, (!p.is_default()).then(|| t.clone()));
         }
         let paths: HashMap<i64, PathBuf> = self.records.iter().filter(|r| !r.is_video()).map(|r| (r.id, r.path.clone())).collect();
         let jobs: Vec<(i64, PathBuf, Params)> =

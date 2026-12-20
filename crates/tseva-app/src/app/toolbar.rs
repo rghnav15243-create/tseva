@@ -26,6 +26,7 @@ impl TsevaApp {
         let was = mode;
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(centre).layout(egui::Layout::left_to_right(egui::Align::Center)));
         widgets::segmented(&mut child, &mut mode, &["Import", "View", "Edit", "Magnets"]);
+        super::help::anchor(ctx, "modes", child.min_rect());
         self.video_edit_tab_hint(&child, child.min_rect());
         if mode != was {
             match mode {
@@ -39,7 +40,11 @@ impl TsevaApp {
 
         ui.horizontal(|ui| {
             ui.set_min_height(34.0);
+            // Left: where you are (quiet). Right: what you can do (buttons).
+            let actions_style = ui.style().clone();
+            theme::quiet_buttons(ui);
             self.catalog_menu(ctx, ui);
+            self.help_button(ui);
             if matches!(self.view, View::Import | View::Magnets) {
                 return;
             }
@@ -64,7 +69,7 @@ impl TsevaApp {
                     (None, Some(f)) => f.to_string_lossy().into_owned(),
                     _ => String::new(),
                 };
-                ui.menu_button(RichText::new(format!("{name}  ▾")).size(14.0).color(theme::text()), |ui| {
+                ui.menu_button(RichText::new(format!("{name}  ▾")).font(theme::semibold(14.0)).color(theme::text()), |ui| {
                     ui.set_min_width(250.0);
                     widgets::dim_text(ui, "Folders");
                     for (p, n) in &folders {
@@ -120,9 +125,10 @@ impl TsevaApp {
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.set_style(actions_style.clone());
                 let busy = self.export.is_some() || self.selected.is_none();
                 // Export, with the quick re-export in its menu.
-                ui.add_enabled_ui(!busy, |ui| {
+                let export = ui.add_enabled_ui(!busy, |ui| {
                     ui.menu_button("Export  ▾", |ui| {
                         if ui.button("Export…").on_hover_text("Ctrl+Shift+E").clicked() {
                             actions.push(Action::Export);
@@ -135,6 +141,7 @@ impl TsevaApp {
                         }
                     });
                 });
+                super::help::anchor(ctx, "export", export.response.rect);
                 let n = self.selection().len();
                 if n > 1
                     && ui
@@ -201,13 +208,14 @@ impl TsevaApp {
                 if let Some(job) = &self.analyzer {
                     widgets::dim_text(ui, format!("Choosing… {}/{}", job.done, job.total));
                     ui.spinner();
-                } else if self.folder.is_some()
-                    && ui
+                } else if self.folder.is_some() {
+                    let b = ui
                         .add(egui::Button::new(RichText::new("Choose Best Photos").color(Color32::WHITE)).fill(theme::ACCENT))
-                        .on_hover_text("Find bursts and pick the best frame of each: sharpness, eyes open, smiles, exposure (C)")
-                        .clicked()
-                {
-                    actions.push(Action::Cull);
+                        .on_hover_text("Find bursts and pick the best frame of each: sharpness, eyes open, smiles, exposure (C)");
+                    super::help::anchor(ctx, "cull", b.rect);
+                    if b.clicked() {
+                        actions.push(Action::Cull);
+                    }
                 }
             });
         });
@@ -226,7 +234,7 @@ impl TsevaApp {
         let (rating, flag, label) = sel.as_ref().map(|r| (r.rating, r.flag, r.color_label)).unwrap_or((0, Flag::None, ColorLabel::None));
         let mut actions = Vec::new();
 
-        ui.horizontal(|ui| {
+        let row = ui.horizontal(|ui| {
             ui.set_min_height(32.0);
             ui.spacing_mut().item_spacing.x = 2.0;
 
@@ -274,7 +282,7 @@ impl TsevaApp {
 
             ui.add_enabled_ui(has_sel, |ui| {
                 let pick = flag == Flag::Pick;
-                if icon_button(ui, Icon::Flag, "Pick (P)", pick, Some(if pick { Color32::WHITE } else { theme::text_dim() })).clicked() {
+                if icon_button(ui, Icon::Flag, "Pick (P)", pick, Some(if pick { theme::text() } else { theme::text_dim() })).clicked() {
                     actions.push(Action::SetFlag(if pick { Flag::None } else { Flag::Pick }));
                 }
                 let rej = flag == Flag::Rejected;
@@ -367,6 +375,7 @@ impl TsevaApp {
                 }
             });
         });
+        super::help::anchor(ctx, "toolbar", row.response.rect);
 
         for a in actions {
             self.apply(ctx, a);

@@ -37,16 +37,21 @@ pub struct Done {
 
 type Queue = Arc<(Mutex<VecDeque<Job>>, Condvar)>;
 
+/// Each edited photo's settings, so View shows the edit rather than the camera's JPEG.
+pub type Edits = Arc<std::sync::RwLock<std::collections::HashMap<i64, String>>>;
+
 pub struct Loader {
     queue: Queue,
     rx: Receiver<Done>,
     in_flight: HashSet<(i64, Kind)>,
+    pub edits: Edits,
 }
 
 impl Loader {
     pub fn new(ctx: eframe::egui::Context, cache: Arc<ThumbCache>, display_edge: u32) -> Self {
         let queue: Queue = Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
         let (tx, rx) = channel();
+        let edits: Edits = Default::default();
         // Leave a core for the UI.
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).saturating_sub(1).max(2);
         for i in 0..threads {
@@ -54,12 +59,13 @@ impl Loader {
             let tx: Sender<Done> = tx.clone();
             let ctx = ctx.clone();
             let cache = cache.clone();
+            let edits = edits.clone();
             std::thread::Builder::new()
                 .name(format!("tseva-loader-{i}"))
-                .spawn(move || worker(queue, tx, ctx, cache, display_edge))
+                .spawn(move || worker(queue, tx, ctx, cache, display_edge, edits))
                 .expect("spawn loader thread");
         }
-        Self { queue, rx, in_flight: HashSet::new() }
+        Self { queue, rx, in_flight: HashSet::new(), edits }
     }
 
     /// Finished work since the last call.
@@ -114,7 +120,22 @@ impl Loader {
     }
 }
 
-fn worker(queue: Queue, tx: Sender<Done>, ctx: eframe::egui::Context, cache: Arc<ThumbCache>, display_edge: u32) {
+/// The photo rendered from the RAW with `edit` (or default settings), long side at most
+/// `edge` (0 = full size).
+fn rendered(src: &Source, edit: Option<&str>, edge: u32) -> Result<image::RgbaImage, String> {
+    let p = edit.map(tseva_develop::Params::from_text).unwrap_or_default();
+    let img = tseva_develop::load(&src.path, edge).map_err(|e| e.to_string())?;
+    let (w, h) = tseva_develop::output_size(&img, &p);
+    let mut buf = vec![0u8; (w * h * 4) as usize];
+    tseva_develop::render(&img, &p, &mut buf);
+    image::RgbaImage::from_raw(w, h, buf).ok_or_else(|| "render".to_string())
+}
+
+fn is_raw(src: &Source) -> bool {
+    src.path.extension().and_then(|e| e.to_str()).is_some_and(tseva_raw::is_raw_extension)
+}
+
+fn worker(queue: Queue, tx: Sender<Done>, ctx: eframe::egui::Context, cache: Arc<ThumbCache>, display_edge: u32, edits: Edits) {
     let (lock, cvar) = &*queue;
     loop {
         let job = {
@@ -126,13 +147,21 @@ fn worker(queue: Queue, tx: Sender<Done>, ctx: eframe::egui::Context, cache: Arc
                 q = cvar.wait(q).unwrap();
             }
         };
-        let result = match job.kind {
-            Kind::Thumb => cache.get(&job.src).map(|(img, _)| img),
-            Kind::Display => tseva_preview::load_display(&job.src, display_edge),
-            Kind::Full => tseva_preview::load_full(&job.src),
-            Kind::Tile => tseva_preview::load_display(&job.src, TILE_EDGE),
-        }
-        .map_err(|e| e.to_string());
+        let edit = match job.kind {
+            Kind::Thumb => None,
+            _ => edits.read().ok().and_then(|m| m.get(&job.id).cloned()),
+        };
+        let result = match (job.kind, edit) {
+            (Kind::Thumb, _) => cache.get(&job.src).map(|(img, _)| img).map_err(|e| e.to_string()),
+            // Edited: rendered from the RAW with the edit, like Edit shows it.
+            (Kind::Display, Some(e)) => rendered(&job.src, Some(&e), display_edge),
+            (Kind::Tile, Some(e)) => rendered(&job.src, Some(&e), TILE_EDGE),
+            // Zoomed in: the RAW's own pixels, not the camera's JPEG.
+            (Kind::Full, e) if is_raw(&job.src) => rendered(&job.src, e.as_deref(), 0),
+            (Kind::Display, None) => tseva_preview::load_display(&job.src, display_edge).map_err(|e| e.to_string()),
+            (Kind::Tile, None) => tseva_preview::load_display(&job.src, TILE_EDGE).map_err(|e| e.to_string()),
+            (Kind::Full, _) => tseva_preview::load_full(&job.src).map_err(|e| e.to_string()),
+        };
         if tx.send(Done { id: job.id, kind: job.kind, result }).is_err() {
             return; // UI closed
         }

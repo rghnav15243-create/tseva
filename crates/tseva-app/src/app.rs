@@ -24,6 +24,7 @@ mod sync;
 mod crop;
 mod masks;
 mod catalogs;
+mod help;
 mod lr_import;
 mod reliability;
 mod import;
@@ -337,6 +338,8 @@ pub struct TsevaApp {
     mag: Option<magnets::MagnetsUi>,
     /// Compare and Survey.
     cmp: compare::CmpUi,
+    /// Manual and first-time tour.
+    help: help::HelpUi,
 }
 
 fn source(r: &ImageRecord) -> Source {
@@ -528,6 +531,7 @@ impl TsevaApp {
             // Crop and masks are photo-specific: off unless ticked.
             sync_groups: sync::default_groups(),
             match_look: false,
+            help: Default::default(),
             matching: None,
             copied: None,
             reference: None,
@@ -793,9 +797,22 @@ impl TsevaApp {
                 self.sync_now(sync::default_groups());
             }
         }
+        // "loupe-edited" / "zoom-edited": a strong edit (black and white), then View, to show
+        // that View draws the edit (zoomed: from the RAW at full size).
+        if mode.ends_with("-edited") && self.shot.as_ref().is_some_and(|s| s.1 == 5) {
+            if let Some(id) = self.selected {
+                let t = "bw=1;contrast=30;exposure=0.3";
+                let _ = self.catalog.set_edit_params(id, t);
+                self.edit_changed(id, Some(t.to_string()));
+                self.view = View::Loupe;
+                if mode == "zoom-edited" {
+                    self.zoom_request = Some(ZoomRequest::Toggle);
+                }
+            }
+        }
         let Some((path, frames, requested)) = &mut self.shot else { return };
         if *frames == 5 && self.selected.is_some() && mode != "" {
-            if mode.starts_with("sync-match") {
+            if mode.starts_with("sync-match") || mode.ends_with("-edited") || mode.starts_with("manual") || mode.starts_with("tour-") {
             } else if mode == "cull" || find_ready.is_some() || cmp_ready.is_some() || mode.starts_with("magnets") {
             } else {
                 self.view = View::Loupe;
@@ -1635,9 +1652,9 @@ impl TsevaApp {
         let p = ui.painter_at(rect);
         // Photos sit on the background like in Photos.app: no card, a soft hover, a blue ring when selected.
         if is_sel || self.also.contains(&r.id) {
-            p.rect_filled(rect, 8.0, theme::ui(Color32::from_rgb(44, 44, 47)));
+            p.rect_filled(rect, 10.0, theme::ACCENT.gamma_multiply(if theme::is_light() { 0.10 } else { 0.16 }));
         } else if resp.hovered() {
-            p.rect_filled(rect, 8.0, theme::ui(Color32::from_rgb(38, 38, 40)));
+            p.rect_filled(rect, 10.0, theme::text().gamma_multiply(0.05));
         }
 
         let img_area = Rect::from_min_size(rect.min + vec2(pad, pad), vec2(cell.x - 2.0 * pad, cell.y - 2.0 * pad - 18.0));
@@ -1646,12 +1663,12 @@ impl TsevaApp {
         if let Some(tex) = self.edited_thumbs.get(&r.id).or_else(|| self.thumbs.get(&r.id)) {
             let tint = if r.flag == Flag::Rejected { Color32::from_gray(70) } else { Color32::WHITE };
             photo = fit(tex.resolution_vec2(), img_area);
-            p.image(tex.id(), photo, UV, tint);
+            egui::Image::new((tex.id(), photo.size())).corner_radius(4).tint(tint).paint_at(ui, photo);
         } else if let Some(e) = self.failed.get(&r.id) {
             let msg = if e.contains("HEIF") { "Needs HEIF extension" } else { "Unreadable" };
             p.text(img_area.center(), Align2::CENTER_CENTER, msg, FontId::proportional(13.0), Color32::LIGHT_RED);
         } else {
-            p.rect_filled(fit(vec2(3.0, 2.0), img_area), 2.0, theme::ui(Color32::from_gray(45)));
+            p.rect_filled(fit(vec2(3.0, 2.0), img_area), 4.0, theme::text().gamma_multiply(0.08));
         }
 
         let text_y = rect.max.y - pad - 8.0;
@@ -1694,9 +1711,9 @@ impl TsevaApp {
             }
         }
         if is_sel {
-            p.rect_stroke(photo.expand(2.0), 4.0, egui::Stroke::new(2.5, theme::ACCENT), egui::StrokeKind::Outside);
+            p.rect_stroke(photo.expand(2.0), 6.0, egui::Stroke::new(2.5, theme::ACCENT), egui::StrokeKind::Outside);
         } else if self.also.contains(&r.id) {
-            p.rect_stroke(photo.expand(2.0), 4.0, egui::Stroke::new(1.5, theme::ACCENT.gamma_multiply(0.6)), egui::StrokeKind::Outside);
+            p.rect_stroke(photo.expand(2.0), 6.0, egui::Stroke::new(1.5, theme::ACCENT.gamma_multiply(0.6)), egui::StrokeKind::Outside);
         }
         match verdict {
             Some((v, _)) if !v.reasons.is_empty() => resp.on_hover_text(format!("{}\n{}", r.file_name, v.reasons.join("\n"))),
@@ -1812,7 +1829,7 @@ impl TsevaApp {
             for (pan, view, img) in [(&mut self.pan.x, area.width(), size.x), (&mut self.pan.y, area.height(), size.y)] {
                 *pan = if img > view { pan.clamp(view - img, 0.0) } else { (view - img) / 2.0 };
             }
-            let tex = self.full.as_ref().map(|(_, t)| t).or(self.displays.get(&r.id)).or(self.thumbs.get(&r.id));
+            let tex = self.full.as_ref().map(|(_, t)| t).or(self.displays.get(&r.id)).or(self.edited_thumbs.get(&r.id)).or(self.thumbs.get(&r.id));
             if let Some(tex) = tex {
                 let rect = Rect::from_min_size(area.min + self.pan, size);
                 ui.painter_at(area).image(tex.id(), rect, UV, Color32::WHITE);
@@ -1827,7 +1844,7 @@ impl TsevaApp {
         } else {
             let p = ui.painter_at(area);
             // Show the thumbnail scaled up until the sharp preview arrives.
-            let tex = self.displays.get(&r.id).or(self.thumbs.get(&r.id));
+            let tex = self.displays.get(&r.id).or(self.edited_thumbs.get(&r.id)).or(self.thumbs.get(&r.id));
             if let Some(tex) = tex {
                 p.image(tex.id(), fit_rect, UV, Color32::WHITE);
             } else if let Some(e) = self.failed.get(&r.id) {
@@ -1886,7 +1903,7 @@ impl eframe::App for TsevaApp {
         self.recompute_groups();
         self.autosave(ctx);
         self.reliability_ui(ctx);
-        if self.view != View::Magnets {
+        if self.view != View::Magnets && !self.tour_active() {
             for a in Self::collect_actions(ctx) {
                 self.apply(ctx, a);
             }
@@ -1908,6 +1925,7 @@ impl eframe::App for TsevaApp {
         let bar = |m: i8| egui::Frame::new().fill(theme::panel()).inner_margin(egui::Margin::symmetric(10, m));
         egui::Panel::top("header").frame(bar(5)).show(root, |ui| self.header(ctx, ui));
         self.reliability_banner(ctx, root);
+        self.help_ui(ctx);
         if self.view == View::Grid && self.show_filter_bar {
             egui::Panel::top("filterbar")
                 .frame(egui::Frame::new().fill(theme::ui(Color32::from_rgb(34, 34, 36))).inner_margin(egui::Margin::symmetric(10, 5)))

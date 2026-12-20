@@ -46,10 +46,34 @@ fn to_light(c: Color32) -> Color32 {
 }
 
 pub fn bg() -> Color32 {
-    ui(BG)
+    if is_light() { LIGHT_BG } else { BG }
 }
 pub fn panel() -> Color32 {
-    ui(PANEL)
+    if is_light() { LIGHT_PANEL } else { PANEL }
+}
+
+// The light theme's surfaces, set by hand (macOS-like): near-white content, light grey
+// bars, white controls with a hairline edge.
+const LIGHT_BG: Color32 = Color32::from_rgb(249, 249, 250);
+const LIGHT_PANEL: Color32 = Color32::from_rgb(238, 238, 240);
+const LIGHT_EDGE: Color32 = Color32::from_rgb(212, 212, 217);
+
+/// Semibold text, for titles, section headers and the chosen tab.
+pub fn semibold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("semibold".into()))
+}
+
+/// Buttons in `ui` show no fill until hovered: for bars, where a row of grey pills would
+/// all shout at once.
+pub fn quiet_buttons(ui: &mut egui::Ui) {
+    let w = &mut ui.style_mut().visuals.widgets;
+    w.inactive.weak_bg_fill = Color32::TRANSPARENT;
+    w.inactive.bg_stroke = Stroke::NONE;
+}
+
+/// A segmented control's track and chosen segment.
+pub fn segment_colors() -> (Color32, Color32) {
+    if is_light() { (Color32::from_rgb(226, 226, 230), Color32::WHITE) } else { (Color32::from_rgb(44, 44, 47), Color32::from_rgb(99, 99, 103)) }
 }
 pub fn text() -> Color32 {
     ui(TEXT)
@@ -118,8 +142,8 @@ fn set_style(style: &mut egui::Style, light: bool) {
 
     let v = &mut style.visuals;
     v.dark_mode = !light;
-    v.panel_fill = c(PANEL);
-    v.window_fill = c(PANEL);
+    v.panel_fill = if light { LIGHT_PANEL } else { PANEL };
+    v.window_fill = if light { Color32::from_rgb(246, 246, 248) } else { PANEL };
     v.extreme_bg_color = c(Color32::from_rgb(22, 22, 23));
     v.faint_bg_color = c(Color32::from_rgb(36, 36, 38));
     v.override_text_color = None;
@@ -153,6 +177,16 @@ fn set_style(style: &mut egui::Style, light: bool) {
         st.corner_radius = r;
         st.expansion = 0.0;
     }
+    if light {
+        // White buttons with a hairline edge, as on macOS, instead of grey slabs.
+        for (st, fill) in [(&mut w.inactive, Color32::WHITE), (&mut w.hovered, Color32::from_rgb(244, 244, 246)), (&mut w.active, Color32::from_rgb(230, 230, 234)), (&mut w.open, Color32::from_rgb(244, 244, 246))] {
+            st.weak_bg_fill = fill;
+            st.bg_fill = fill;
+            st.bg_stroke = Stroke::new(1.0, LIGHT_EDGE);
+        }
+        // Slider rails and checkbox boxes.
+        w.inactive.bg_fill = Color32::from_rgb(222, 222, 226);
+    }
 }
 
 /// Windows' own UI font (Segoe UI Variable, else Segoe UI) as the main font; egui's
@@ -161,11 +195,25 @@ fn load_system_font(ctx: &egui::Context) {
     let dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
     let candidates = ["SegUIVar.ttf", "segoeui.ttf"];
     let Some(bytes) = candidates.iter().find_map(|f| std::fs::read(format!("{dir}\\Fonts\\{f}")).ok()) else {
+        // No Segoe UI: "semibold" must still exist, as egui's own font.
+        let mut fonts = FontDefinitions::default();
+        let prop = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+        fonts.families.insert(FontFamily::Name("semibold".into()), prop);
+        ctx.set_fonts(fonts);
         return;
     };
     let mut fonts = FontDefinitions::default();
     fonts.font_data.insert("system".into(), Arc::new(FontData::from_owned(bytes)));
     fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "system".into());
+    // Segoe UI Semibold for headings; falls back to the regular face if it's missing.
+    let mut semi = vec!["system".to_string()];
+    if let Ok(b) = std::fs::read(format!("{dir}\\Fonts\\seguisb.ttf")) {
+        fonts.font_data.insert("semibold".into(), Arc::new(FontData::from_owned(b)));
+        semi.insert(0, "semibold".into());
+    }
+    let fallback = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    semi.extend(fallback.into_iter().filter(|f| f != "system"));
+    fonts.families.insert(FontFamily::Name("semibold".into()), semi);
     ctx.set_fonts(fonts);
 }
 

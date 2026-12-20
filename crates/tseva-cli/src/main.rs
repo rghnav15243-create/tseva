@@ -55,6 +55,7 @@ fn main() -> ExitCode {
         Some("renderbench") if args.len() == 2 => render_bench(Path::new(&args[1])),
         Some("renderdump") if args.len() == 3 => render_dump(Path::new(&args[1]), Path::new(&args[2])),
         Some("renderdiff") if args.len() == 3 => render_diff(Path::new(&args[1]), Path::new(&args[2])),
+        Some("aiops") if args.len() >= 2 => ai_ops(&args[1..]),
         Some("info") if args.len() == 2 => info(Path::new(&args[1])),
         Some("cameras") => cameras(args.get(1).is_some_and(|a| a == "--list")),
         Some("video") if args.len() >= 2 => video(Path::new(&args[1]), args.get(2).map(Path::new)),
@@ -1020,6 +1021,22 @@ fn ai_try(raw: &Path, out: &Path, extra: &str) -> Result<()> {
     println!("dust: {} spots in {:?}: {:?}", dust.len(), t.elapsed(), &dust[..dust.len().min(5)]);
     for (stage, secs, calls) in tseva_ai::timing::report() {
         println!("  {stage}: {secs:.2} s over {calls} call(s)");
+    }
+    Ok(())
+}
+
+/// The operations in ONNX models, with counts: what a GPU runner would need to cover.
+fn ai_ops(files: &[String]) -> Result<()> {
+    use tseva_ai::tract::*;
+    for f in files {
+        let m = onnx().proto_model_for_path(f)?;
+        let g = m.graph.as_ref().ok_or("no graph")?;
+        let mut ops: std::collections::BTreeMap<&str, usize> = Default::default();
+        for n in &g.node {
+            *ops.entry(n.op_type.as_str()).or_default() += 1;
+        }
+        let list: Vec<String> = ops.iter().map(|(k, v)| format!("{k}:{v}")).collect();
+        println!("{} ({} nodes): {}", Path::new(f).file_name().unwrap().to_string_lossy(), g.node.len(), list.join(" "));
     }
     Ok(())
 }

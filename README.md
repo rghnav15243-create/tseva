@@ -1,68 +1,34 @@
 # TSEVA
 
-A fast, free RAW photo editor with assisted culling. See [PLAN.md](PLAN.md).
+A free photo organiser and RAW editor for Windows that picks your best shots for you.
 
-## Layout
-- `crates/tseva-app`: the viewer (`lumen.exe`): grid, loupe, 1:1 zoom, ratings, flags, colour labels
-- `crates/tseva-cull`: assisted culling: sharpness/exposure measurements, burst grouping, best-shot ranking
-- `crates/tseva-develop`: the editing pipeline (RAW → white balance, exposure, tone curve, colour; auto WB/tone; JPEG export)
-- `crates/tseva-ai`: local face/eye/smile/subject models (run with tract, pure Rust); fetch them with `scripts/fetch-models.ps1`
-- `crates/tseva-catalog`: SQLite catalog (metadata, ratings, flags, labels, analysis results)
-- `crates/tseva-preview`: thumbnails and screen previews from embedded JPEGs, with a disk cache
-- `crates/tseva-raw`: our own thin wrapper around LibRaw (C++ shim + safe Rust API)
-- `crates/tseva-cli`: developer tool for decoding, previewing, and benchmarking
+TSEVA brings in your RAW photos, groups bursts and finds the sharpest frame with open eyes in each one, and gives you a full editor to finish them: light and colour, AI masks, Remove, Lens Blur, Denoise, HDR and Panorama merge, and 43 presets. Everything runs on your own PC. Nothing is uploaded.
 
-Build output goes to `C:/Users/User/.cache/lumen-target` (see `.cargo/config.toml`):
-inside the project folder the paths get too long for Windows.
+Website: https://tseva.tseva-app.workers.dev
 
-## Viewer shortcuts
-Every action also has a button in the toolbar under the top bar: Choose best photos, ★ Best only,
-Undo/Redo, previous/next, Pick/Reject/Unflag, stars (click the current star again to clear), colour labels,
-Fit/100%/−/+, and Accept suggestion when the selected photo is part of a burst.
+## Download
 
-Culling runs only when you press **Choose Best Photos**. It groups bursts and picks the best frame of each
-(sharpness on the subject, eyes open, smiles, exposure), then switches the grid to **Best Only**: just the
-photos marked Best (single shots are hidden). Grid badges show "BEST of N" and "EYES CLOSED"; hover a photo
-for the reasons.
+Get the installer from the [latest release](../../releases/latest).
 
-| Key | Action |
-|---|---|
-| ← → ↑ ↓, Home, End | Move |
-| G | Grid |
-| C | Choose best photos |
-| B | Best Only on/off |
-| D | Edit view (sliders, Auto, Before, Export JPEG) |
-| \\ | Before / after (Edit view) |
-| Ctrl+Z / Ctrl+Y (or Ctrl+Shift+Z) | Undo / redo ratings, flags and labels |
-| A | Accept suggestion for the selected burst (best → Pick, rest → Rejected) |
-| Esc | Back from the loupe to the previous view |
-| E / Enter / double-click | Loupe |
-| Space | Toggle grid / loupe |
-| Click or Z (loupe) | Jump to 100% at that spot; click again to fit |
-| Ctrl + mouse wheel | Zoom in/out around the cursor (fit … 800%); in the grid, resizes thumbnails |
-| Ctrl + / Ctrl − / Ctrl+0 | Zoom in / out / fit |
-| Drag, or mouse wheel (zoomed) | Move around the photo |
-| P / X / U | Pick / reject / unflag |
-| 0–5 | Star rating |
-| 6 7 8 9 | Red / yellow / green / blue label (press again to clear) |
-| Ctrl+O | Open folder |
+- Windows, 64-bit
+- About 1.3 GB, AI models included
+- Installs for your account only, no administrator rights needed
+- The Magnets extension is optional: untick it in the installer, or add or remove it later from About, Extensions
 
-Data (catalog + thumbnail cache) lives in `%LOCALAPPDATA%\TSEVA`, or `$TSEVA_DATA_DIR` if set.
-- `third_party/LibRaw`: fetched by `scripts/fetch-libraw.ps1` (not committed)
-- `samples/`: your own RAW test files (not committed)
+## Building from source
 
-## Build (Windows)
-Requirements: Rust (rustup), Visual Studio 2022 with C++ tools, git.
+TSEVA is written in Rust. You need a recent stable Rust toolchain, a C++ compiler (Visual Studio Build Tools) and LibRaw, which `scripts/fetch-libraw.ps1` downloads into `third_party/LibRaw`. Then:
 
-```powershell
-./scripts/fetch-libraw.ps1
-cargo build --release
+```
+cargo build --release -p tseva-app
 ```
 
-## Try it
-```powershell
-cargo run --release -p tseva-cli -- info samples/a7iv.ARW
-cargo run --release -p tseva-cli -- preview samples/r10.CR3 out/r10_preview.jpg
-cargo run --release -p tseva-cli -- decode samples/a7iii.ARW out/a7iii.png --half
-cargo run --release -p tseva-cli -- bench samples
-```
+The AI models are not stored in this repository; fetch them with `scripts/fetch-models.ps1`. See [docs/DEVELOPING.md](docs/DEVELOPING.md) for the layout of the code and [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) for the libraries and models TSEVA uses.
+
+## Support
+
+Press F1 in the app for the manual. Report bugs to @roi_newman.
+
+## Licence
+
+TSEVA is free software under the GNU General Public License, version 3 or later.

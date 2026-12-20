@@ -261,6 +261,12 @@ impl TsevaApp {
     fn tour_ui(&mut self, ctx: &egui::Context) {
         let Some(step) = self.help.tour else { return };
         let s = &STEPS[step.min(STEPS.len() - 1)];
+        let body = if self.ext.magnets {
+            s.body.to_string()
+        } else {
+            s.body.replace(" Magnets designs and prints photo magnets.", "")
+        };
+        let title = if self.ext.magnets { s.title.to_string() } else { s.title.replace("Four", "Three") };
         let screen = ctx.content_rect();
         let target = s.anchor.and_then(|a| anchor_of(ctx, a)).map(|r| r.expand(6.0)).filter(|r| screen.intersects(*r));
 
@@ -303,9 +309,9 @@ impl TsevaApp {
         ctx.move_to_top(LayerId::new(Order::Foreground, Id::unique("tour-card")));
         egui::Modal::new(Id::unique("tour-card")).area(area).frame(frame).backdrop_color(Color32::TRANSPARENT).show(ctx, |ui| {
             ui.set_width(card_w - 36.0);
-            ui.label(RichText::new(s.title).font(theme::semibold(17.0)).color(theme::text()));
+            ui.label(RichText::new(&title).font(theme::semibold(17.0)).color(theme::text()));
             ui.add_space(4.0);
-            ui.add(egui::Label::new(RichText::new(s.body).size(13.5).color(theme::text())).wrap());
+            ui.add(egui::Label::new(RichText::new(&body).size(13.5).color(theme::text())).wrap());
             ui.add_space(14.0);
             // Progress dots, then the buttons on a row of their own.
             let (r, _) = ui.allocate_exact_size(vec2(STEPS.len() as f32 * 12.0, 10.0), egui::Sense::hover());

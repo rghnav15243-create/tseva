@@ -64,6 +64,8 @@ struct Progress {
 struct Setup {
     dir: PathBuf,
     desktop: bool,
+    /// The Magnets extension.
+    magnets: bool,
     launch: bool,
     progress: Arc<Progress>,
     icon: Option<egui::TextureHandle>,
@@ -80,7 +82,7 @@ fn icon_image() -> Option<(Vec<u8>, u32, u32)> {
 
 fn run_installer() {
     let payload = payload::Payload::open_self().ok();
-    let mut viewport = egui::ViewportBuilder::default().with_title(format!("Install {APP}")).with_inner_size([560.0, 360.0]).with_resizable(false).with_maximize_button(false);
+    let mut viewport = egui::ViewportBuilder::default().with_title(format!("Install {APP}")).with_inner_size([560.0, 400.0]).with_resizable(false).with_maximize_button(false);
     if let Some((rgba, width, height)) = icon_image() {
         viewport = viewport.with_icon(egui::IconData { rgba, width, height });
     }
@@ -96,6 +98,7 @@ fn run_installer() {
             Ok(Box::new(Setup {
                 dir: system::default_dir(),
                 desktop: true,
+                magnets: true,
                 launch: true,
                 progress: Arc::new(Progress { done: AtomicU64::new(0), total: AtomicU64::new(1), stage: Mutex::new(Stage::Ready) }),
                 icon,
@@ -110,11 +113,11 @@ impl Setup {
     fn start(&mut self) {
         let Some(payload) = self.payload.clone() else { return };
         let progress = self.progress.clone();
-        let (dir, desktop) = (self.dir.clone(), self.desktop);
+        let (dir, desktop, magnets) = (self.dir.clone(), self.desktop, self.magnets);
         *progress.stage.lock().unwrap() = Stage::Installing;
         std::thread::spawn(move || {
             progress.total.store(payload.total_bytes().max(1), Ordering::Relaxed);
-            let result = system::install(&payload, &dir, desktop, &|n| {
+            let result = system::install(&payload, &dir, desktop, magnets, &|n| {
                 progress.done.fetch_add(n, Ordering::Relaxed);
             });
             *progress.stage.lock().unwrap() = match result {
@@ -182,6 +185,8 @@ impl eframe::App for Setup {
                     });
                     ui.add_space(10.0);
                     ui.checkbox(&mut self.desktop, "Add a desktop shortcut");
+                    ui.checkbox(&mut self.magnets, "Magnets extension: design and print photo magnets")
+                        .on_hover_text("You can add or remove it later in TSEVA: About TSEVA > Extensions");
                     ui.checkbox(&mut self.launch, format!("Open {APP} when done"));
                     ui.add_space(4.0);
                     ui.label(RichText::new(format!("Installs for your Windows account only; no administrator rights needed. Size: {} MB.", self.payload.as_ref().map_or(0, |p| p.total_bytes() / 1_000_000))).size(12.0).color(Color32::from_gray(130)));

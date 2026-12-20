@@ -45,12 +45,15 @@ fn folder_size(dir: &Path) -> u64 {
     })
 }
 
-pub fn install(payload: &Payload, dir: &Path, desktop: bool, progress: &dyn Fn(u64)) -> Result<(), String> {
+pub fn install(payload: &Payload, dir: &Path, desktop: bool, magnets: bool, progress: &dyn Fn(u64)) -> Result<(), String> {
     if in_use(dir) {
         return Err(format!("{APP} is open. Close it, then click Try Again."));
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
     payload.extract(dir, progress).map_err(|e| format!("Could not copy the files: {e}"))?;
+    // The extensions chosen here; TSEVA reads this unless a newer choice was made in the app.
+    std::fs::write(dir.join("extensions.txt"), format!("magnets={}\n", if magnets { "on" } else { "off" }))
+        .map_err(|e| format!("Could not save the extension choice: {e}"))?;
     let uninstaller = dir.join("uninstall.exe");
     payload.write_program(&uninstaller).map_err(|e| format!("Could not write the uninstaller: {e}"))?;
     let exe = dir.join(APP_EXE);

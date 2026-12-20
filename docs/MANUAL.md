@@ -143,7 +143,7 @@ In Edit, **Soft Proofing** shows how a photo will look printed or in another col
 
 # Magnets
 
-The Magnets tab designs photo magnets and prints them, including live at an event.
+The Magnets tab designs photo magnets and prints them, including live at an event. Magnets is an extension; if you don't see the tab, add it from **About TSEVA**, **Extensions…**.
 
 ## A project
 
@@ -182,6 +182,10 @@ Catalog menu, **Relocate Folders…**: point TSEVA at the new place and it finds
 
 - Catalog menu, **Appearance**: Dark, Light, or Match Windows.
 - **Colour management** uses your monitor's colour profile, so photos look right on wide-gamut and calibrated screens.
+
+## Extensions
+
+Magnets is an extension: tick it in the installer, or add or remove it any time from the catalog menu, **About TSEVA**, **Extensions…**. Removing it hides the Magnets tab and keeps your magnet projects, so adding it again brings them back.
 
 ## Catalogs
 

@@ -25,6 +25,7 @@ mod crop;
 mod masks;
 mod catalogs;
 mod help;
+mod extensions;
 mod lr_import;
 mod reliability;
 mod import;
@@ -340,6 +341,10 @@ pub struct TsevaApp {
     cmp: compare::CmpUi,
     /// Manual and first-time tour.
     help: help::HelpUi,
+    /// Which extensions are added (Magnets).
+    ext: extensions::Extensions,
+    /// The Extensions window is open.
+    ext_open: bool,
 }
 
 fn source(r: &ImageRecord) -> Source {
@@ -532,6 +537,8 @@ impl TsevaApp {
             sync_groups: sync::default_groups(),
             match_look: false,
             help: Default::default(),
+            ext: extensions::Extensions::load(&data_dir),
+            ext_open: std::env::var("TSEVA_SCREENSHOT_VIEW").is_ok_and(|m| m == "extensions"),
             matching: None,
             copied: None,
             reference: None,
@@ -1295,7 +1302,8 @@ impl TsevaApp {
             }
             Action::Develop => self.enter_develop(),
             Action::Import => self.open_import(),
-            Action::Magnets => self.open_magnets(),
+            Action::Magnets if self.ext.magnets => self.open_magnets(),
+            Action::Magnets => self.ext_open = true,
             Action::DevAuto | Action::DevPrevious | Action::DevReset => {
                 let previous = self.last_edit.clone().filter(|(id, _)| Some(*id) != self.dev.as_ref().map(|d| d.id)).map(|(_, p)| p);
                 let (iso, crop) = self.selected_pos().and_then(|p| self.record_at(p)).map_or((100.0, 1.0), |r| (r.iso, r.crop_factor()));
@@ -1926,6 +1934,7 @@ impl eframe::App for TsevaApp {
         egui::Panel::top("header").frame(bar(5)).show(root, |ui| self.header(ctx, ui));
         self.reliability_banner(ctx, root);
         self.help_ui(ctx);
+        self.extensions_window(ctx);
         if self.view == View::Grid && self.show_filter_bar {
             egui::Panel::top("filterbar")
                 .frame(egui::Frame::new().fill(theme::ui(Color32::from_rgb(34, 34, 36))).inner_margin(egui::Margin::symmetric(10, 5)))

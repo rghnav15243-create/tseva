@@ -25,7 +25,8 @@ impl TsevaApp {
         };
         let was = mode;
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(centre).layout(egui::Layout::left_to_right(egui::Align::Center)));
-        widgets::segmented(&mut child, &mut mode, &["Import", "View", "Edit", "Magnets"]);
+        let tabs: &[&str] = if self.ext.magnets { &["Import", "View", "Edit", "Magnets"] } else { &["Import", "View", "Edit"] };
+        widgets::segmented(&mut child, &mut mode, tabs);
         super::help::anchor(ctx, "modes", child.min_rect());
         self.video_edit_tab_hint(&child, child.min_rect());
         if mode != was {

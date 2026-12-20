@@ -21,6 +21,7 @@ pub(super) enum PhotoCmd {
     Explorer,
     Export,
     RemoveFromCatalog,
+    RestoreFromBackup,
     Focus,
     AddToCollection(i64),
     NewCollection,
@@ -171,6 +172,9 @@ impl TsevaApp {
         item(ui, focus, "Shift+F", PhotoCmd::Focus);
         item(ui, "Find Similar Photos", "", PhotoCmd::FindSimilar);
         item(ui, "Show in Explorer", "", PhotoCmd::Explorer);
+        if id > 0 && self.view != View::Develop {
+            item(ui, "Restore from Backup…", "", PhotoCmd::RestoreFromBackup);
+        }
         item(ui, &format!("Export{many}…"), "Ctrl+Shift+E", PhotoCmd::Export);
         ui.separator();
         item(ui, &format!("Remove from Catalog{many}…"), "", PhotoCmd::RemoveFromCatalog);
@@ -218,6 +222,7 @@ impl TsevaApp {
             }
             PhotoCmd::Export => self.apply(ctx, Action::Export),
             PhotoCmd::Focus => self.focus.on = !self.focus.on,
+            PhotoCmd::RestoreFromBackup => self.open_photo_restore(id),
             PhotoCmd::RemoveFromCatalog => self.confirm_remove = Some(self.selection()),
             PhotoCmd::AddToCollection(c) => {
                 let sel = self.selection();

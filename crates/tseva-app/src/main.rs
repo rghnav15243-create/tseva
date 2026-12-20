@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod crash;
 mod loader;
 mod theme;
 mod widgets;
@@ -89,6 +90,7 @@ pub static NvOptimusEnablement: u32 = 1;
 pub static AmdPowerXpressRequestHighPerformance: u32 = 1;
 
 fn main() -> eframe::Result {
+    crash::install(&data_dir());
     let start_folder = std::env::args().nth(1).map(PathBuf::from);
     let mut viewport = eframe::egui::ViewportBuilder::default()
             .with_title("TSEVA")

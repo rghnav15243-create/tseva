@@ -76,7 +76,7 @@ pub(super) fn name_of(path: &Path, data_dir: &Path) -> String {
 }
 
 /// A name that's safe as a file name.
-fn file_safe(name: &str) -> String {
+pub(super) fn file_safe(name: &str) -> String {
     let s: String = name.chars().map(|c| if r#"<>:"/\|?*"#.contains(c) || c.is_control() { '-' } else { c }).collect();
     s.trim().trim_end_matches('.').to_string()
 }
@@ -87,8 +87,11 @@ pub(super) struct CatalogDialog {
     editing: Option<PathBuf>,
     name: String,
     dir: PathBuf,
-    /// 0 never, 1 once a week, 2 every time TSEVA closes.
+    /// 0 never, 1 once a week, 2 every time TSEVA closes, 3 once a day.
     backup: u8,
+    /// None: a Backups folder next to the catalog.
+    backup_dir: Option<PathBuf>,
+    backup_keep: usize,
     mode: import::Mode,
     dest: Option<PathBuf>,
     best_after: bool,
@@ -103,7 +106,7 @@ impl CatalogDialog {
 
 /// Catalog settings kept inside the catalog.
 fn backup_setting(c: &Catalog) -> u8 {
-    c.setting("catalog.backup").ok().flatten().and_then(|s| s.parse().ok()).unwrap_or(1)
+    c.backup_settings().schedule
 }
 
 impl TsevaApp {
@@ -123,6 +126,7 @@ impl TsevaApp {
             self.commit_develop();
             let _ = self.catalog.flush();
             self.backup_if_due();
+            self.rel.clean_exit(&self.data_dir);
             return;
         }
         let Some(d) = &self.dev else { return };
@@ -144,14 +148,27 @@ impl TsevaApp {
         }
         self.commit_develop();
         let _ = self.catalog.flush();
-        let catalog = match Catalog::open(&path) {
-            Ok(c) => c,
-            Err(e) => {
-                self.status = format!("Can't open that catalog: {e}");
-                return;
+        // A catalog that fails its check isn't opened: the way out is offered instead.
+        let (catalog, problem) = super::reliability::open_checked(&path, &self.data_dir);
+        if problem.is_some() {
+            self.status = "That catalog didn't pass its check, so it wasn't opened".into();
+            if let Some(p) = problem {
+                self.catalog_path = path.clone();
+                remember(&self.data_dir, &path);
+                self.catalog = catalog;
+                self.rel.recovery = Some(p);
+                self.rel.read_only = false;
             }
-        };
+            return;
+        }
+        self.adopt_catalog(ctx, catalog, path);
+    }
+
+    /// Makes an opened catalog the current one and clears everything of the old one from screen.
+    pub(super) fn adopt_catalog(&mut self, ctx: &egui::Context, catalog: Catalog, path: PathBuf) {
         self.catalog = catalog;
+        self.rel.read_only = false;
+        self.rel.recovery = None;
         self.catalog_path = path.clone();
         remember(&self.data_dir, &path);
         // Nothing of the old catalog stays on screen.
@@ -192,6 +209,8 @@ impl TsevaApp {
                 name: name_of(&self.catalog_path, &self.data_dir),
                 dir: self.catalog_dialog_dir(),
                 backup: backup_setting(&self.catalog),
+                backup_dir: self.catalog.backup_settings().dir,
+                backup_keep: self.catalog.backup_settings().keep,
                 mode: imp.mode,
                 dest: imp.dest,
                 best_after: imp.best_after,
@@ -204,7 +223,7 @@ impl TsevaApp {
             } else {
                 self.catalog_dialog_dir()
             };
-            CatalogDialog { editing: None, name: String::new(), dir, backup: 1, mode: import::Mode::Add, dest: None, best_after: false, error: String::new() }
+            CatalogDialog { editing: None, name: String::new(), dir, backup: 1, backup_dir: None, backup_keep: 5, mode: import::Mode::Add, dest: None, best_after: false, error: String::new() }
         });
     }
 
@@ -239,14 +258,33 @@ impl TsevaApp {
                 });
                 ui.end_row();
                 widgets::dim_text(ui, "Back up");
-                egui::ComboBox::from_id_salt("cat_backup").width(300.0).selected_text(["Never", "Once a week, when TSEVA closes", "Every time TSEVA closes"][d.backup.min(2) as usize]).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut d.backup, 0, "Never");
-                    ui.selectable_value(&mut d.backup, 1, "Once a week, when TSEVA closes");
-                    ui.selectable_value(&mut d.backup, 2, "Every time TSEVA closes");
+                let names = ["Never", "Once a week, when TSEVA closes", "Every time TSEVA closes", "Once a day, when TSEVA closes"];
+                egui::ComboBox::from_id_salt("cat_backup").width(300.0).selected_text(names[d.backup.min(3) as usize]).show_ui(ui, |ui| {
+                    for v in [0u8, 1, 3, 2] {
+                        ui.selectable_value(&mut d.backup, v, names[v as usize]);
+                    }
                 });
                 ui.end_row();
+                if d.editing.is_some() {
+                    widgets::dim_text(ui, "Backups go to");
+                    ui.horizontal(|ui| {
+                        let shown = d.backup_dir.as_ref().map_or("Backups folder next to the catalog".to_string(), |p| p.to_string_lossy().into_owned());
+                        if ui.add_sized([210.0, 24.0], egui::Button::new(shown).truncate()).on_hover_text("Another drive keeps backups safe if this one fails").clicked() {
+                            if let Some(p) = rfd::FileDialog::new().set_title("Keep backups in").pick_folder() {
+                                d.backup_dir = Some(p);
+                            }
+                        }
+                        if ui.add_enabled(d.backup_dir.is_some(), egui::Button::new("Use Default")).clicked() {
+                            d.backup_dir = None;
+                        }
+                    });
+                    ui.end_row();
+                    widgets::dim_text(ui, "Keep");
+                    ui.add(egui::DragValue::new(&mut d.backup_keep).range(1..=100).suffix(" backups"));
+                    ui.end_row();
+                }
             });
-            widgets::dim_text(ui, "Backups go in a Backups folder next to the catalog; the last 5 are kept.");
+            widgets::dim_text(ui, "Every backup is opened and checked when it is made.");
             ui.add_space(14.0);
             ui.label(RichText::new("Importing").strong());
             ui.add_space(4.0);
@@ -306,6 +344,7 @@ impl TsevaApp {
             return;
         }
         let (backup, mode, dest, best_after) = (d.backup, d.mode, d.dest.clone(), d.best_after);
+        let (backup_dir, backup_keep, is_editing) = (d.backup_dir.clone(), d.backup_keep, d.editing.is_some());
         match d.editing.clone() {
             None => {
                 let path = d.dir.join(format!("{safe}.{EXT}"));
@@ -330,6 +369,11 @@ impl TsevaApp {
             }
         }
         let _ = self.catalog.set_setting("catalog.backup", &backup.to_string());
+        if is_editing {
+            let _ = self.catalog.save_backup_settings(&tseva_catalog::reliability::BackupSettings { schedule: backup, dir: backup_dir.clone(), keep: backup_keep });
+            super::reliability::remember_dir(&self.data_dir, &self.catalog_path, backup_dir.as_deref());
+            self.rel_refresh_health();
+        }
         let mut imp = import::ImportSettings::load(&self.catalog);
         imp.mode = mode;
         imp.dest = dest;
@@ -383,34 +427,14 @@ impl TsevaApp {
 
     /// The automatic backup, when TSEVA closes (see Catalog Settings).
     fn backup_if_due(&mut self) {
-        let every = backup_setting(&self.catalog);
-        if every == 0 {
+        if self.rel.recovery.is_some() || self.rel.read_only {
             return;
         }
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-        let last: i64 = self.catalog.setting("catalog.last_backup").ok().flatten().and_then(|s| s.parse().ok()).unwrap_or(0);
-        if every == 1 && now - last < 7 * 86_400 {
+        let s = self.catalog.backup_settings();
+        if !tseva_catalog::reliability::backup_due(s.schedule, self.catalog.last_backup(), tseva_catalog::reliability::now_secs()) {
             return;
         }
-        let name = file_safe(&name_of(&self.catalog_path, &self.data_dir));
-        let dir = self.catalog_dialog_dir().join("Backups");
-        if std::fs::create_dir_all(&dir).is_err() {
-            return;
-        }
-        let file = dir.join(format!("{name} {}.{EXT}", chrono_like_stamp()));
-        let _ = std::fs::remove_file(&file); // VACUUM INTO won't overwrite
-        if self.catalog.back_up(&file).is_ok() {
-            let _ = self.catalog.set_setting("catalog.last_backup", &now.to_string());
-            // Keep the last five of this catalog.
-            let prefix = format!("{name} ");
-            let mut ours: Vec<PathBuf> = std::fs::read_dir(&dir)
-                .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&prefix)) && p.extension().is_some_and(|e| e == EXT || e == OLD_EXT)).collect())
-                .unwrap_or_default();
-            ours.sort();
-            while ours.len() > 5 {
-                let _ = std::fs::remove_file(ours.remove(0));
-            }
-        }
+        let _ = self.backup_now();
     }
 
     pub(super) fn open_catalog(&mut self, ctx: &egui::Context) {
@@ -424,6 +448,11 @@ impl TsevaApp {
         }
     }
 
+    pub(super) fn rel_refresh_health(&mut self) {
+        self.rel.health = None;
+        self.rel.banner_hidden = false;
+    }
+
     fn back_up_catalog(&mut self) {
         self.commit_develop();
         let name = name_of(&self.catalog_path, &self.data_dir);
@@ -435,8 +464,8 @@ impl TsevaApp {
             .add_filter("TSEVA catalog", &[EXT])
             .save_file();
         if let Some(p) = picked {
-            match self.catalog.back_up(&p) {
-                Ok(()) => self.status = format!("Backed up to {}", p.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()),
+            match self.catalog.back_up_verified(&p) {
+                Ok(()) => self.status = format!("Backed up and checked: {}", p.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()),
                 Err(e) => self.status = format!("Backup failed: {e}"),
             }
         }
@@ -505,8 +534,28 @@ impl TsevaApp {
                 ui.close();
             }
             ui.separator();
-            if ui.button("Back Up Catalog…").clicked() {
+            if ui.button("Back Up Now").on_hover_text("Into the backup folder, then opened and checked").clicked() {
+                act = Some("backup_now");
+                ui.close();
+            }
+            if ui.button("Back Up To…").clicked() {
                 act = Some("backup");
+                ui.close();
+            }
+            if ui.button("Restore from Backup…").clicked() {
+                act = Some("restore");
+                ui.close();
+            }
+            if ui.add_enabled(self.can_undo_photo_restore(), egui::Button::new("Undo Photo Restore")).clicked() {
+                act = Some("undo_restore");
+                ui.close();
+            }
+            if ui.button("Check Catalog…").on_hover_text("A full check of the catalog file").clicked() {
+                act = Some("check");
+                ui.close();
+            }
+            if ui.button("Relocate Folders…").on_hover_text("When the whole library has moved to another drive").clicked() {
+                act = Some("relocate");
                 ui.close();
             }
             if ui.button("Show Catalog in Explorer").clicked() {
@@ -523,6 +572,11 @@ impl TsevaApp {
             Some("open") => self.open_catalog(ctx),
             Some("folder") => self.pick_folder(ctx),
             Some("backup") => self.back_up_catalog(),
+            Some("backup_now") => self.backup_now_with_status(),
+            Some("restore") => self.open_restore_dialog(),
+            Some("undo_restore") => self.undo_photo_restore(ctx),
+            Some("check") => self.open_check_dialog(),
+            Some("relocate") => self.open_relocate_dialog(),
             Some("show") => {
                 let _ = std::process::Command::new("explorer").arg(format!("/select,{}", self.catalog_path.to_string_lossy())).spawn();
             }

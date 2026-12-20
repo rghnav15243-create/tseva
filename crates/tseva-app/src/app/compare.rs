@@ -201,6 +201,9 @@ impl TsevaApp {
 
     /// Shift+C: the active photo and the next one (or the next selected one).
     pub(super) fn open_compare(&mut self) {
+        if !matches!(self.view, View::Grid | View::Loupe | View::Develop | View::Compare | View::Survey) {
+            return;
+        }
         if self.visible.len() < 2 {
             self.status = "Compare needs at least two photos".into();
             return;
@@ -225,6 +228,9 @@ impl TsevaApp {
 
     /// N: every selected photo (with none or one selected: it and the next three).
     pub(super) fn open_survey(&mut self) {
+        if !matches!(self.view, View::Grid | View::Loupe | View::Develop | View::Compare | View::Survey) {
+            return;
+        }
         let mut ids = self.selection();
         if ids.len() < 2 {
             let Some(p) = self.selected_pos() else { return };
@@ -491,7 +497,7 @@ impl TsevaApp {
         let strip_h = match (faces_on, compare) {
             (false, _) => 0.0,
             (true, true) => (area.height() * 0.2).clamp(96.0, 170.0),
-            (true, false) => (area.height() / recs.len().min(4).max(1) as f32 * 0.28).clamp(48.0, 90.0),
+            (true, false) => (area.height() / recs.len().min(4).max(1) as f32 * 0.34).clamp(56.0, 110.0),
         };
         let gap = 8.0;
         let (cells, cols) = math::tile_layout(recs.len(), area, gap, aspect, caption_h + strip_h + 8.0);
@@ -505,18 +511,27 @@ impl TsevaApp {
             let full_tex = self.cmp.full.iter().find(|(id, _)| *id == r.id).map(|(_, t)| t);
             let base = if big { self.displays.get(&r.id) } else { self.cmp.tiles.get(&r.id) };
             let tex = full_tex.or(base).or(self.thumbs.get(&r.id)).map(|t| (t.id(), t.resolution_vec2()));
-            let photo_h = (cell.height() - caption_h - strip_h).max(20.0);
-            let photo = Rect::from_min_size(cell.min, vec2(cell.width(), photo_h)).shrink(4.0);
-            let caption = Rect::from_min_size(cell.min + vec2(0.0, photo_h), vec2(cell.width(), caption_h));
-            let strip = Rect::from_min_size(cell.min + vec2(0.0, photo_h + caption_h), vec2(cell.width(), strip_h));
+            let native = {
+                let n = native_size(r);
+                if r.width == 0 { tex.map_or(n, |t| t.1) } else { n }
+            };
+            // The photo is exactly its fitted size; the caption sits right under it and the
+            // whole card is centred in the cell.
+            let avail = Rect::from_min_size(cell.min, vec2(cell.width(), (cell.height() - caption_h - strip_h - 4.0).max(20.0))).shrink(4.0);
+            let fitted = math::image_rect(None, native, avail, ppp);
+            let top = cell.min.y + ((cell.height() - (fitted.height() + 4.0 + caption_h + strip_h)) / 2.0).max(0.0);
+            let photo = Rect::from_min_size(pos2(fitted.min.x, top), fitted.size());
+            let caption = Rect::from_min_size(pos2(photo.min.x, photo.max.y + 4.0), vec2(photo.width(), caption_h));
+            let strip = Rect::from_min_size(pos2(photo.min.x, caption.max.y), vec2(photo.width(), strip_h));
+            let card = Rect::from_min_max(photo.min - vec2(4.0, 4.0), pos2(photo.max.x + 4.0, caption.max.y.max(strip.max.y) + 2.0));
             tiles.push(Tile {
-                native: { let n = native_size(r); if r.width == 0 { tex.map_or(n, |t| t.1) } else { n } },
+                native,
                 rec: r.clone(),
                 tex,
                 sharp: scores[i],
                 eyes_closed: self.analyses.get(&r.id).is_some_and(|a| a.eyes_closed > 0),
                 verdict: self.verdicts.get(&r.id).cloned(),
-                cell: *cell,
+                cell: card,
                 photo,
                 caption,
                 strip,
@@ -715,7 +730,7 @@ impl TsevaApp {
         }
         // Sharpness bar.
         let bar_y = if compare { c.min.y + 44.0 } else { c.min.y + 22.0 };
-        let bar = Rect::from_min_max(pos2(c.min.x + 6.0, bar_y), pos2(c.max.x - if compare { 92.0 } else { 6.0 }, bar_y + if compare { 7.0 } else { 4.0 }));
+        let bar = Rect::from_min_max(pos2(c.min.x + 6.0, bar_y), pos2(c.max.x - if compare { 118.0 } else { 6.0 }, bar_y + if compare { 7.0 } else { 4.0 }));
         match t.sharp {
             Some(s) => {
                 p.rect_filled(bar, 3.0, theme::ui(Color32::from_rgb(62, 62, 66)));
@@ -883,7 +898,7 @@ impl TsevaApp {
         let loaded = ids.iter().all(|id| if big { self.displays.contains_key(id) } else { self.cmp.tiles.contains_key(id) });
         let analysed = !cull || (self.analyzer.is_none() && !self.groups.is_empty() && !self.groups_dirty);
         let faces_ready = !faces || ids.iter().all(|id| matches!(self.cmp.face_state.get(id), Some(FaceState::Ready(_) | FaceState::Unavailable)));
-        let zoomed = !zoom || ids.iter().all(|id| self.cmp.full.iter().any(|(i, _)| i == id));
+        let zoomed = !zoom || ids.iter().take(FULL_CAP).all(|id| self.cmp.full.iter().any(|(i, _)| i == id));
         Some(loaded && analysed && faces_ready && zoomed && frame > 30)
     }
 }

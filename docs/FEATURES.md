@@ -50,6 +50,9 @@ The app has four tabs along the top: **Import · View · Edit · Magnets**.
 - **Grid (G):** resizable thumbnails (Ctrl+wheel). Overlays show stars, flags, colour labels, "Best of N", "Eyes closed", stacks and videos.
 - **Single photo (E / Enter / double-click):** zoom to 800% around the cursor, pan, filmstrip, info card.
 - **Focus point (Shift+F):** shows where the camera focused, for Sony, Canon, Nikon Z, Fujifilm, OM/Olympus and Panasonic/Leica.
+- **Compare (Shift+C):** the Select (your keeper) next to a Candidate; Left / Right step the Candidate through the selection or the folder, S swaps, Up makes the Candidate the Select. Zoom and pan are locked together (L turns the lock off). Each photo shows its name, marks, why culling rated it so (Best of N, eyes closed) and a sharpness bar that is comparable between the two.
+- **Survey (N):** all selected photos tiled to fit (2 to 12 and more). Click to focus one, then rate or flag it; Delete or the cross takes it out of the survey without changing its flag. Z or Ctrl+wheel zooms every tile to the same point, to check focus across a burst. The sharpest photo and those with closed eyes are marked.
+- **Faces (F) in Compare and Survey:** close-ups of each photo's faces, upright and side by side, to compare expressions and closed eyes. Found in the background and kept while the view is open.
 - **Rating:** stars 0–5, Pick / Reject / Unflag (P / X / U), colour labels (6–9). Shift plus the key rates and moves to the next photo; or tick Auto-advance.
 - **Undo / Redo** (Ctrl+Z / Ctrl+Y) for ratings, keywords, collections, capture times and more, up to 500 steps.
 - **Videos** (MP4, MOV, MTS, MKV, AVI and more): play them with hardware decoding, step frames, rate, label, keyword and collect them. Videos can't be edited.

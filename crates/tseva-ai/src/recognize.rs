@@ -100,6 +100,20 @@ impl FaceRecognizer {
         })
     }
 
+    /// A close-up of the face for looking at expressions: turned upright (eyes level) and
+    /// centred, with some hair and chin around it, `size` px square.
+    pub fn closeup(img: &RgbImage, pts: &[[f32; 2]; 5], size: u32) -> RgbImage {
+        let (a, b, tx, ty) = similarity(&TEMPLATE, pts);
+        // The SFace template spans 112 px; this frame is 160 px wide, a bit higher up.
+        let span = 160.0 / size as f32;
+        RgbImage::from_fn(size, size, |x, y| {
+            let u = -24.0 + (x as f32 + 0.5) * span;
+            let v = -14.0 + (y as f32 + 0.5) * span;
+            let p = sample(img, a * u - b * v + tx, b * u + a * v + ty);
+            image::Rgb([p[0].round() as u8, p[1].round() as u8, p[2].round() as u8])
+        })
+    }
+
     /// The unit-length description of the face with these five points.
     pub fn embed(&self, img: &RgbImage, pts: &[[f32; 2]; 5]) -> Result<Vec<f32>> {
         let crop = Self::aligned(img, pts);

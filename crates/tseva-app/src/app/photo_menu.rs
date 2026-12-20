@@ -8,6 +8,8 @@ use eframe::egui::Stroke;
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum PhotoCmd {
     Edit,
+    Compare,
+    Survey,
     Rate(u8),
     Flag(Flag),
     Label(ColorLabel),
@@ -68,6 +70,10 @@ impl TsevaApp {
         let video = self.is_video_id(id);
         if self.view != View::Develop {
             ui.add_enabled_ui(!video, |ui| item(ui, "Edit", "D", PhotoCmd::Edit)).response.on_disabled_hover_text(super::video::NO_EDIT);
+            ui.add_enabled_ui(self.visible.len() > 1, |ui| {
+                item(ui, "Compare", "Shift+C", PhotoCmd::Compare);
+                item(ui, if n > 1 { "Survey Selected" } else { "Survey" }, "N", PhotoCmd::Survey);
+            });
             ui.separator();
         }
         ui.menu_button(format!("Rating{many}"), |ui| {
@@ -190,6 +196,8 @@ impl TsevaApp {
         }
         match cmd {
             PhotoCmd::Edit => self.apply(ctx, Action::Develop),
+            PhotoCmd::Compare => self.apply(ctx, Action::Compare),
+            PhotoCmd::Survey => self.apply(ctx, Action::Survey),
             PhotoCmd::Rate(r) => self.apply(ctx, Action::Rate(r)),
             PhotoCmd::Flag(f) => self.apply(ctx, Action::SetFlag(f)),
             PhotoCmd::Label(l) => self.apply(ctx, Action::Color(l)),

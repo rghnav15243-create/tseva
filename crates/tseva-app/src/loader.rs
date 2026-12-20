@@ -16,7 +16,12 @@ pub enum Kind {
     Display,
     /// Full-resolution preview for 1:1 zoom.
     Full,
+    /// Mid-size preview (TILE_EDGE) for the many small tiles of the Survey view.
+    Tile,
 }
+
+/// Long edge of Survey tile previews: sharp enough for a tile, a fifth of a Display's memory.
+pub const TILE_EDGE: u32 = 1400;
 
 struct Job {
     id: i64,
@@ -125,6 +130,7 @@ fn worker(queue: Queue, tx: Sender<Done>, ctx: eframe::egui::Context, cache: Arc
             Kind::Thumb => cache.get(&job.src).map(|(img, _)| img),
             Kind::Display => tseva_preview::load_display(&job.src, display_edge),
             Kind::Full => tseva_preview::load_full(&job.src),
+            Kind::Tile => tseva_preview::load_display(&job.src, TILE_EDGE),
         }
         .map_err(|e| e.to_string());
         if tx.send(Done { id: job.id, kind: job.kind, result }).is_err() {

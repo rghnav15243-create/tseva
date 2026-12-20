@@ -330,10 +330,12 @@ impl Prepared<'_> {
         if let Some(pt) = &self.point {
             self.point_row(pt, rb);
         }
-        self.fx.grade_row(rb);
+        // B&W first, then colour grading on the grey (toning), as in Lightroom.
         if self.bw {
             self.fx.grey_row(rb);
-        } else if self.sat != 1.0 || self.vib != 0.0 {
+        }
+        self.fx.grade_row(rb);
+        if !self.bw && (self.sat != 1.0 || self.vib != 0.0) {
             let [cr, cg, cb] = &mut rb.c;
             let (cr, cg, cb) = (&mut cr[..n], &mut cg[..n], &mut cb[..n]);
             for i in 0..n {

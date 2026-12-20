@@ -746,7 +746,10 @@ impl RawFile {
                 ColorSpace::Srgb => 1,
                 ColorSpace::ProPhoto => 4,
             },
-            demosaic: -1,
+            // DHT demosaic: cleaner edges and less false colour than LibRaw's default AHD (seen
+            // at 400-800% zoom), for ~5-10% more decode time. TSEVA_DEMOSAIC=<user_qual> overrides
+            // (3 AHD, 11 DHT, 12 AAHD); X-Trans sensors keep LibRaw's own method.
+            demosaic: std::env::var("TSEVA_DEMOSAIC").ok().and_then(|v| v.parse().ok()).unwrap_or(11),
             use_camera_wb: opts.use_camera_wb as c_int,
         };
         let mut img: FfiImage = unsafe { std::mem::zeroed() };

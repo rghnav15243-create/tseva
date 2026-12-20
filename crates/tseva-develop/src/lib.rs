@@ -1618,10 +1618,14 @@ impl<'a> Prepared<'a> {
         if let Some(pt) = &self.point {
             c = pt.apply(c);
         }
-        c = self.fx.grade(c);
+        // B&W first, then colour grading on the grey, as in Lightroom: that's how a black and
+        // white photo is toned (sepia, split toning).
         if self.bw {
-            c = [self.fx.grey(c); 3];
-        } else if self.sat != 1.0 || self.vib != 0.0 || sat_local != 1.0 {
+            c = self.fx.grade([self.fx.grey(c); 3]);
+        } else {
+            c = self.fx.grade(c);
+        }
+        if !self.bw && (self.sat != 1.0 || self.vib != 0.0 || sat_local != 1.0) {
             let y = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
             let mx = c[0].max(c[1]).max(c[2]);
             let mn = c[0].min(c[1]).min(c[2]);
@@ -1796,7 +1800,7 @@ fn render_with<T: Copy + Send + Sync>(img: &Linear, p: &Params, g: &Geometry, x0
     });
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum RenderPath {
     /// One pixel at a time, everything (spots, masks...).
     Scalar,
@@ -2200,6 +2204,23 @@ pub fn write_jpeg(out: &Path, px: &[u8], w: u32, h: u32, rgba: bool, quality: u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn black_and_white_can_be_toned() {
+        // Colourful input: toning must come from Colour Grading, not leak from the photo.
+        let data: Vec<f32> = (0..40 * 20).flat_map(|i| [0.05 + (i % 40) as f32 * 0.01, 0.1, 0.3]).collect();
+        let img = Linear::new(40, 20, data, CameraLook::model());
+        let mut out = vec![0u8; 40 * 20 * 4];
+        render(&img, &Params::from_text("bw=1"), &mut out);
+        assert!(out.chunks(4).all(|c| c[0] == c[1] && c[1] == c[2]), "plain B&W is grey");
+        for path in [RenderPath::Scalar, RenderPath::Rows, RenderPath::Avx2] {
+            FORCE_PATH.with(|f| f.set(Some(path)));
+            render(&img, &Params::from_text("bw=1;cg.all.hue=35;cg.all.sat=40"), &mut out);
+            let (r, b) = out.chunks(4).fold((0u32, 0u32), |(r, b), c| (r + c[0] as u32, b + c[2] as u32));
+            assert!(r > b + 40 * 20 * 8, "{path:?}: sepia toning warms the grey ({r} vs {b})");
+        }
+        FORCE_PATH.with(|f| f.set(None));
+    }
 
     /// A JPEG opens for editing as linear light with an sRGB "look": with no edits it renders
     /// back to the same pixels, and edits (exposure, relative white balance) work on it.

@@ -48,7 +48,7 @@ impl Landscape {
         let (plan, pw, ph) = self
             .plan
             .get_or_init(|| {
-                depth::load_fixed(&self.path, &[(f32::datum_type(), &[1, 3, mh as usize, mw as usize]), (i64::datum_type(), &[1, 64, 64])])
+                crate::timing::time("landscape load", || depth::load_fixed(&self.path, &[(f32::datum_type(), &[1, 3, mh as usize, mw as usize]), (i64::datum_type(), &[1, 64, 64])]))
                     .map(|p| (p, mw, mh))
                     .map_err(|e| eprintln!("landscape model: {e}"))
                     .ok()
@@ -58,7 +58,7 @@ impl Landscape {
         let small = image::imageops::resize(&img, pw, ph, image::imageops::FilterType::Triangle);
         let input = segment::rgb_tensor(&small, 255.0, [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]);
         let mask: Tensor = tract_ndarray::Array3::<i64>::ones((1, 64, 64)).into();
-        let out = plan.run(tvec!(input.into(), mask.into())).map_err(|e| eprintln!("landscape model: {e}")).ok()?;
+        let out = crate::timing::time("landscape run", || plan.run(tvec!(input.into(), mask.into()))).map_err(|e| eprintln!("landscape model: {e}")).ok()?;
         let logits = f32s(&out[0]).ok()?;
         let masks = f32s(&out[2]).ok()?;
         let shape = out[2].shape().to_vec();

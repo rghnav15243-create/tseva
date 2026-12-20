@@ -754,6 +754,9 @@ fn edit_export(raw: &Path, out: &Path, mode: Option<&str>) -> Result<()> {
         tseva_develop::auto_tone(&lin, &tseva_develop::Params::default())
     } else if mode == Some("lens") {
         tseva_develop::Params { lens_profile: 1.0, ..Default::default() }
+    } else if let Some(text) = mode.filter(|m| m.contains('=')) {
+        // Any settings text, as presets store it ("contrast=20;hue.red=5").
+        tseva_develop::Params::from_text(text)
     } else {
         tseva_develop::Params::default()
     };
@@ -1015,6 +1018,9 @@ fn ai_try(raw: &Path, out: &Path, extra: &str) -> Result<()> {
     let t = Instant::now();
     let dust = tseva_develop::find_dust(&img);
     println!("dust: {} spots in {:?}: {:?}", dust.len(), t.elapsed(), &dust[..dust.len().min(5)]);
+    for (stage, secs, calls) in tseva_ai::timing::report() {
+        println!("  {stage}: {secs:.2} s over {calls} call(s)");
+    }
     Ok(())
 }
 

@@ -76,6 +76,7 @@ pub(super) struct Split {
     ztex: Option<TextureHandle>,
     zbuf: Vec<u8>,
     zkey: Option<(usize, u32, u32, u32, u32, Params)>,
+    zup: Option<(u32, u32)>,
 }
 
 /// Loads the RAW without AI Denoise in the background.
@@ -90,6 +91,62 @@ fn spawn_plain(path: std::path::PathBuf, edge: u32, ctx: egui::Context) -> Recei
 
 /// Clipping warning (J): blown highlights red, crushed shadows blue (a copy, so the
 /// histogram and the buffer stay true).
+/// Enlarges an RGBA8 image from w×h to tw×th with Catmull-Rom (bicubic) interpolation: smooth
+/// like Lightroom's zoomed view, yet sharper than bilinear. Two passes, rows in parallel.
+fn smooth_upscale(src: &[u8], w: u32, h: u32, tw: u32, th: u32) -> Vec<u8> {
+    use rayon::prelude::*;
+    let (w, h, tw, th) = (w as usize, h as usize, tw as usize, th as usize);
+    // For each output position along an axis: the first source tap and the 4 weights.
+    let taps = |n: usize, tn: usize| -> Vec<(isize, [f32; 4])> {
+        let k = n as f32 / tn as f32;
+        (0..tn)
+            .map(|i| {
+                let x = (i as f32 + 0.5) * k - 0.5;
+                let x0 = x.floor();
+                let t = x - x0;
+                let (t2, t3) = (t * t, t * t * t);
+                let wts = [
+                    -0.5 * t3 + t2 - 0.5 * t,
+                    1.5 * t3 - 2.5 * t2 + 1.0,
+                    -1.5 * t3 + 2.0 * t2 + 0.5 * t,
+                    0.5 * t3 - 0.5 * t2,
+                ];
+                (x0 as isize - 1, wts)
+            })
+            .collect()
+    };
+    let (tx, ty) = (taps(w, tw), taps(h, th));
+    let clampi = |v: isize, n: usize| v.clamp(0, n as isize - 1) as usize;
+    // Horizontal pass: h rows of tw pixels, kept in floats.
+    let mut mid = vec![0f32; tw * h * 3];
+    mid.par_chunks_mut(tw * 3).enumerate().for_each(|(y, row)| {
+        let s = &src[y * w * 4..(y + 1) * w * 4];
+        for (x, (x0, wt)) in tx.iter().enumerate() {
+            let mut acc = [0f32; 3];
+            for (j, wj) in wt.iter().enumerate() {
+                let p = clampi(x0 + j as isize, w) * 4;
+                for c in 0..3 {
+                    acc[c] += wj * s[p + c] as f32;
+                }
+            }
+            row[x * 3..x * 3 + 3].copy_from_slice(&acc);
+        }
+    });
+    // Vertical pass to the final size.
+    let mut out = vec![255u8; tw * th * 4];
+    out.par_chunks_mut(tw * 4).enumerate().for_each(|(y, row)| {
+        let (y0, wt) = ty[y];
+        let rows = [0, 1, 2, 3].map(|j| &mid[clampi(y0 + j as isize, h) * tw * 3..][..tw * 3]);
+        for x in 0..tw {
+            for c in 0..3 {
+                let v = wt[0] * rows[0][x * 3 + c] + wt[1] * rows[1][x * 3 + c] + wt[2] * rows[2][x * 3 + c] + wt[3] * rows[3][x * 3 + c];
+                row[x * 4 + c] = (v + 0.5).clamp(0.0, 255.0) as u8;
+            }
+        }
+    });
+    out
+}
+
 fn clip_marked(px: &[u8], on: bool) -> std::borrow::Cow<'_, [u8]> {
     if !on {
         return std::borrow::Cow::Borrowed(px);
@@ -163,6 +220,8 @@ pub(super) struct DevState {
     pub(super) ztex: Option<TextureHandle>,
     pub(super) zbuf: Vec<u8>,
     pub(super) zkey: Option<(bool, u32, u32, u32, u32, Params)>,
+    /// The size the zoomed region was enlarged to (None = drawn at its own size).
+    pub(super) zup: Option<(u32, u32)>,
     /// White-balance eyedropper is active: the next click on the photo sets the balance.
     pub(super) picking: bool,
     /// Defringe eyedropper: the next click picks a fringe colour.
@@ -319,6 +378,7 @@ impl TsevaApp {
             ztex: None,
             zbuf: Vec::new(),
             zkey: None,
+            zup: None,
             picking: false,
             fringe_pick: false,
             point_pick: false,
@@ -742,13 +802,26 @@ impl TsevaApp {
             let fy0 = ((vis.min.y - rect.min.y) / size.y * sh).floor().clamp(0.0, sh - 1.0) as u32;
             let fx1 = ((vis.max.x - rect.min.x) / size.x * sw).ceil().clamp(fx0 as f32 + 1.0, sw) as u32;
             let fy1 = ((vis.max.y - rect.min.y) / size.y * sh).ceil().clamp(fy0 as f32 + 1.0, sh) as u32;
+            // Past 150% the region is enlarged smoothly to screen pixels (bicubic, as Lightroom
+            // does) rather than shown as hard squares; only what's on screen, so it stays cheap.
+            let ppp = ctx.pixels_per_point();
+            let up = (self.zoom_scale >= 1.5).then(|| {
+                let tw = ((fx1 - fx0) as f32 / sw * size.x * ppp).round().clamp(1.0, 4096.0) as u32;
+                let th = ((fy1 - fy0) as f32 / sh * size.y * ppp).round().clamp(1.0, 4096.0) as u32;
+                (tw, th)
+            });
             let key = (is_full, fx0, fy0, fx1 - fx0, fy1 - fy0, params.clone());
-            if d.zkey.as_ref() != Some(&key) {
+            if d.zkey.as_ref() != Some(&key) || d.zup != up {
                 let (w, h) = (fx1 - fx0, fy1 - fy0);
                 d.zbuf.resize((w * h * 4) as usize, 0);
                 super::proof_view::render_region(&src, &params, fx0, fy0, w, h, &mut d.zbuf);
-                let color = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &clip_marked(&d.zbuf, d.clipping && !d.before));
-                let opts = if self.zoom_scale >= 2.0 { TextureOptions::NEAREST } else { TextureOptions::LINEAR };
+                let marked = clip_marked(&d.zbuf, d.clipping && !d.before);
+                let color = match up {
+                    Some((tw, th)) => ColorImage::from_rgba_unmultiplied([tw as usize, th as usize], &smooth_upscale(&marked, w, h, tw, th)),
+                    None => ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &marked),
+                };
+                d.zup = up;
+                let opts = TextureOptions::LINEAR;
                 match &mut d.ztex {
                     Some(t) => t.set(color, opts),
                     None => d.ztex = Some(ctx.load_texture("develop-zoom", color, opts)),
@@ -794,12 +867,16 @@ impl TsevaApp {
                     let bx1 = (fx1 as f32 / sw * bw).ceil().clamp(bx0 as f32 + 1.0, bw) as u32;
                     let by1 = (fy1 as f32 / sh * bh).ceil().clamp(by0 as f32 + 1.0, bh) as u32;
                     let bkey = (Arc::as_ptr(&bsrc) as usize, bx0, by0, bx1 - bx0, by1 - by0, bp.clone());
-                    if d.split.zkey.as_ref() != Some(&bkey) {
+                    if d.split.zkey.as_ref() != Some(&bkey) || d.split.zup != up {
+                        d.split.zup = up;
                         let (w, h) = (bx1 - bx0, by1 - by0);
                         d.split.zbuf.resize((w * h * 4) as usize, 0);
                         tseva_develop::render_region(&bsrc, &bp, bx0, by0, w, h, &mut d.split.zbuf);
-                        let color = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &d.split.zbuf);
-                        let opts = if self.zoom_scale >= 2.0 { TextureOptions::NEAREST } else { TextureOptions::LINEAR };
+                        let color = match up {
+                            Some((tw, th)) => ColorImage::from_rgba_unmultiplied([tw as usize, th as usize], &smooth_upscale(&d.split.zbuf, w, h, tw, th)),
+                            None => ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &d.split.zbuf),
+                        };
+                        let opts = TextureOptions::LINEAR;
                         match &mut d.split.ztex {
                             Some(t) => t.set(color, opts),
                             None => d.split.ztex = Some(ctx.load_texture("develop-zoom-before", color, opts)),

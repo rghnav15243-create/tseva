@@ -725,7 +725,8 @@ impl TsevaApp {
             } else if mode == "develop-zoom" && ready {
                 // Zoom to 100% once, then wait for the full-resolution render.
                 if !self.zoomed {
-                    self.zoom_request = Some(ZoomRequest::To(1.0));
+                    // TSEVA_ZOOM=8 for 800% (default 100%).
+                    self.zoom_request = Some(ZoomRequest::To(std::env::var("TSEVA_ZOOM").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0)));
                     false
                 } else {
                     self.dev.as_ref().is_some_and(|d| d.zoom_ready())

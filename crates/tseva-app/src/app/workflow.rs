@@ -22,6 +22,8 @@ pub(super) struct Preset {
     /// ISO-adaptive presets: the settings at two or more ISOs, blended for each photo by
     /// its ISO on a log scale (Lightroom's ISO adaptive presets). Empty for plain presets.
     pub versions: Vec<(f32, Params)>,
+    /// A line shown when hovering a built-in preset (empty for none).
+    pub note: &'static str,
 }
 
 impl Preset {
@@ -81,7 +83,7 @@ impl Preset {
             }
         }
         versions.sort_by(|a: &(f32, Params), b| a.0.total_cmp(&b.0));
-        (!name.is_empty()).then_some(Preset { name, folder: "My Presets", groups, params, file, iso, versions })
+        (!name.is_empty()).then_some(Preset { name, folder: "My Presets", groups, params, file, iso, versions, note: "" })
     }
 }
 
@@ -124,12 +126,48 @@ fn builtin() -> Vec<Preset> {
         ("Detail", "High ISO", "nr.lum=35;nr.color=40;sharp.masking=40"),
     ];
     LIST.iter()
-        .map(|(folder, name, text)| {
+        .map(|(folder, name, text)| (*folder, *name, *text, ""))
+        .chain(FILM.iter().map(|(name, note, text)| ("Film", *name, *text, *note)))
+        .map(|(folder, name, text, note)| {
             let params = Params::from_text(text);
-            Preset { name: (*name).into(), folder, groups: touched_groups(&params), params, file: None, iso: 0.0, versions: Vec::new() }
+            Preset { name: name.into(), folder, groups: touched_groups(&params), params, file: None, iso: 0.0, versions: Vec::new(), note }
         })
         .collect()
 }
+
+/// Film looks in the spirit of Fujifilm's film simulations and the recipes photographers build
+/// from them: tone curve, colour mix, colour grading and grain. TSEVA's own approximations,
+/// named on their own; the note says which look each follows. Not affiliated with Fujifilm.
+const FILM: [(&str, &str, &str); 14] = [
+    ("Reportage", "Muted colour, firm shadows, cyan-leaning skies. After Fujifilm's Classic Chrome",
+     "contrast=10;highlights=-10;shadows=-15;saturation=-20;vibrance=-5;curve=0:0,0.25:0.22,0.5:0.5,0.75:0.77,1:0.98;hue.red=5;sat.red=-15;sat.orange=-5;hue.yellow=-5;sat.yellow=-20;hue.green=-10;sat.green=-25;hue.blue=-8;sat.blue=-15;lum.blue=-10;cg.sh.hue=190;cg.sh.sat=8;grain.amount=15;grain.size=20"),
+    ("Street Negative", "Hard tones, teal shadows, warm highlights, faded greens. After Fujifilm's Classic Negative",
+     "temp=-3;contrast=20;highlights=-20;shadows=-10;saturation=-15;curve=0:0.03,0.25:0.2,0.5:0.5,0.75:0.8,1:0.97;hue.red=-5;sat.red=10;hue.orange=-5;hue.yellow=-15;sat.yellow=-15;hue.green=-25;sat.green=-30;lum.green=-10;hue.aqua=-10;hue.blue=-10;sat.blue=-10;lum.blue=-10;cg.sh.hue=180;cg.sh.sat=15;cg.hi.hue=40;cg.hi.sat=12;grain.amount=25;grain.size=30;vig.amount=-8"),
+    ("Vivid Slide", "Rich, saturated landscapes with deep blues and greens. After Fujifilm's Velvia",
+     "contrast=25;highlights=-10;blacks=-10;saturation=20;vibrance=15;curve=0:0,0.25:0.2,0.75:0.8,1:1;sat.red=10;sat.orange=-5;sat.green=15;lum.green=-10;sat.blue=15;lum.blue=-15;sat.purple=10"),
+    ("Standard Slide", "Clean, natural colour with a little life. After Fujifilm's Provia",
+     "contrast=8;saturation=3;vibrance=8;sat.blue=5"),
+    ("Soft Slide", "Gentle contrast, soft skin, clear blue skies. After Fujifilm's Astia",
+     "contrast=-8;highlights=-15;shadows=10;vibrance=10;clarity=-5;sat.orange=-8;lum.orange=6;sat.green=5;sat.blue=12"),
+    ("Studio Negative", "Low contrast and quiet colour for portraits. After Fujifilm's Pro Neg. Std",
+     "contrast=-15;highlights=-10;shadows=12;saturation=-15;texture=-5;curve=0:0.02,1:0.99;sat.orange=-10;lum.orange=5"),
+    ("Studio Negative Hi", "Portrait colour with more punch. After Fujifilm's Pro Neg. Hi",
+     "contrast=5;highlights=-10;shadows=5;saturation=-5;sat.orange=-8;lum.orange=5;sat.blue=5"),
+    ("Cinema", "Flat, low-saturation movie look with teal shadows. After Fujifilm's Eterna",
+     "contrast=-25;highlights=-30;shadows=25;saturation=-30;vibrance=-5;curve=0:0.05,0.25:0.27,0.75:0.74,1:0.95;hue.green=-10;sat.green=-15;cg.sh.hue=190;cg.sh.sat=12;cg.hi.hue=45;cg.hi.sat=6;grain.amount=10"),
+    ("Bleach Bypass", "Silvery, hard, almost colourless. After Fujifilm's Eterna Bleach Bypass",
+     "contrast=40;highlights=-15;blacks=-10;saturation=-55;clarity=15;curve=0:0,0.25:0.18,0.75:0.82,1:1;grain.amount=20"),
+    ("Golden Negative", "Amber highlights and soft, warm shadows. After Fujifilm's Nostalgic Neg.",
+     "temp=10;tint=3;contrast=-5;highlights=-20;shadows=10;saturation=5;curve=0:0.04,1:0.98;hue.red=8;sat.orange=5;sat.blue=-15;cg.hi.hue=45;cg.hi.sat=20;cg.sh.hue=30;cg.sh.sat=8;grain.amount=20"),
+    ("True Negative", "Faithful colour with crisp tones. After Fujifilm's Reala Ace",
+     "contrast=12;highlights=-5;blacks=-5;vibrance=5;sat.orange=-3"),
+    ("Fine Grain Mono", "Smooth black and white with fine grain. After Fujifilm's Acros",
+     "bw=1;contrast=15;highlights=-10;shadows=-5;clarity=8;curve=0:0,0.25:0.22,0.75:0.79,1:1;grain.amount=30;grain.size=15;grain.rough=40"),
+    ("Fine Grain Mono Red", "Black and white with a red filter: dark skies, bright skin. After Fujifilm's Acros+R",
+     "bw=1;contrast=20;clarity=8;bw.red=40;bw.orange=30;bw.yellow=10;bw.aqua=-30;bw.blue=-50;grain.amount=30;grain.size=15;grain.rough=40"),
+    ("Sepia", "Warm brown-toned black and white. After Fujifilm's Sepia",
+     "bw=1;contrast=5;cg.all.hue=38;cg.all.sat=35;cg.sh.hue=30;cg.sh.sat=15"),
+];
 
 /// The groups where `p` differs from the default.
 fn touched_groups(p: &Params) -> [bool; GROUPS.len()] {
@@ -193,7 +231,7 @@ fn read_preset_files(files: &[PathBuf]) -> (Vec<Preset>, usize, Vec<String>) {
             tseva_develop::from_lightroom_xmp(&text).map(|lr| {
                 skipped += lr.skipped;
                 let name = if lr.name.is_empty() { stem.clone() } else { lr.name };
-                Preset { name, folder: "My Presets", groups: groups_of_keys(&lr.keys), params: lr.params, file: None, iso: 0.0, versions: Vec::new() }
+                Preset { name, folder: "My Presets", groups: groups_of_keys(&lr.keys), params: lr.params, file: None, iso: 0.0, versions: Vec::new(), note: "" }
             })
         } else {
             Preset::from_file_text(&text, None)
@@ -388,7 +426,7 @@ impl TsevaApp {
         let text = RichText::new("Presets").size(13.0);
         let resp = ui.add_sized([ui.available_width(), 26.0], egui::Button::new(text)).on_hover_text("TSEVA's looks and your own. Hover one to preview it on the photo");
         egui::Popup::menu(&resp).width(resp.rect.width()).show(|ui| {
-            for folder in ["Color", "B&W", "Effects", "Detail", "My Presets"] {
+            for folder in ["Color", "Film", "B&W", "Effects", "Detail", "My Presets"] {
                 let items: Vec<&Preset> = all.iter().filter(|p| p.folder == folder).collect();
                 if items.is_empty() {
                     continue;
@@ -396,7 +434,9 @@ impl TsevaApp {
                 ui.menu_button(folder, |ui| {
                     for p in items {
                         let r = ui.button(&p.name);
-                        let r = if p.adaptive() {
+                        let r = if !p.note.is_empty() {
+                            r.on_hover_text(p.note)
+                        } else if p.adaptive() {
                             let isos: Vec<String> = p.versions.iter().map(|v| format!("{:.0}", v.0)).collect();
                             r.on_hover_text(format!("ISO adaptive: settings for ISO {}, blended for this photo's ISO", isos.join(", ")))
                         } else {
@@ -448,7 +488,7 @@ impl TsevaApp {
                 ui.close();
             }
             ui.menu_button("Export", |ui| {
-                for folder in ["Color", "B&W", "Effects", "Detail", "My Presets"] {
+                for folder in ["Color", "Film", "B&W", "Effects", "Detail", "My Presets"] {
                     let items: Vec<&Preset> = all.iter().filter(|p| p.folder == folder).collect();
                     if items.is_empty() {
                         continue;
@@ -464,7 +504,7 @@ impl TsevaApp {
                 }
             });
             ui.menu_button("Export Folder", |ui| {
-                for folder in ["Color", "B&W", "Effects", "Detail", "My Presets"] {
+                for folder in ["Color", "Film", "B&W", "Effects", "Detail", "My Presets"] {
                     if all.iter().any(|p| p.folder == folder) && ui.button(folder).clicked() {
                         cmd = Some(PresetCmd::ExportFolder(folder.to_string()));
                         ui.close();
@@ -553,7 +593,7 @@ impl TsevaApp {
         let params = self.params_of(id);
         let iso = self.records.iter().find(|r| r.id == id).map_or(0.0, |r| r.iso);
         let name = if name.trim().is_empty() { "My Preset" } else { name.trim() };
-        let p = Preset { name: name.to_string(), folder: "My Presets", groups, params, file: None, iso, versions: Vec::new() };
+        let p = Preset { name: name.to_string(), folder: "My Presets", groups, params, file: None, iso, versions: Vec::new(), note: "" };
         match save_user(&self.data_dir, &p) {
             Ok(_) => self.status = format!("Saved preset \"{name}\""),
             Err(e) => self.status = format!("Couldn't save the preset: {e}"),
@@ -956,6 +996,17 @@ mod tests {
     /// A .lumenpreset keeps its ISO versions; Lightroom .xmp presets import with the groups
     /// they set and a count of what was skipped.
     #[test]
+    fn film_presets_use_only_real_settings() {
+        for (name, note, text) in FILM {
+            assert!(!note.is_empty(), "{name}");
+            for kv in text.split(';') {
+                assert!(Params::from_text(kv) != Params::default(), "{name}: '{kv}' changes nothing");
+            }
+        }
+        assert_eq!(builtin().iter().filter(|p| p.folder == "Film").count(), FILM.len());
+    }
+
+    #[test]
     fn preset_files() {
         let mut lo = Params::default();
         *lo.look.get_mut("nr.lum").unwrap() = 5.0;
@@ -963,7 +1014,7 @@ mod tests {
         *hi.look.get_mut("nr.lum").unwrap() = 45.0;
         let mut groups = [false; GROUPS.len()];
         groups[19] = true;
-        let p = Preset { name: "NR".into(), folder: "My Presets", groups, params: lo.clone(), file: None, iso: 100.0, versions: vec![(100.0, lo), (6400.0, hi)] };
+        let p = Preset { name: "NR".into(), folder: "My Presets", groups, params: lo.clone(), file: None, iso: 100.0, versions: vec![(100.0, lo), (6400.0, hi)], note: "" };
         let back = Preset::from_file_text(&p.to_file_text(), None).unwrap();
         assert_eq!((back.name.as_str(), back.groups, back.iso, back.versions.len()), ("NR", groups, 100.0, 2));
         assert!(back.adaptive());

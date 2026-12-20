@@ -2,7 +2,7 @@
 
 **TSEVA** (צבע, Hebrew for *colour*; Tone · Saturation · Exposure · Vision · Adjustment) is a free photo editor and organiser for Windows, made as a fast, lightweight alternative to Adobe Lightroom Classic. It adds two things Lightroom doesn't have: **assisted culling** (it picks the best photo of every burst for you) and a full **Magnets studio** for designing and printing photo fridge magnets, including live at events.
 
-- Version 1.1.0, free and open source (GPL-3.0-or-later).
+- Version 1.2.0, free and open source (GPL-3.0-or-later).
 - Windows 10/11, 64-bit. Installs per user, without admin rights.
 - Everything runs on your own PC. No account, no cloud, no subscription. Photos, faces and AI results never leave the computer.
 - Written in Rust. Uses your graphics card (NVIDIA, AMD or Intel) for drawing and for the heaviest image work.
@@ -252,7 +252,8 @@ Face detection (YuNet), face recognition (SFace), expressions (MobileFaceNet), e
 
 ## 10. Installing
 
-- One installer file, **TSEVA-Setup-1.1.0.exe** (about 1.3 GB, mostly the AI models). It installs for the current user without admin rights, adds Start menu and optional desktop shortcuts, and appears in Windows "Installed apps" for uninstalling.
+- **Check for Updates** (About TSEVA): only when you click, asks GitHub for the latest release, downloads the installer, verifies its SHA-256 against GitHub, and installs it. Catalogs, edits, presets and LUTs are kept.
+- One installer file, **TSEVA-Setup-1.2.0.exe** (about 1.3 GB, mostly the AI models). It installs for the current user without admin rights, adds Start menu and optional desktop shortcuts, and appears in Windows "Installed apps" for uninstalling.
 - Uninstalling keeps your catalogs and settings.
 - A **Buy me a coffee** link in the app supports the project.
 

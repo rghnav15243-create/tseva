@@ -195,6 +195,10 @@ Catalog menu, **Relocate Folders…**: point TSEVA at the new place and it finds
 
 Magnets is an extension: tick it in the installer, or add or remove it any time from the catalog menu, **About TSEVA**, **Extensions…**. Removing it hides the Magnets tab and keeps your magnet projects, so adding it again brings them back.
 
+## Updates
+
+TSEVA never goes online by itself. To look for a new version, open the catalog menu, **About TSEVA**, **Check for Updates…**, and click **Check Now**. TSEVA asks GitHub for the latest release; nothing about you or your photos is sent. If there is a newer version, **Download and Install** downloads the installer, checks that it matches the release on GitHub, and **Install Now** closes TSEVA and starts it. Updating replaces only the program: your catalogs, edits, presets and LUTs stay as they are, and there's no need to uninstall the old version first.
+
 ## Catalogs
 
 Keep one catalog or several (per client or per year). The catalog menu switches between your recent catalogs and makes new ones.

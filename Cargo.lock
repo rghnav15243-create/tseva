@@ -4620,7 +4620,7 @@ dependencies = [
 
 [[package]]
 name = "tseva-app"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "ab_glyph",
  "blake3",
@@ -4650,7 +4650,7 @@ dependencies = [
 
 [[package]]
 name = "tseva-catalog"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "blake3",
  "image",
@@ -4662,7 +4662,7 @@ dependencies = [
 
 [[package]]
 name = "tseva-cli"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "image",
  "mimalloc",
@@ -4678,7 +4678,7 @@ dependencies = [
 
 [[package]]
 name = "tseva-cull"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "image",
  "tseva-ai",
@@ -4687,7 +4687,7 @@ dependencies = [
 
 [[package]]
 name = "tseva-develop"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "ab_glyph",
  "avif-serialize",
@@ -4708,7 +4708,7 @@ dependencies = [
 
 [[package]]
 name = "tseva-merge"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "jpeg-encoder",
  "rayon",
@@ -4718,7 +4718,7 @@ dependencies = [
 
 [[package]]
 name = "tseva-preview"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "image",
  "tseva-raw",
@@ -4726,7 +4726,7 @@ dependencies = [
 
 [[package]]
 name = "tseva-print"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "image",
  "rayon",
@@ -4735,7 +4735,7 @@ dependencies = [
 
 [[package]]
 name = "tseva-raw"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "cc",
  "flate2",
@@ -4749,7 +4749,7 @@ dependencies = [
 
 [[package]]
 name = "tseva-setup"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "dirs",
  "eframe",

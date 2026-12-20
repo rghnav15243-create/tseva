@@ -26,6 +26,7 @@ mod masks;
 mod catalogs;
 mod help;
 mod extensions;
+mod updates;
 mod lr_import;
 mod reliability;
 mod import;
@@ -345,6 +346,9 @@ pub struct TsevaApp {
     ext: extensions::Extensions,
     /// The Extensions window is open.
     ext_open: bool,
+    /// Check for Updates: its window and where it's up to.
+    updates_open: bool,
+    update: updates::Update,
 }
 
 fn source(r: &ImageRecord) -> Source {
@@ -540,6 +544,8 @@ impl TsevaApp {
             help: Default::default(),
             ext: extensions::Extensions::load(&data_dir),
             ext_open: std::env::var("TSEVA_SCREENSHOT_VIEW").is_ok_and(|m| m == "extensions"),
+            updates_open: std::env::var("TSEVA_SCREENSHOT_VIEW").is_ok_and(|m| m == "updates"),
+            update: Default::default(),
             matching: None,
             copied: None,
             reference: None,
@@ -849,6 +855,7 @@ impl TsevaApp {
         let loaded = (loaded && find_ready.is_none() && cmp_ready.is_none() && !mode.starts_with("merge")) || develop_ready || find_ready == Some(true) || cmp_ready == Some(true);
         let loaded = loaded && (!mode.starts_with("lrcat") || lr_ready);
         let loaded = loaded && (mode != "sync-match-run" || (self.matching.is_none() && *frames > 240));
+        let loaded = loaded && (mode != "updates" || !matches!(self.update, updates::Update::Checking(_)));
         // "view-menu" / "develop-menu": right-click the middle of the window once loaded.
         let wants_menu = mode.ends_with("-menu");
         if wants_menu && loaded && self.test_click == 0 {
@@ -1936,6 +1943,7 @@ impl eframe::App for TsevaApp {
         self.reliability_banner(ctx, root);
         self.help_ui(ctx);
         self.extensions_window(ctx);
+        self.updates_window(ctx);
         if self.view == View::Grid && self.show_filter_bar {
             egui::Panel::top("filterbar")
                 .frame(egui::Frame::new().fill(theme::ui(Color32::from_rgb(34, 34, 36))).inner_margin(egui::Margin::symmetric(10, 5)))

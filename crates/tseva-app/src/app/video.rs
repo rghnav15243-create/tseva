@@ -368,6 +368,10 @@ impl TsevaApp {
             ui.label(egui::RichText::new("RAW from Sony, Canon, Nikon, Fujifilm, OM System, Panasonic, Pentax and more").color(theme::text_dim()));
             ui.label(egui::RichText::new("DNG, JPEG, PNG, TIFF, HEIC and video (MP4, MOV, AVI, MTS, MKV)").color(theme::text_dim()));
             ui.separator();
+            if ui.button("Check for Updates…").on_hover_text("Looks for a newer TSEVA on GitHub, only when you ask").clicked() {
+                self.updates_open = true;
+                ui.close();
+            }
             if ui.button("Extensions…").on_hover_text("Add or remove Magnets").clicked() {
                 self.ext_open = true;
                 ui.close();

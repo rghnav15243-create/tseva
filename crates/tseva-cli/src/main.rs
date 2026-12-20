@@ -361,17 +361,25 @@ fn import(folder: &Path) -> Result<()> {
 /// Analyses every photo, groups bursts and prints the suggested pick of each.
 fn cull(dir: &Path) -> Result<()> {
     let files = tseva_catalog::list_photo_files(dir)?;
+    let load_start = Instant::now();
     let models = if std::env::var_os("TSEVA_NO_AI").is_some() {
         None
     } else {
         tseva_ai::find_models(None).map(|d| tseva_ai::Models::load(&d)).transpose()?
     };
     println!("AI models: {}", if models.is_some() { "on" } else { "off" });
+    if tseva_ai::timing::enabled() {
+        println!("Model load: {:.0} ms", ms(load_start.elapsed()));
+    }
     let models = models.as_ref();
     let start = Instant::now();
     let next = AtomicUsize::new(0);
     let results = Mutex::new(Vec::new());
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    // TSEVA_THREADS overrides the worker count (for experiments).
+    let threads = std::env::var("TSEVA_THREADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4));
     std::thread::scope(|s| {
         for _ in 0..threads {
             s.spawn(|| loop {
@@ -396,6 +404,9 @@ fn cull(dir: &Path) -> Result<()> {
         })
         .collect();
     println!("Analysed {} photos in {:.0} ms", ok.len(), ms(start.elapsed()));
+    for (stage, secs, calls) in tseva_ai::timing::report() {
+        println!("  stage {stage:<16} {secs:>8.2} cpu-s  {calls:>6} calls  {:>7.1} ms/call", secs * 1000.0 / calls as f64);
+    }
     let items: Vec<(i64, &[u8; tseva_cull::LOOK_LEN])> = ok.iter().map(|(t, _, a)| (*t, &a.look)).collect();
     if std::env::var_os("TSEVA_PAIRS").is_some() {
         for w in ok.windows(2) {

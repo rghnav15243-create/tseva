@@ -6,6 +6,7 @@
 use std::path::Path;
 
 use image::{imageops, DynamicImage, GrayImage, ImageFormat};
+use tseva_ai::timing;
 use tseva_raw::{Preview, RawFile};
 
 /// Bump when measurements change so stored results get recomputed.
@@ -127,19 +128,20 @@ fn orient(img: DynamicImage, flip: i32) -> DynamicImage {
 
 /// The upright medium-size preview used for analysis (faces must be upright for the models).
 pub fn load_analysis_image(path: &Path) -> Result<DynamicImage, Error> {
-    let mut raw = RawFile::open(path).map_err(|e| Error(e.to_string()))?;
+    let mut raw = timing::time("raw open", || RawFile::open(path)).map_err(|e| Error(e.to_string()))?;
     let flip = raw.info().flip;
-    let preview = raw.preview_for_width(ANALYSIS_EDGE).map_err(|e| Error(e.to_string()))?;
-    Ok(orient(decode_preview(preview)?, flip))
+    let preview = timing::time("preview extract", || raw.preview_for_width(ANALYSIS_EDGE)).map_err(|e| Error(e.to_string()))?;
+    Ok(orient(timing::time("preview decode", || decode_preview(preview))?, flip))
 }
 
 /// Measures a photo from its embedded preview (no RAW decode). Pass the models to also
 /// check faces, eyes, smiles and subject sharpness.
 pub fn analyze_file(path: &Path, models: Option<&tseva_ai::Models>) -> Result<Analysis, Error> {
     let img = load_analysis_image(path)?;
-    let mut a = analyze(&img);
+    let mut a = timing::time("measure", || analyze(&img));
     if let Some(m) = models {
-        add_ai(&mut a, path, &img.to_rgb8(), m)?;
+        let rgb = img.into_rgb8(); // no copy: the preview is already RGB
+        timing::time("ai total", || add_ai(&mut a, path, &rgb, m))?;
     }
     Ok(a)
 }
@@ -153,9 +155,12 @@ const SUBJECT_EDGE: u32 = 256;
 
 fn add_ai(a: &mut Analysis, path: &Path, img: &image::RgbImage, m: &tseva_ai::Models) -> Result<(), Error> {
     let err = |e: tseva_ai::AiError| Error(format!("ai: {e}"));
-    let all_faces = m.faces(img).map_err(err)?;
-    let gray = DynamicImage::ImageRgb8(img.clone()).to_luma8();
-    let faces = key_faces(all_faces, &gray);
+    // Find the faces first, drop the ones that don't count (see [key_faces]) and only then
+    // run the eye and expression models, which cost far more than the detector.
+    let all_faces = timing::time("faces", || m.detect_faces(img)).map_err(err)?;
+    let gray = timing::time("gray", || DynamicImage::ImageRgb8(img.clone()).to_luma8());
+    let mut faces = timing::time("key faces", || key_faces(all_faces, &gray));
+    timing::time("judge faces", || m.judge_faces(img, &mut faces)).map_err(err)?;
     a.ai = true;
     a.faces = faces.len().min(255) as u8;
     a.eyes_closed = faces.iter().filter(|f| f.eyes_closed()).count().min(255) as u8;
@@ -167,7 +172,7 @@ fn add_ai(a: &mut Analysis, path: &Path, img: &image::RgbImage, m: &tseva_ai::Mo
         f.sort_by(|x, y| y.bbox.area().total_cmp(&x.bbox.area()));
         (SubjectKind::Face, f.iter().take(4).map(|f| f.bbox).collect())
     } else {
-        let mut s = m.subjects(img).map_err(err)?;
+        let mut s = timing::time("subjects", || m.subjects(img)).map_err(err)?;
         s.sort_by(|x, y| (y.score * y.bbox.area().sqrt()).total_cmp(&(x.score * x.bbox.area().sqrt())));
         match s.first() {
             Some(top) => (SubjectKind::of_class(top.class), s.iter().take(3).map(|s| s.bbox).collect()),
@@ -183,16 +188,19 @@ fn add_ai(a: &mut Analysis, path: &Path, img: &image::RgbImage, m: &tseva_ai::Mo
     let small = boxes.iter().any(|b| b.w.max(b.h) < SMALL_SUBJECT);
     let mut full: Option<(image::GrayImage, f32)> = None;
     if small {
+      timing::time("full preview", || {
         if let Ok(mut raw) = RawFile::open(path) {
             let flip = raw.info().flip;
             if let Ok(big) = raw.preview().map_err(|e| Error(e.to_string())).and_then(decode_preview) {
-                let big = orient(big, flip).to_luma8();
+                // Grey first: rotating one channel instead of three is much cheaper.
+                let big = orient(DynamicImage::ImageLuma8(big.to_luma8()), flip).to_luma8();
                 let s = big.width() as f32 / img.width() as f32;
                 if s > 1.2 {
                     full = Some((big, s));
                 }
             }
         }
+      });
     }
     let mut vals = Vec::new();
     for b in boxes.drain(..) {
@@ -200,7 +208,7 @@ fn add_ai(a: &mut Analysis, path: &Path, img: &image::RgbImage, m: &tseva_ai::Mo
             Some((g, s)) if b.w.max(b.h) < SMALL_SUBJECT => (g, *s),
             _ => (&gray, 1.0),
         };
-        if let Some(v) = crop_sharpness(src, &b, s) {
+        if let Some(v) = timing::time("crop sharp", || crop_sharpness(src, &b, s)) {
             vals.push(v);
         }
     }

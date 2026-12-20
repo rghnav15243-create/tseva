@@ -19,6 +19,7 @@ mod depth;
 mod inpaint;
 mod landscape;
 mod segment;
+pub mod timing;
 pub mod recognize;
 pub mod clip;
 pub use recognize::{FaceRecognizer, FoundFace};
@@ -323,8 +324,9 @@ fn similarity(src: &[[f32; 2]], dst: &[[f32; 2]]) -> (f32, f32, f32, f32) {
 /// YuNet face boxes and 5 points (after NMS), scores at least `min_score`.
 pub(crate) fn yunet_detect(yunet: &Plan, img: &RgbImage, min_score: f32) -> Result<Vec<(BBox, f32, [[f32; 2]; 5])>> {
     const SIZE: u32 = 640;
-    let (input, s) = fit_square(img, SIZE);
-    let out = yunet.run(tvec!(bgr_tensor(&input, [0.0; 3], [1.0; 3]).into()))?;
+    let (input, s) = timing::time("yunet prep", || fit_square(img, SIZE));
+    let tensor = timing::time("yunet prep", || bgr_tensor(&input, [0.0; 3], [1.0; 3]));
+    let out = timing::time("yunet run", || yunet.run(tvec!(tensor.into())))?;
     // Outputs: cls ×3, obj ×3, bbox ×3, kps ×3 for strides 8, 16, 32.
     let mut found = Vec::new();
     for (i, stride) in [8usize, 16, 32].into_iter().enumerate() {
@@ -372,20 +374,37 @@ impl Models {
     /// Finds faces and judges eyes and smile for each. Works best with faces at least
     /// ~1/60 of the image's long edge.
     pub fn faces(&self, img: &RgbImage) -> Result<Vec<Face>> {
+        let mut faces = self.detect_faces(img)?;
+        self.judge_faces(img, &mut faces)?;
+        Ok(faces)
+    }
+
+    /// Only the cheap first step of [Models::faces]: finds the faces (box, score, 5 points).
+    /// Eyes and smile are not judged yet (eyes read as open, no smile); call
+    /// [Models::judge_faces] on the faces you keep. Lets callers drop faces they don't
+    /// care about before paying for the expression and eye models.
+    pub fn detect_faces(&self, img: &RgbImage) -> Result<Vec<Face>> {
         let found = yunet_detect(&self.yunet, img, 0.6)?;
-        let mut faces = Vec::new();
-        for (bbox, score, points) in found {
-            let fer = self.smile(img, &points)?;
-            let mesh = self.mesh_scores(img, &bbox, &points)?;
-            let (eyes_open, smile) = match mesh {
+        Ok(found
+            .into_iter()
+            .map(|(bbox, score, points)| Face { bbox, score, points, eyes_open: [1.0; 2], smile: 0.0 })
+            .collect())
+    }
+
+    /// Fills in `eyes_open` and `smile` of faces from [Models::detect_faces].
+    pub fn judge_faces(&self, img: &RgbImage, faces: &mut [Face]) -> Result<()> {
+        for face in faces {
+            let (bbox, points) = (face.bbox, face.points);
+            let fer = timing::time("fer total", || self.smile(img, &points))?;
+            let mesh = timing::time("mesh total", || self.mesh_scores(img, &bbox, &points))?;
+            (face.eyes_open, face.smile) = match mesh {
                 // The expression model also calls a closed-mouth smirk "happy"; MediaPipe's
                 // smile score is cautious even on big smiles (0.3-0.4). Averaging both works.
                 MeshResult::Face(open, mouth) => (open, (fer + (mouth / 0.4).min(1.0)) / 2.0),
-                _ => ([self.eye_open(img, &points, 0)?, self.eye_open(img, &points, 1)?], fer),
+                _ => (timing::time("eye total", || -> Result<_> { Ok([self.eye_open(img, &points, 0)?, self.eye_open(img, &points, 1)?]) })?, fer),
             };
-            faces.push(Face { bbox, score, points, eyes_open, smile });
         }
-        Ok(faces)
+        Ok(())
     }
 
     /// Probability that eye `which` (0/1) is open.
@@ -433,7 +452,7 @@ impl Models {
             data.push(marks[i][1]);
         }
         let t: Tensor = tract_ndarray::Array3::from_shape_vec((1, 146, 2), data).expect("shape").into();
-        let out = blend.run(tvec!(t.into()))?;
+        let out = timing::time("blend run", || blend.run(tvec!(t.into())))?;
         let b = f32s(&out[0])?;
         // MediaPipe's left/right are the person's; the person's right eye is on the image left.
         let open = [1.0 - b[BLINK_R], 1.0 - b[BLINK_L]];
@@ -462,7 +481,7 @@ impl Models {
             }
         }
         let t: Tensor = tract_ndarray::Array4::from_shape_vec((1, 3, N, N), data).expect("shape").into();
-        let out = mesh.run(tvec!(t.into()))?;
+        let out = timing::time("mesh run", || mesh.run(tvec!(t.into())))?;
         let mut pts = None;
         for o in out.iter() {
             let v = f32s(o)?;
@@ -561,7 +580,7 @@ impl Models {
             }
         }
         let t: Tensor = tract_ndarray::Array4::from_shape_vec((1, 3, N, N), data).expect("shape").into();
-        let out = self.eye.run(tvec!(t.into()))?;
+        let out = timing::time("eye run", || self.eye.run(tvec!(t.into())))?;
         let v = f32s(&out[0])?;
         // Softmax over two classes. Intel's reference demo treats index 1 as open
         // (its README lists them the other way round, but the demo is what was validated).
@@ -585,7 +604,7 @@ impl Models {
             }
         }
         let t: Tensor = tract_ndarray::Array4::from_shape_vec((1, 3, N, N), data).expect("shape").into();
-        let out = self.fer.run(tvec!(t.into()))?;
+        let out = timing::time("fer run", || self.fer.run(tvec!(t.into())))?;
         let p = softmax(&f32s(&out[0])?);
         Ok(p[3])
     }
@@ -624,10 +643,9 @@ pub(crate) fn detect_all(nanodet: &Plan, img: &RgbImage) -> Result<Vec<Subject>>
 fn detect_in(nanodet: &Plan, img: &RgbImage, ox: u32, oy: u32) -> Result<Vec<Subject>> {
     {
         const SIZE: u32 = 416;
-        let (input, s) = fit_square(img, SIZE);
-        let out = nanodet.run(tvec!(
-            bgr_tensor(&input, [103.53, 116.28, 123.675], [57.375, 57.12, 58.395]).into()
-        ))?;
+        let (input, s) = timing::time("nanodet prep", || fit_square(img, SIZE));
+        let tensor = timing::time("nanodet prep", || bgr_tensor(&input, [103.53, 116.28, 123.675], [57.375, 57.12, 58.395]));
+        let out = timing::time("nanodet run", || nanodet.run(tvec!(tensor.into())))?;
         // Pair score maps (…×80) with box maps (…×32) by their number of cells.
         let mut cls_maps = Vec::new();
         let mut box_maps = Vec::new();

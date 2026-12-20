@@ -69,6 +69,8 @@ pub(super) fn view_menu(ui: &mut egui::Ui, s: &ViewState) -> Vec<Action> {
         item(ui, &mut out, "Edit Photo", "D", Action::Develop);
     }
     item(ui, &mut out, "Back to Grid", "G", Action::Grid);
+    item(ui, &mut out, "Compare", "Shift+C", Action::Compare);
+    item(ui, &mut out, "Survey", "N", Action::Survey);
     ui.separator();
     zoom_items(ui, &mut out);
     ui.separator();

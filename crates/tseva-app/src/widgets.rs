@@ -17,6 +17,10 @@ pub enum Icon {
     Grid,
     Single,
     Compare,
+    /// Two photos side by side (the Compare view).
+    Side,
+    /// Several photos tiled (the Survey view).
+    Survey,
     Fit,
     Plus,
     Minus,
@@ -74,6 +78,16 @@ pub fn paint_icon(p: &egui::Painter, r: Rect, icon: Icon, c: Color32) {
             let full = Rect::from_min_max(at(1.5, 3.0), at(14.5, 13.0));
             p.rect_stroke(full, 1.5 * s, st, egui::StrokeKind::Middle);
             p.rect_filled(Rect::from_min_max(at(1.5, 3.0), at(8.0, 13.0)), 1.5 * s, c);
+        }
+        Icon::Side => {
+            for x in [1.5, 8.5] {
+                p.rect_stroke(Rect::from_min_max(at(x, 3.0), at(x + 6.0, 13.0)), 1.0 * s, st, egui::StrokeKind::Middle);
+            }
+        }
+        Icon::Survey => {
+            for (x, y, w, h) in [(1.5, 2.5, 6.0, 5.0), (8.5, 2.5, 6.0, 5.0), (1.5, 9.0, 4.0, 4.5), (6.0, 9.0, 4.0, 4.5), (10.5, 9.0, 4.0, 4.5)] {
+                p.rect_stroke(Rect::from_min_size(at(x, y), vec2(w, h) * s), 1.0 * s, st, egui::StrokeKind::Middle);
+            }
         }
         Icon::Fit => {
             for (a, b, cc) in [

@@ -1274,6 +1274,9 @@ impl TsevaApp {
             item(ui, true, if self.show_filter_bar { "Hide Filter Bar" } else { "Show Filter Bar" }, "\\", Action::FilterBar);
             item(ui, true, if self.show_meta { "Hide Metadata Panel" } else { "Show Metadata Panel" }, "I", Action::MetaPanel);
             ui.separator();
+            item(ui, self.visible.len() > 1, "Compare", "Shift+C", Action::Compare);
+            item(ui, self.visible.len() > 1, "Survey", "N", Action::Survey);
+            ui.separator();
             let in_b = self.selected.is_some_and(|id| self.lib.b_members().contains(&id));
             let b_label = match (self.lib.target_name(), in_b) {
                 (Some(n), true) => format!("Remove from {n} (Target)"),

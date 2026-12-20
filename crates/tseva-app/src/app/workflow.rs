@@ -262,7 +262,15 @@ fn read_preset_files(files: &[PathBuf]) -> (Vec<Preset>, usize, Vec<String>) {
         let text = std::fs::read(f).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
         let stem = f.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let is_xmp = f.extension().is_some_and(|e| e.eq_ignore_ascii_case("xmp"));
-        let p = if is_xmp {
+        let is_lrt = f.extension().is_some_and(|e| e.eq_ignore_ascii_case("lrtemplate"));
+        let p = if is_lrt {
+            tseva_catalog::lrcat::lrtemplate_settings(&text).map(|(title, values)| {
+                let lr = tseva_develop::from_lightroom_settings(&values);
+                skipped += lr.unsupported.len();
+                let name = if title.is_empty() { stem.clone() } else { title };
+                Preset { name, folder: "My Presets", groups: groups_of_keys(&lr.keys), params: lr.params, file: None, iso: 0.0, versions: Vec::new(), note: "" }
+            })
+        } else if is_xmp {
             tseva_develop::from_lightroom_xmp(&text).map(|lr| {
                 skipped += lr.skipped;
                 let name = if lr.name.is_empty() { stem.clone() } else { lr.name };
@@ -284,6 +292,7 @@ enum PresetCmd {
     Update(PathBuf),
     AddIso(PathBuf),
     Import,
+    ExportLut,
     Export(String, String),
     ExportFolder(String),
 }
@@ -487,6 +496,35 @@ impl TsevaApp {
                     }
                 });
             }
+            ui.menu_button("LUTs", |ui| {
+                let luts = tseva_develop::list_luts();
+                if luts.is_empty() {
+                    ui.label("No LUTs yet. Import .cube files to use them here.");
+                }
+                for name in &luts {
+                    let mut p = base.clone();
+                    p.lut = name.clone();
+                    let r = ui.add(egui::Button::new(tseva_develop::lut_display_name(name)).selected(base.lut == *name));
+                    if r.hovered() {
+                        hovered = Some(p.clone());
+                    }
+                    if r.clicked() {
+                        chosen = Some(p);
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                if !base.lut.is_empty() && ui.button("No LUT").clicked() {
+                    let mut p = base.clone();
+                    p.lut.clear();
+                    chosen = Some(p);
+                    ui.close();
+                }
+                if ui.button("Import LUTs…").on_hover_text("3D LUT files (.cube) from other apps or LUT packs").clicked() {
+                    cmd = Some(PresetCmd::Import);
+                    ui.close();
+                }
+            });
             ui.separator();
             if ui.button("Save Current Settings as Preset…").clicked() {
                 save = true;
@@ -518,8 +556,19 @@ impl TsevaApp {
                 .on_disabled_hover_text("This photo's ISO is unknown");
             }
             ui.separator();
-            if ui.button("Import…").on_hover_text("TSEVA presets (.lumenpreset) and Lightroom presets (.xmp)").clicked() {
+            if ui.button("Import…").on_hover_text("TSEVA presets, Lightroom presets (.xmp and .lrtemplate) and LUTs (.cube)").clicked() {
                 cmd = Some(PresetCmd::Import);
+                ui.close();
+            }
+            if ui
+                .button("Export as LUT for Video…")
+                .on_hover_text(format!(
+                    "Saves this photo's colour and tone as a .cube LUT for DaVinci Resolve, Premiere, Final Cut, CapCut and other video apps, for footage in Rec.709.\nLeft out: {}.",
+                    tseva_develop::NOT_IN_LUT
+                ))
+                .clicked()
+            {
+                cmd = Some(PresetCmd::ExportLut);
                 ui.close();
             }
             ui.menu_button("Export", |ui| {
@@ -683,7 +732,23 @@ impl TsevaApp {
                 }
             }
             PresetCmd::Import => {
-                let Some(files) = rfd::FileDialog::new().set_title("Import presets").add_filter("Presets", &[PRESET_EXT, OLD_PRESET_EXT, "xmp"]).pick_files() else { return };
+                let Some(files) = rfd::FileDialog::new()
+                    .set_title("Import presets and LUTs")
+                    .add_filter("Presets and LUTs", &[PRESET_EXT, OLD_PRESET_EXT, "xmp", "lrtemplate", "cube"])
+                    .add_filter("LUTs", &["cube"])
+                    .pick_files()
+                else {
+                    return;
+                };
+                let is_cube = |f: &PathBuf| f.extension().is_some_and(|e| e.eq_ignore_ascii_case("cube"));
+                let (cubes, files): (Vec<PathBuf>, Vec<PathBuf>) = files.into_iter().partition(is_cube);
+                let (mut luts, mut lut_errors) = (0, Vec::new());
+                for f in &cubes {
+                    match tseva_develop::import_lut(f) {
+                        Ok(_) => luts += 1,
+                        Err(e) => lut_errors.push(format!("{} ({e})", f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())),
+                    }
+                }
                 let (presets, skipped, bad) = read_preset_files(&files);
                 let mut n = 0;
                 for mut p in presets {
@@ -692,7 +757,17 @@ impl TsevaApp {
                         n += 1;
                     }
                 }
-                let mut msg = format!("Imported {n} preset{}", if n == 1 { "" } else { "s" });
+                let mut parts = Vec::new();
+                if n > 0 || cubes.is_empty() {
+                    parts.push(format!("{n} preset{}", if n == 1 { "" } else { "s" }));
+                }
+                if luts > 0 {
+                    parts.push(format!("{luts} LUT{} (in Presets, LUTs)", if luts == 1 { "" } else { "s" }));
+                }
+                let mut msg = format!("Imported {}", parts.join(" and "));
+                if !lut_errors.is_empty() {
+                    msg += &format!("; couldn't read: {}", lut_errors.join(", "));
+                }
                 if skipped > 0 {
                     msg += &format!("; {skipped} Lightroom setting{} with no TSEVA equivalent {} skipped", if skipped == 1 { "" } else { "s" }, if skipped == 1 { "was" } else { "were" });
                 }
@@ -700,6 +775,19 @@ impl TsevaApp {
                     msg += &format!("; not a preset: {}", bad.join(", "));
                 }
                 self.status = msg;
+            }
+            PresetCmd::ExportLut => {
+                let Some(d) = &self.dev else { return };
+                let Some(img) = d.small.clone().or_else(|| d.img.clone()) else { return };
+                let params = d.params.clone();
+                let stem = self.records.iter().find(|r| r.id == d.id).and_then(|r| r.path.file_stem().map(|s| s.to_string_lossy().into_owned())).unwrap_or_else(|| "TSEVA".into());
+                let Some(to) = rfd::FileDialog::new().set_title("Export as LUT").set_file_name(format!("{} look.cube", safe_name(&stem))).add_filter("3D LUT", &["cube"]).save_file() else { return };
+                let title = to.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                let cube = tseva_develop::bake_lut(&img.look, &params, 33);
+                self.status = match std::fs::write(&to, cube.to_text(&title)) {
+                    Ok(()) => format!("Saved the LUT to {}. Use it on Rec.709 footage; masks, local and detail settings aren't included", to.display()),
+                    Err(e) => format!("Couldn't save the LUT: {e}"),
+                };
             }
             PresetCmd::Export(folder, name) => {
                 let Some(p) = self.presets().into_iter().find(|p| p.folder == folder && p.name == name) else { return };

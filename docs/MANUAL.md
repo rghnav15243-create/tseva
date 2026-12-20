@@ -103,6 +103,14 @@ Press `D` or **Edit**. The panel on the right holds every tool; sections fold aw
 
 **Presets** holds 43 looks, including Film Simulations and Film Stocks, plus your own. Hover a preset to preview it on the photo. To save your own, make an edit and choose **Save Current Settings as Preset…** at the bottom of the Presets list.
 
+**Import…** in the Presets list brings in TSEVA presets, Lightroom presets (`.xmp`, and the older `.lrtemplate`) and LUTs (`.cube`). Settings TSEVA has no match for are skipped, and the status line says how many.
+
+## LUTs
+
+A LUT (`.cube` file) is a ready-made colour look, the kind sold in LUT packs and used in video editors. After importing, your LUTs are in **Presets, LUTs**: hover one to preview it, click to use it. A LUT row then appears under Presets, with an **Amount** slider (100 is the full look) and **Remove**. The LUT is applied after your other colour settings, before grain and vignette, and it is saved with the photo, synced with **LUT** in Sync Settings, and kept in presets that include it.
+
+**Export as LUT for Video…** in the Presets list does the opposite: it saves the photo's colour and tone as a `.cube` you can load in DaVinci Resolve, Premiere Pro, Final Cut Pro, CapCut and other video apps, so your videos match your photos. The LUT is made for footage in Rec.709 (normal, non-log video). For log footage, first apply your camera's conversion to Rec.709, then this LUT. A LUT can only hold settings that act on each colour alone, so masks, Texture, Clarity, Dehaze, Highlights, Shadows, sharpening, noise reduction, vignette, grain, crop and retouching are left out.
+
 ## Crop and rotate
 
 `R` opens Crop. Pick a ratio, drag the corners, and straighten by dragging the Angle slider or drawing along the horizon. `X` swaps portrait and landscape. `Ctrl+[` and `Ctrl+]` rotate, also in the grid for every selected photo.

@@ -2,7 +2,7 @@
 
 A free photo organiser and RAW editor for Windows that picks your best shots for you.
 
-TSEVA brings in your RAW photos, groups bursts and finds the sharpest frame with open eyes in each one, and gives you a full editor to finish them: light and colour, AI masks, Remove, Lens Blur, Denoise, HDR and Panorama merge, and 43 presets. Everything runs on your own PC. Nothing is uploaded.
+TSEVA brings in your RAW photos, groups bursts and finds the sharpest frame with open eyes in each one, and gives you a full editor to finish them: light and colour, AI masks, Remove, Lens Blur, Denoise, HDR and Panorama merge, 43 presets, Lightroom preset and `.cube` LUT import, and LUT export so your videos can match your photos. Everything runs on your own PC. Nothing is uploaded.
 
 Website: https://tseva.tseva-app.workers.dev
 

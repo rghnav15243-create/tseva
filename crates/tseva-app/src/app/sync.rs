@@ -6,10 +6,10 @@ use crate::widgets;
 use tseva_develop::Params;
 
 /// Setting groups offered in the Sync dialog, in Edit-panel order.
-pub(super) const GROUPS: [&str; 24] = [
+pub(super) const GROUPS: [&str; 25] = [
     "Profile", "Black & White", "White Balance", "Exposure", "Contrast", "Highlights", "Shadows", "Whites", "Blacks", "Texture", "Clarity",
     "Dehaze", "Vibrance", "Saturation", "Tone Curve", "Color Mixer", "Crop & Geometry", "Masks", "Color Grading", "Detail", "Effects",
-    "Calibration", "B&W Mix", "Lens Blur",
+    "Calibration", "B&W Mix", "Lens Blur", "LUT",
 ];
 
 /// Groups ticked at first: everything but crop, masks and Lens Blur (those belong to one photo).
@@ -60,6 +60,10 @@ pub(super) fn copy_group(g: usize, from: &Params, to: &mut Params) {
             (to.lens_distortion, to.lens_vignette, to.lens_vig_mid, to.ca_red, to.ca_blue, to.lens_profile) = (from.lens_distortion, from.lens_vignette, from.lens_vig_mid, from.ca_red, from.ca_blue, from.lens_profile);
         }
         17 => to.masks = from.masks.clone(),
+        24 => {
+            to.lut = from.lut.clone();
+            copy_look(&["lut."], from, to);
+        }
         23 => {
             copy_look(&["lb."], from, to);
             to.lens_blur_dabs = from.lens_blur_dabs.clone();

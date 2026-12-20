@@ -46,6 +46,8 @@ pub use gpu::{adapter_score, compute_device, compute_gpu_name, pick_adapter, use
 pub use wgpu;
 pub use spots::{find_source, Spot, SpotKind};
 pub use look::{auto_noise, green_hue, purple_hue, Look, LOOK_NAMES};
+mod cube;
+pub use cube::{bake as bake_lut, display_name as lut_display_name, forget as forget_lut, import as import_lut, list as list_luts, lut_dir, named as named_lut, set_lut_dir, Cube, NOT_IN_LUT};
 pub use ai::{set_ai_no_wait, set_landscape_model, set_object_segmenter, set_segmenter, Person, Segmenter, AI_KINDS, INDIVIDUAL_COLORS, LANDSCAPE_FIRST};
 pub use depth::{depth_model_available, set_depth_model, set_depth_view};
 pub use genfill::{find_dust, inpainter_available, set_inpainter, Fill};
@@ -230,6 +232,9 @@ pub struct Params {
     pub fills: Vec<Fill>,
     /// Lens Blur brush: dabs that keep an area sharp, or (erase) blur it fully.
     pub lens_blur_dabs: Vec<masks::Dab>,
+    /// A 3D LUT (`.cube` file name in the LUT folder) applied as the last colour step, at
+    /// strength `lut.amount`; empty for none.
+    pub lut: String,
 }
 
 /// Names of the geometry settings, in the order used by the text format.
@@ -374,6 +379,9 @@ impl Params {
         if !self.lens_blur_dabs.is_empty() {
             parts.push(format!("lbdabs={}", masks::dabs_to_text(&self.lens_blur_dabs)));
         }
+        if !self.lut.is_empty() {
+            parts.push(format!("lut={}", self.lut.replace([';', '='], "_")));
+        }
         parts.join(";")
     }
 
@@ -397,6 +405,8 @@ impl Params {
                 }
             } else if k == "lbdabs" {
                 p.lens_blur_dabs = masks::dabs_from_text(v);
+            } else if k == "lut" {
+                p.lut = v.trim().to_string();
             } else if k.starts_with("curve") {
                 if let (Some(c), Some((_, slot))) = (Curve::from_text(v), p.curves_mut().into_iter().find(|(n, _)| *n == k)) {
                     *slot = c;
@@ -1269,6 +1279,8 @@ pub fn wb_for_neutral(c: [f32; 3]) -> (f32, f32) {
 
 /// Everything precomputed for one render.
 struct Prepared<'a> {
+    /// The LUT and its strength (0..1), when one is set and found.
+    cube: Option<(std::sync::Arc<cube::Cube>, f32)>,
     luts: [Vec<f32>; 3],
     /// The same tables as (value, step to the next value) pairs: one load per lookup.
     lut_pairs: [Vec<[f32; 2]>; 3],
@@ -1427,6 +1439,7 @@ impl<'a> Prepared<'a> {
         let need_haze = dehaze != 0.0 || any(&|m| m.dehaze != 0.0);
         let luts = channel_luts(look, &q);
         Self {
+            cube: cube::named(&p.lut).map(|c| (c, (p.look.get("lut.amount") / 100.0).clamp(0.0, 1.0))).filter(|(_, a)| *a > 0.0),
             masks,
             img,
             fx: look::LookPrep::new(img, &p.look, p.bw >= 0.5),
@@ -1636,6 +1649,12 @@ impl<'a> Prepared<'a> {
             let f = self.sat * sat_local * (1.0 + self.vib * (1.0 - s_now));
             for v in &mut c {
                 *v = y + (*v - y) * f;
+            }
+        }
+        if let Some((lut, amount)) = &self.cube {
+            let l = lut.at(c);
+            for k in 0..3 {
+                c[k] = c[k].clamp(0.0, 1.0) + amount * (l[k] - c[k].clamp(0.0, 1.0));
             }
         }
         if self.fx.has_finish() {

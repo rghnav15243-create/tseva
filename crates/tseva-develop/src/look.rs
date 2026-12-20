@@ -11,7 +11,7 @@ use crate::{blur, hsv_to_rgb, rgb_to_hsv, rows::RowBuf, Linear, HSL_CENTRES};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Every setting: (name in the text format, default). Defaults are Lightroom's.
-pub const LOOK_NAMES: [(&str, f32); 75] = [
+pub const LOOK_NAMES: [(&str, f32); 76] = [
     ("pc.highlights", 0.0),
     ("pc.lights", 0.0),
     ("pc.darks", 0.0),
@@ -95,11 +95,12 @@ pub const LOOK_NAMES: [(&str, f32); 75] = [
     ("lb.lo", -1.0),
     ("lb.hi", -1.0),
     ("lb.boost", 0.0),
+    ("lut.amount", 100.0),
 ];
 
 /// The values of [`LOOK_NAMES`], in the same order.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Look(pub [f32; 75]);
+pub struct Look(pub [f32; 76]);
 
 impl Default for Look {
     fn default() -> Self {

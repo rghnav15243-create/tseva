@@ -455,6 +455,7 @@ impl TsevaApp {
             tseva_develop::set_denoise_model(move || tseva_ai::load_denoise_weights(&m).map_err(|e| eprintln!("AI Denoise: {e}")).ok());
         }
         tseva_develop::set_ai_denoise_dir(data_dir.join("denoise"));
+        tseva_develop::set_lut_dir(data_dir.join("LUTs"));
         tseva_develop::set_ai_mask_dir(data_dir.join("aimasks"));
         let models: Arc<std::sync::OnceLock<Option<Arc<tseva_ai::Models>>>> = Default::default();
         {

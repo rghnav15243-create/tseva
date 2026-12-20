@@ -211,7 +211,25 @@ pub fn parse_lua_table(text: &str) -> Option<Vec<(Option<String>, Lua)>> {
 /// takes them: numbers and strings as they are, number lists (tone curves) as
 /// `"x, y;x, y"`, other tables as `"{table}"` (`"{}"` when empty).
 pub fn develop_settings(text: &str) -> Option<Vec<(String, String)>> {
-    let t = parse_lua_table(text)?;
+    Some(settings_of(parse_lua_table(text)?))
+}
+
+/// A Lightroom `.lrtemplate` develop preset → (its title, its settings as
+/// [`develop_settings`] gives them). `None` if the text isn't a develop preset.
+pub fn lrtemplate_settings(text: &str) -> Option<(String, Vec<(String, String)>)> {
+    let top = parse_lua_table(text.trim_start_matches('\u{feff}'))?;
+    let get = |t: &[(Option<String>, Lua)], key: &str| t.iter().find(|(k, _)| k.as_deref() == Some(key)).map(|(_, v)| v.clone());
+    let title = match get(&top, "title").or_else(|| get(&top, "internalName")) {
+        Some(Lua::Str(s)) => s.strip_prefix("$$$/").map_or(s.clone(), |r| r.rsplit('=').next().unwrap_or(r).to_string()),
+        _ => String::new(),
+    };
+    let Some(Lua::Table(value)) = get(&top, "value") else { return None };
+    let Some(Lua::Table(settings)) = get(&value, "settings") else { return None };
+    let s = settings_of(settings);
+    (!s.is_empty()).then_some((title, s))
+}
+
+fn settings_of(t: Vec<(Option<String>, Lua)>) -> Vec<(String, String)> {
     let mut out = Vec::with_capacity(t.len());
     for (k, v) in t {
         let Some(k) = k else { continue };
@@ -232,7 +250,7 @@ pub fn develop_settings(text: &str) -> Option<Vec<(String, String)>> {
         };
         out.push((k, v));
     }
-    Some(out)
+    out
 }
 
 /// What a Lightroom setting is called in the report.
@@ -1046,6 +1064,16 @@ fn read_stacks(conn: &Connection) -> Vec<(bool, Vec<i64>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_lrtemplate_presets() {
+        let t = "s = { id = \"A1\", internalName = \"Warm Fade\", title = \"Warm Fade\", type = \"Develop\",\n value = { settings = { Exposure2012 = 0.35, Temperature = 6000, ToneCurvePV2012 = { 0, 20, 255, 240, }, }, uuid = \"A1\", }, version = 0, }";
+        let (title, v) = lrtemplate_settings(t).unwrap();
+        assert_eq!(title, "Warm Fade");
+        assert!(v.contains(&("Exposure2012".to_string(), "0.35".to_string())));
+        assert!(v.iter().any(|(k, c)| k == "ToneCurvePV2012" && c == "0, 20;255, 240"));
+        assert!(lrtemplate_settings("s = { title = \"x\", value = { }, }").is_none());
+    }
 
     const DEVELOP: &str = "s = { Exposure2012 = 0.5, Contrast2012 = 20, Highlights2012 = -40, WhiteBalance = \"Custom\", Temperature = 5200, \
         ToneCurvePV2012 = { 0, 0, 128, 140, 255, 255, }, CropTop = 0.1, CropLeft = 0.05, CropBottom = 0.9, CropRight = 0.95, CropAngle = 1.5, \

@@ -2,7 +2,7 @@
 
 **TSEVA** (צבע, Hebrew for *colour*; Tone · Saturation · Exposure · Vision · Adjustment) is a free photo editor and organiser for Windows, made as a fast, lightweight alternative to Adobe Lightroom Classic. It adds two things Lightroom doesn't have: **assisted culling** (it picks the best photo of every burst for you) and a full **Magnets studio** for designing and printing photo fridge magnets, including live at events.
 
-- Version 1.0.0, free and open source (GPL-3.0-or-later).
+- Version 1.1.0, free and open source (GPL-3.0-or-later).
 - Windows 10/11, 64-bit. Installs per user, without admin rights.
 - Everything runs on your own PC. No account, no cloud, no subscription. Photos, faces and AI results never leave the computer.
 - Written in Rust. Uses your graphics card (NVIDIA, AMD or Intel) for drawing and for the heaviest image work.
@@ -143,7 +143,8 @@ Adds realistic background blur after the fact, using an AI depth map of the phot
 - **Film Simulations** (in the spirit of Fujifilm's film simulations): Reportage, Street Negative, Vivid Slide, Standard Slide, Soft Slide, Studio Negative, Studio Negative Hi, Cinema, Bleach Bypass, Golden Negative, True Negative, Fine Grain Mono, Fine Grain Mono Red, Sepia.
 - **Film Stocks** (in the spirit of classic films): Portrait 160 / 400 / 800 (Portra-style), Vivid 100 (Ektar), Gold 200, Everyday 400 (UltraMax), Slide 100 (Ektachrome), Classic Slide 64 (Kodachrome), Tungsten 800 (CineStill 800T), Pastel 400 (Pro 400H), Everyday Green 400 (Superia), Classic Mono 400 (Tri-X), Smooth Mono 100 (T-Max), Street Mono 400 (HP5).
 - **B&W:** High Contrast, Soft, Infrared Look. **Effects:** Vignette, Film Grain. **Detail:** Sharpen Landscape, Sharpen Portrait, High ISO.
-- Save your own presets, update them, export and import them, and **import Lightroom .xmp presets**. **ISO-adaptive presets** blend between settings saved at different ISOs.
+- Save your own presets, update them, export and import them, and **import Lightroom presets** (.xmp and .lrtemplate).
+- **LUTs:** import `.cube` LUTs, preview them by hovering, and set their strength. **Export as LUT for Video** turns a photo's colour and tone into a `.cube` for DaVinci Resolve, Premiere, Final Cut and CapCut, so video matches your photos. **ISO-adaptive presets** blend between settings saved at different ISOs.
 
 The film looks are TSEVA's own approximations; TSEVA isn't affiliated with Fujifilm, Kodak or Ilford.
 
@@ -251,7 +252,7 @@ Face detection (YuNet), face recognition (SFace), expressions (MobileFaceNet), e
 
 ## 10. Installing
 
-- One installer file, **TSEVA-Setup-1.0.0.exe** (about 1.3 GB, mostly the AI models). It installs for the current user without admin rights, adds Start menu and optional desktop shortcuts, and appears in Windows "Installed apps" for uninstalling.
+- One installer file, **TSEVA-Setup-1.1.0.exe** (about 1.3 GB, mostly the AI models). It installs for the current user without admin rights, adds Start menu and optional desktop shortcuts, and appears in Windows "Installed apps" for uninstalling.
 - Uninstalling keeps your catalogs and settings.
 - A **Buy me a coffee** link in the app supports the project.
 

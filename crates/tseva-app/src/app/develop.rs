@@ -1183,6 +1183,11 @@ impl TsevaApp {
             if ui.add_enabled_ui(ready, |ui| self.presets_menu(ui)).inner {
                 return;
             }
+            if let Some(d) = &mut self.dev {
+                if !d.params.lut.is_empty() {
+                    ui.add_enabled_ui(ready, |ui| lut_row(ui, &mut d.params));
+                }
+            }
             ui.add_space(6.0);
         }
 
@@ -1498,7 +1503,7 @@ impl TsevaApp {
                     let (mut h, mut s) = (l.get(&hk), l.get(&sk));
                     ui.vertical_centered(|ui| color_wheel(ui, &mut h, &mut s, 150.0));
                     look_slider(ui, "Hue", l, &hk, 0.0..=359.0, false, Track::Gradient(HUE_TRACK));
-                    look_slider(ui, "Saturation", l, &sk, 0.0..=100.0, false, Track::Plain);
+                    look_slider(ui, "Saturation", l, &sk, 0.0..=100.0, false, crate::widgets::Track::Plain);
                     if h != l.get(&hk) || s != l.get(&sk) {
                         (*l.get_mut(&hk).unwrap(), *l.get_mut(&sk).unwrap()) = (h.round(), s.round());
                     }
@@ -1528,10 +1533,10 @@ impl TsevaApp {
                             }
                         });
                     });
-                    look_slider(ui, "Luminance", l, "nr.lum", 0.0..=100.0, false, Track::Plain);
-                    look_slider(ui, "Detail", l, "nr.lum_detail", 0.0..=100.0, false, Track::Plain);
+                    look_slider(ui, "Luminance", l, "nr.lum", 0.0..=100.0, false, crate::widgets::Track::Plain);
+                    look_slider(ui, "Detail", l, "nr.lum_detail", 0.0..=100.0, false, crate::widgets::Track::Plain);
                     look_slider(ui, "Color", l, "nr.color", 0.0..=100.0, false, Track::Plain).on_hover_text("Removes coloured speckles at high ISO");
-                    look_slider(ui, "Color Detail", l, "nr.color_detail", 0.0..=100.0, false, Track::Plain);
+                    look_slider(ui, "Color Detail", l, "nr.color_detail", 0.0..=100.0, false, crate::widgets::Track::Plain);
                     ui.add_space(4.0);
                     ai_denoise_panel(ui, &mut d.ai, l);
                 }
@@ -1545,15 +1550,15 @@ impl TsevaApp {
                     let l = &mut p.look;
                     w::dim_text(ui, "Vignette (after crop)");
                     look_slider(ui, "Amount", l, "vig.amount", -100.0..=100.0, true, Track::Plain);
-                    look_slider(ui, "Midpoint", l, "vig.mid", 0.0..=100.0, false, Track::Plain);
+                    look_slider(ui, "Midpoint", l, "vig.mid", 0.0..=100.0, false, crate::widgets::Track::Plain);
                     look_slider(ui, "Roundness", l, "vig.round", -100.0..=100.0, true, Track::Plain);
-                    look_slider(ui, "Feather", l, "vig.feather", 0.0..=100.0, false, Track::Plain);
+                    look_slider(ui, "Feather", l, "vig.feather", 0.0..=100.0, false, crate::widgets::Track::Plain);
                     look_slider(ui, "Highlights", l, "vig.highlights", 0.0..=100.0, false, Track::Plain).on_hover_text("Keeps bright lights in the corners bright");
                     ui.add_space(4.0);
                     w::dim_text(ui, "Grain");
-                    look_slider(ui, "Amount", l, "grain.amount", 0.0..=100.0, false, Track::Plain);
-                    look_slider(ui, "Size", l, "grain.size", 0.0..=100.0, false, Track::Plain);
-                    look_slider(ui, "Roughness", l, "grain.rough", 0.0..=100.0, false, Track::Plain);
+                    look_slider(ui, "Amount", l, "grain.amount", 0.0..=100.0, false, crate::widgets::Track::Plain);
+                    look_slider(ui, "Size", l, "grain.size", 0.0..=100.0, false, crate::widgets::Track::Plain);
+                    look_slider(ui, "Roughness", l, "grain.rough", 0.0..=100.0, false, crate::widgets::Track::Plain);
                 }
                 if w::section_with(ui, "Calibration", false, |ui| {
                     if ui.small_button("Reset").clicked() {
@@ -1799,6 +1804,28 @@ const HUE_TRACK: &[Color32] = &[
     Color32::from_rgb(230, 60, 230),
     Color32::from_rgb(230, 60, 60),
 ];
+
+/// The LUT in use: its name, a way to take it off, and its strength.
+fn lut_row(ui: &mut egui::Ui, p: &mut Params) {
+    ui.add_space(4.0);
+    let found = tseva_develop::named_lut(&p.lut).is_some();
+    ui.horizontal(|ui| {
+        crate::widgets::dim_text(ui, "LUT");
+        let name = tseva_develop::lut_display_name(&p.lut).to_string();
+        let (text, tip) = if found {
+            (name, "Applied after the other colour settings, before grain and vignette")
+        } else {
+            (format!("{name} (missing)"), "This LUT isn't in your LUTs folder: import it again from Presets, LUTs")
+        };
+        ui.label(text).on_hover_text(tip);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.small_button("Remove").on_hover_text("Take the LUT off this photo").clicked() {
+                p.lut.clear();
+            }
+        });
+    });
+    look_slider(ui, "Amount", &mut p.look, "lut.amount", 0.0..=100.0, false, crate::widgets::Track::Plain);
+}
 
 /// A slider for one of the look settings (see `tseva_develop::LOOK_NAMES`).
 /// The AI Denoise rows under Noise Reduction.

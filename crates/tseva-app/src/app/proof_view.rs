@@ -293,7 +293,7 @@ pub(super) fn panel(ui: &mut egui::Ui, d: &mut DevState) -> bool {
             changed |= ui.checkbox(&mut s.dest_warning, "Destination gamut").on_hover_text("Colours the destination can't show, in red").changed();
             changed |= ui.checkbox(&mut s.monitor_warning, "Monitor gamut").on_hover_text("Colours this screen (sRGB) can't show, in blue").changed();
         });
-        if let Some((_, Err(e))) = &s.proof {
+        if let Some((_, _, Err(e))) = &s.proof {
             widgets::dim_text(ui, format!("Couldn't use this profile: {e}"));
         }
         if ui.button("Create Proof Copy").on_hover_text("A virtual copy to adjust for this output").clicked() {

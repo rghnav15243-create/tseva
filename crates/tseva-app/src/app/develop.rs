@@ -72,7 +72,7 @@ pub(super) struct Split {
     orig_full_loading: Option<Receiver<Result<Linear, String>>>,
     tex: Option<TextureHandle>,
     buf: Vec<u8>,
-    key: Option<(usize, Params)>,
+    pub(super) key: Option<(usize, Params)>,
     ztex: Option<TextureHandle>,
     zbuf: Vec<u8>,
     zkey: Option<(usize, u32, u32, u32, u32, Params)>,
@@ -825,7 +825,8 @@ impl TsevaApp {
                 let (w, h) = (fx1 - fx0, fy1 - fy0);
                 d.zbuf.resize((w * h * 4) as usize, 0);
                 super::proof_view::render_region(&src, &params, fx0, fy0, w, h, &mut d.zbuf);
-                let marked = shown(&clip_marked(&d.zbuf, d.clipping && !d.before));
+                let clipped = clip_marked(&d.zbuf, d.clipping && !d.before);
+                let marked = shown(&clipped);
                 let color = match up {
                     Some((tw, th)) => ColorImage::from_rgba_unmultiplied([tw as usize, th as usize], &smooth_upscale(&marked, w, h, tw, th)),
                     None => ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &marked),

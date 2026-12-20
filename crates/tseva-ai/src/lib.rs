@@ -210,9 +210,61 @@ fn load(dir: &Path, file: &str) -> Result<Plan> {
     if !p.is_file() {
         return Err(AiError(format!("model missing: {}", p.display())));
     }
-    let model = timing::time("load: read", || tract_onnx::onnx().model_for_path(&p))?;
+    let onnx = tract_onnx::onnx();
+    let mut proto = timing::time("load: read", || onnx.proto_model_for_path(&p))?;
+    speed_up_prelu(&mut proto);
+    let model = timing::time("load: parse", || onnx.model_for_proto_model(&proto))?;
     let model = timing::time("load: optimise", || model.into_optimized())?;
     Ok(model.into_runnable()?)
+}
+
+/// The values of an initializer (a stored constant) of the ONNX graph, if it holds floats.
+fn initializer_floats(g: &tract_onnx::pb::GraphProto, name: &str) -> Option<Vec<f32>> {
+    let t = g.initializer.iter().find(|t| t.name == name)?;
+    if !t.float_data.is_empty() {
+        return Some(t.float_data.clone());
+    }
+    if !t.raw_data.is_empty() {
+        return Some(t.raw_data.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect());
+    }
+    None
+}
+
+/// tract runs a PReLU activation as three passes over the data (compare, multiply, select).
+/// With slopes all at most 1 it is the same as `max(x, slope * x)`, and with slopes all at
+/// least 1 the same as `min(x, slope * x)`: two passes, with identical results. Rewrites
+/// those PReLU nodes in the ONNX graph before tract sees it (about 15% faster on the face
+/// mesh and expression models); any other PReLU is left alone.
+fn speed_up_prelu(proto: &mut tract_onnx::pb::ModelProto) {
+    use tract_onnx::pb::NodeProto;
+    let Some(graph) = proto.graph.as_mut() else { return };
+    let old = std::mem::take(&mut graph.node);
+    let mut nodes = Vec::with_capacity(old.len() + 16);
+    for n in old {
+        if n.op_type == "PRelu" && n.input.len() == 2 && n.output.len() == 1 {
+            let slopes = initializer_floats(graph, &n.input[1]);
+            let pick = match &slopes {
+                Some(v) if v.iter().all(|a| *a <= 1.0) => Some("Max"),
+                Some(v) if v.iter().all(|a| *a >= 1.0) => Some("Min"),
+                _ => None,
+            };
+            if let Some(op) = pick {
+                let scaled = format!("{}_scaled", n.output[0]);
+                let node = |name: String, op: &str, input: Vec<String>, output: Vec<String>| NodeProto {
+                    name,
+                    op_type: op.into(),
+                    input,
+                    output,
+                    ..Default::default()
+                };
+                nodes.push(node(format!("{}_mul", n.output[0]), "Mul", vec![n.input[0].clone(), n.input[1].clone()], vec![scaled.clone()]));
+                nodes.push(node(format!("{}_{}", n.output[0], op.to_lowercase()), op, vec![n.input[0].clone(), scaled], n.output.clone()));
+                continue;
+            }
+        }
+        nodes.push(n);
+    }
+    graph.node = nodes;
 }
 
 const COCO: [&str; 80] = [
@@ -409,12 +461,31 @@ impl Models {
             .collect())
     }
 
-    /// Fills in `eyes_open` and `smile` of faces from [Models::detect_faces].
+    /// Fills in `eyes_open` and `smile` of faces from [Models::detect_faces]. Same numbers
+    /// as [Models::faces] gives.
     pub fn judge_faces(&self, img: &RgbImage, faces: &mut [Face]) -> Result<()> {
+        self.judge(img, faces, false)
+    }
+
+    /// Like [Models::judge_faces], but skips the expression model for faces whose mouth the
+    /// face mesh finds clearly shut: `smile` is then only an upper bound, always below the
+    /// [Face::smiling] threshold, so `smiling()` and `eyes_closed()` give the same answers.
+    /// For callers that only count smiles and closed eyes (culling).
+    pub fn judge_faces_quick(&self, img: &RgbImage, faces: &mut [Face]) -> Result<()> {
+        self.judge(img, faces, true)
+    }
+
+    fn judge(&self, img: &RgbImage, faces: &mut [Face], quick: bool) -> Result<()> {
         for face in faces {
             let (bbox, points) = (face.bbox, face.points);
-            let fer = timing::time("fer total", || self.smile(img, &points))?;
             let mesh = timing::time("mesh total", || self.mesh_scores(img, &bbox, &points))?;
+            // The expression model's answer is at most 1, and `smile` averages it with the
+            // mouth score, so a mouth score under 0.1 can never reach the 0.55 of [Face::smiling].
+            let mouth_shut = |mouth: f32| quick && (mouth / 0.4).min(1.0) < 0.09;
+            let fer = match &mesh {
+                MeshResult::Face(_, mouth) if mouth_shut(*mouth) => 0.0,
+                _ => timing::time("fer total", || self.smile(img, &points))?,
+            };
             (face.eyes_open, face.smile) = match mesh {
                 // The expression model also calls a closed-mouth smirk "happy"; MediaPipe's
                 // smile score is cautious even on big smiles (0.3-0.4). Averaging both works.

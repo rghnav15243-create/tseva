@@ -160,7 +160,7 @@ fn add_ai(a: &mut Analysis, path: &Path, img: &image::RgbImage, m: &tseva_ai::Mo
     let all_faces = timing::time("faces", || m.detect_faces(img)).map_err(err)?;
     let gray = timing::time("gray", || DynamicImage::ImageRgb8(img.clone()).to_luma8());
     let mut faces = timing::time("key faces", || key_faces(all_faces, &gray));
-    timing::time("judge faces", || m.judge_faces(img, &mut faces)).map_err(err)?;
+    timing::time("judge faces", || m.judge_faces_quick(img, &mut faces)).map_err(err)?;
     a.ai = true;
     a.faces = faces.len().min(255) as u8;
     a.eyes_closed = faces.iter().filter(|f| f.eyes_closed()).count().min(255) as u8;

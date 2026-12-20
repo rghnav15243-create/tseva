@@ -29,6 +29,7 @@ mod fastmath;
 mod rows;
 mod export;
 mod presets;
+pub mod matchlook;
 pub use presets::{from_lightroom_xmp, lerp_params, params_for_iso, LrPreset};
 pub use export::{export, ColorSpace, ExportOptions, Format, HdrOut, Resize, SharpenFor, TiffCompression, Watermark, WatermarkPos, find_watermark_font};
 mod dng;

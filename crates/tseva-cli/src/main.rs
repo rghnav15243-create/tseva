@@ -56,6 +56,7 @@ fn main() -> ExitCode {
         Some("renderdump") if args.len() == 3 => render_dump(Path::new(&args[1]), Path::new(&args[2])),
         Some("renderdiff") if args.len() == 3 => render_diff(Path::new(&args[1]), Path::new(&args[2])),
         Some("aiops") if args.len() >= 2 => ai_ops(&args[1..]),
+        Some("matchlook") if args.len() >= 4 => match_look_cmd(Path::new(&args[1]), &args[2], &args[3..]),
         Some("info") if args.len() == 2 => info(Path::new(&args[1])),
         Some("cameras") => cameras(args.get(1).is_some_and(|a| a == "--list")),
         Some("video") if args.len() >= 2 => video(Path::new(&args[1]), args.get(2).map(Path::new)),
@@ -1021,6 +1022,29 @@ fn ai_try(raw: &Path, out: &Path, extra: &str) -> Result<()> {
     println!("dust: {} spots in {:?}: {:?}", dust.len(), t.elapsed(), &dust[..dust.len().min(5)]);
     for (stage, secs, calls) in tseva_ai::timing::report() {
         println!("  {stage}: {secs:.2} s over {calls} call(s)");
+    }
+    Ok(())
+}
+
+/// Match Look: `matchlook <reference> <settings> <photo...>` prints each photo's matched
+/// Exposure / Temp / Tint and how close its look got to the reference's.
+fn match_look_cmd(reference: &Path, settings: &str, photos: &[String]) -> Result<()> {
+    use tseva_develop::matchlook::{look_stats, match_to};
+    let edit = tseva_develop::Params::from_text(settings);
+    let r = tseva_develop::load(reference, 384)?;
+    let goal = look_stats(&r, &edit);
+    println!("reference {}: {goal:?}", reference.display());
+    for f in photos {
+        let t = Instant::now();
+        let img = tseva_develop::load(Path::new(f), 384)?;
+        let copied = look_stats(&img, &edit);
+        let exp = |p: &Path| RawFile::open(p).ok().map(|r| r.info()).map(|e| tseva_develop::matchlook::Exposure { shutter: e.shutter, aperture: e.aperture, iso: e.iso });
+        let m = if std::env::var_os("TSEVA_RENDER_MATCH").is_some() { match_to(&img, edit.clone(), goal) } else { tseva_develop::matchlook::adapt(&r, &edit, &img, edit.clone(), exp(Path::new(f)).zip(exp(reference))) };
+        let got = look_stats(&img, &m);
+        println!(
+            "{f}: exposure {:+.2} temp {:+.0} tint {:+.0} | key {:.2} -> {:.2} (goal {:.2}) | temp {:.3} -> {:.3} (goal {:.3}) | {:?}",
+            m.exposure - edit.exposure, m.temp - edit.temp, m.tint - edit.tint, copied.key, got.key, goal.key, copied.temp, got.temp, goal.temp, t.elapsed()
+        );
     }
     Ok(())
 }

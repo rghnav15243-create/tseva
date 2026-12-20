@@ -282,6 +282,10 @@ pub struct TsevaApp {
     sync_dialog: Option<sync::SyncDialog>,
     /// Groups ticked in the last Sync (all by default).
     sync_groups: [bool; sync::GROUPS.len()],
+    /// Sync adapts exposure and white balance to each photo (Match Look).
+    match_look: bool,
+    /// A Match Look sync being worked out in the background.
+    matching: Option<sync::MatchJob>,
     /// Copy Settings: what was copied and which groups (Ctrl+Shift+C / V).
     copied: Option<(tseva_develop::Params, [bool; sync::GROUPS.len()])>,
     /// Reference view (Shift+R) and the photo it shows.
@@ -499,6 +503,8 @@ impl TsevaApp {
             sync_dialog: None,
             // Crop and masks are photo-specific: off unless ticked.
             sync_groups: sync::default_groups(),
+            match_look: false,
+            matching: None,
             copied: None,
             reference: None,
             reference_id: None,
@@ -1774,6 +1780,7 @@ impl eframe::App for TsevaApp {
         self.poll_analysis();
         self.poll_export();
         self.poll_edited_thumbs();
+        self.poll_match_look(ctx);
         self.poll_fingerprints();
         self.poll_find(ctx);
         self.recompute_groups();

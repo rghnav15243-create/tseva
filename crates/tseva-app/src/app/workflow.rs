@@ -736,7 +736,7 @@ impl TsevaApp {
     }
 
     /// Like [`Self::apply_settings`], with the settings to copy chosen per photo.
-    fn apply_settings_with(&mut self, from: &dyn Fn(i64) -> Params, groups: &[bool; GROUPS.len()], targets: &[i64]) -> usize {
+    pub(super) fn apply_settings_with(&mut self, from: &dyn Fn(i64) -> Params, groups: &[bool; GROUPS.len()], targets: &[i64]) -> usize {
         let mut changed = Vec::new();
         // Videos have no edit settings.
         let targets: Vec<i64> = targets.iter().copied().filter(|id| !self.is_video_id(*id)).collect();

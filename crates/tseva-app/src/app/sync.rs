@@ -135,6 +135,11 @@ impl TsevaApp {
         let Some(src) = self.selected else { return };
         let from = self.params_of(src);
         let targets: Vec<i64> = self.selection().into_iter().filter(|id| *id != src).collect();
+        if self.match_look {
+            self.sync_groups = groups;
+            self.start_match_look(src, from, targets, groups);
+            return;
+        }
         let n = self.apply_settings(&from, &groups, &targets);
         self.sync_groups = groups;
         self.status = format!("Synced settings to {n} photo{}", if n == 1 { "" } else { "s" });
@@ -158,6 +163,7 @@ impl TsevaApp {
     pub(super) fn sync_dialog_ui(&mut self, ctx: &egui::Context) {
         let n = self.selection().len().saturating_sub(1);
         let src = self.selected.and_then(|id| self.records.iter().find(|r| r.id == id)).map(|r| r.file_name.clone()).unwrap_or_default();
+        let match_look = &mut self.match_look;
         let Some(dlg) = &mut self.sync_dialog else { return };
         use super::workflow::Purpose;
         let purpose = dlg.purpose;
@@ -196,6 +202,14 @@ impl TsevaApp {
                     dlg.groups = [false; GROUPS.len()];
                 }
             });
+            if purpose == Purpose::Sync {
+                ui.add_space(10.0);
+                ui.checkbox(match_look, "Match look")
+                    .on_hover_text("Copies the edit, then adapts Exposure and White Balance to each photo so the whole set looks the same, even where the light or exposure changed");
+                if *match_look {
+                    widgets::dim_text(ui, "Exposure and White Balance are tuned per photo");
+                }
+            }
             ui.add_space(12.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let any = dlg.groups.iter().any(|g| *g);
@@ -229,4 +243,91 @@ impl TsevaApp {
             self.sync_dialog = None;
         }
     }
+
+    /// Works out each photo's matched settings in the background (small renders), then
+    /// applies them as one sync (Ctrl+Z undoes it).
+    fn start_match_look(&mut self, src: i64, from: Params, targets: Vec<i64>, groups: [bool; GROUPS.len()]) {
+        use tseva_develop::matchlook::Exposure;
+        let rec = |id: i64| self.records.iter().find(|r| r.id == id && !r.is_video());
+        let path_of = |id: i64| rec(id).map(|r| r.path.clone());
+        let exp_of = |id: i64| rec(id).map(|r| Exposure { shutter: r.shutter, aperture: r.aperture, iso: r.iso });
+        let Some(src_path) = path_of(src) else { return };
+        let src_exp = exp_of(src);
+        let jobs: Vec<(i64, std::path::PathBuf, Params, Option<Exposure>)> = targets
+            .iter()
+            .filter_map(|id| {
+                let mut p = self.params_of(*id);
+                for (g, on) in groups.iter().enumerate() {
+                    if *on {
+                        copy_group(g, &from, &mut p);
+                    }
+                }
+                Some((*id, path_of(*id)?, p, exp_of(*id)))
+            })
+            .collect();
+        if jobs.is_empty() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (total, d2, c) = (jobs.len(), done.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            use rayon::prelude::*;
+            use std::sync::atomic::Ordering;
+            let edge = 384;
+            let Ok(reference) = tseva_develop::load(&src_path, edge) else {
+                let _ = tx.send(Vec::new());
+                return;
+            };
+            let out: Vec<(i64, Params)> = jobs
+                .into_par_iter()
+                .map(|(id, path, p, exp)| {
+                    let m = match tseva_develop::load(&path, edge) {
+                        Ok(img) => tseva_develop::matchlook::adapt(&reference, &from, &img, p, exp.zip(src_exp)),
+                        Err(_) => p,
+                    };
+                    d2.fetch_add(1, Ordering::Relaxed);
+                    c.request_repaint();
+                    (id, m)
+                })
+                .collect();
+            let _ = tx.send(out);
+            c.request_repaint();
+        });
+        self.matching = Some(MatchJob { rx, done, total, groups });
+        self.status = format!("Matching the look on {total} photo{}…", if total == 1 { "" } else { "s" });
+    }
+
+    pub(super) fn poll_match_look(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.matching else { return };
+        match job.rx.try_recv() {
+            Ok(res) => {
+                let mut groups = job.groups;
+                for name in ["Exposure", "White Balance"] {
+                    if let Some(g) = GROUPS.iter().position(|n| *n == name) {
+                        groups[g] = true;
+                    }
+                }
+                self.matching = None;
+                let map: std::collections::HashMap<i64, Params> = res.into_iter().collect();
+                let ids: Vec<i64> = map.keys().copied().collect();
+                let n = self.apply_settings_with(&|id| map.get(&id).cloned().unwrap_or_default(), &groups, &ids);
+                self.status = format!("Matched the look on {n} photo{}", if n == 1 { "" } else { "s" });
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                let d = job.done.load(std::sync::atomic::Ordering::Relaxed);
+                self.status = format!("Matching the look… {d} of {}", job.total);
+                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            }
+            Err(_) => self.matching = None,
+        }
+    }
+}
+
+/// A Match Look sync in progress.
+pub(super) struct MatchJob {
+    rx: std::sync::mpsc::Receiver<Vec<(i64, Params)>>,
+    done: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    total: usize,
+    groups: [bool; GROUPS.len()],
 }

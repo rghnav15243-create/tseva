@@ -203,7 +203,7 @@ fn label_name(l: ColorLabel) -> Option<&'static str> {
     }
 }
 
-fn label_from_name(s: &str) -> ColorLabel {
+pub(crate) fn label_from_name(s: &str) -> ColorLabel {
     match s.trim().to_ascii_lowercase().as_str() {
         "red" => ColorLabel::Red,
         "yellow" => ColorLabel::Yellow,

@@ -150,9 +150,40 @@ pub fn from_lightroom_xmp(text: &str) -> Option<LrPreset> {
     if values.is_empty() {
         return None;
     }
+    let r = from_lightroom_settings(&values);
+    let name = xmp_name(text).unwrap_or_default();
+    Some(LrPreset { name, params: r.params, keys: r.keys, skipped: r.unsupported.len() })
+}
+
+/// What a set of Lightroom develop settings became in TSEVA.
+#[derive(Debug, Clone, Default)]
+pub struct LrSettings {
+    pub params: Params,
+    /// TSEVA setting names that were set (as in [`Params::to_text`]).
+    pub keys: Vec<String>,
+    /// Lightroom setting names that were in use and carried over.
+    pub applied: Vec<String>,
+    /// Lightroom setting names that were in use but have no TSEVA equivalent.
+    pub unsupported: Vec<String>,
+}
+
+/// Is this Lightroom value "in use" (not zero, empty, false or an empty table)?
+fn in_use(v: &str) -> bool {
+    let t = v.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("false") || t == "{}" {
+        return false;
+    }
+    t.trim_start_matches('+').parse::<f64>().map_or(true, |x| x != 0.0)
+}
+
+/// Maps Lightroom develop settings (`crs:` names and values as text, from a preset's XMP
+/// or a catalog's develop settings) to TSEVA's. Tone curves are `"x, y;x, y"`. Settings in
+/// neither list (and not bookkeeping) are reported in `unsupported` when they are in use.
+pub fn from_lightroom_settings(values: &[(String, String)]) -> LrSettings {
     let mut p = Params::default();
     let mut keys: Vec<String> = Vec::new();
-    let mut skipped = 0;
+    let mut applied: Vec<String> = Vec::new();
+    let mut unsupported: Vec<String> = Vec::new();
     let num = |v: &str| v.trim().trim_start_matches('+').parse::<f32>().ok();
     let set = |p: &mut Params, key: &str, v: f32, keys: &mut Vec<String>| {
         if let Some(d) = p.scalar_mut(key) {
@@ -167,12 +198,22 @@ pub fn from_lightroom_xmp(text: &str) -> Option<LrPreset> {
         }
     };
     let get = |name: &str| values.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
-    for (k, v) in &values {
+    for (k, v) in values {
         let k = k.as_str();
+        let skip = |unsupported: &mut Vec<String>| {
+            if in_use(v) {
+                unsupported.push(k.to_string());
+            }
+        };
         if let Some((_, lumen, scale)) = LR_MAP.iter().find(|(lr, _, _)| *lr == k) {
             match num(v) {
-                Some(x) => set(&mut p, lumen, x * scale, &mut keys),
-                None => skipped += 1,
+                Some(x) => {
+                    set(&mut p, lumen, x * scale, &mut keys);
+                    if x != 0.0 {
+                        applied.push(k.to_string());
+                    }
+                }
+                None => skip(&mut unsupported),
             }
             continue;
         }
@@ -183,8 +224,13 @@ pub fn from_lightroom_xmp(text: &str) -> Option<LrPreset> {
         if let Some((kind, b)) = band {
             let lumen = format!("{}.{}", ["hue", "sat", "lum", "bw"][kind], LR_BANDS[b].to_ascii_lowercase());
             match num(v) {
-                Some(x) => set(&mut p, &lumen, x, &mut keys),
-                None => skipped += 1,
+                Some(x) => {
+                    set(&mut p, &lumen, x, &mut keys);
+                    if x != 0.0 {
+                        applied.push(k.to_string());
+                    }
+                }
+                None => skip(&mut unsupported),
             }
             continue;
         }
@@ -195,7 +241,7 @@ pub fn from_lightroom_xmp(text: &str) -> Option<LrPreset> {
                 "Green" => "curve.g",
                 "Blue" => "curve.b",
                 _ => {
-                    skipped += 1;
+                    skip(&mut unsupported);
                     continue;
                 }
             };
@@ -209,23 +255,48 @@ pub fn from_lightroom_xmp(text: &str) -> Option<LrPreset> {
             if pts.len() >= 2 {
                 let mut c = Curve::default();
                 c.set_points(&pts);
+                // A straight line is no edit.
+                let is_line = pts.iter().all(|p| (p[0] - p[1]).abs() < 1e-4);
                 for (name, slot) in p.curves_mut() {
                     if name == key {
                         *slot = c;
                     }
                 }
                 keys.push(key.to_string());
+                if !is_line {
+                    applied.push(k.to_string());
+                }
             }
             continue;
         }
-        if !LR_META.contains(&k) && !k.starts_with("ToneCurve") {
-            skipped += 1;
+        if matches!(k, "CropLeft" | "CropTop" | "CropRight" | "CropBottom" | "CropAngle") {
+            continue; // handled below
         }
+        if !LR_META.contains(&k) && !k.starts_with("ToneCurve") {
+            skip(&mut unsupported);
+        }
+    }
+    // Crop: Lightroom stores where the edges are (0..1); TSEVA stores insets.
+    // The angle's sign is a guess (not checked against Lightroom).
+    let edge = |n: &str, d: f32| get(n).and_then(num).map(|x| x.clamp(0.0, 1.0)).unwrap_or(d);
+    let (cl, ct, cr, cb) = (edge("CropLeft", 0.0), edge("CropTop", 0.0), edge("CropRight", 1.0), edge("CropBottom", 1.0));
+    if cl < cr && ct < cb && (cl > 0.0 || ct > 0.0 || cr < 1.0 || cb < 1.0) {
+        (p.crop_l, p.crop_t, p.crop_r, p.crop_b) = (cl, ct, 1.0 - cr, 1.0 - cb);
+        keys.extend(["crop.l", "crop.t", "crop.r", "crop.b"].map(String::from));
+        applied.push("Crop".to_string());
+    }
+    if let Some(a) = get("CropAngle").and_then(num).filter(|a| *a != 0.0) {
+        p.angle = a.clamp(-45.0, 45.0);
+        keys.push("angle".into());
+        applied.push("CropAngle".to_string());
     }
     // Black & white.
     if let Some(g) = get("ConvertToGrayscale") {
         p.bw = if g.eq_ignore_ascii_case("true") { 1.0 } else { 0.0 };
         keys.push("bw".into());
+        if p.bw > 0.0 {
+            applied.push("ConvertToGrayscale".to_string());
+        }
     }
     // White balance: As Shot = no shift; a Kelvin value becomes a shift from daylight (the
     // Kelvin itself depends on each photo, which a preset doesn't know).
@@ -236,14 +307,15 @@ pub fn from_lightroom_xmp(text: &str) -> Option<LrPreset> {
     } else if let Some(k) = get("Temperature").and_then(num).filter(|k| *k >= 1500.0) {
         p.temp = ((crate::planck_rb(5500.0) - crate::planck_rb(k)) * 100.0).clamp(-200.0, 200.0);
         keys.push("temp".into());
+        applied.push("Temperature".to_string());
         if let Some(t) = get("Tint").and_then(num) {
             p.tint = (t * 2.0 / 3.0).clamp(-100.0, 100.0);
             keys.push("tint".into());
+            applied.push("Tint".to_string());
         }
     }
     keys.dedup();
-    let name = xmp_name(text).unwrap_or_default();
-    Some(LrPreset { name, params: p, keys, skipped })
+    LrSettings { params: p, keys, applied, unsupported }
 }
 
 /// Every `crs:` setting in the file: attributes (`crs:Exposure2012="+0.50"`), simple

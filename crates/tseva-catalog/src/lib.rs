@@ -15,6 +15,7 @@ mod library;
 mod people;
 pub use people::{FaceRow, NewFace, Person};
 pub mod xmp;
+pub mod lrcat;
 pub use library::{format_capture_time, parse_capture_time, Collection, CollectionKind, FolderInfo, Meta, MetaField, Stack};
 
 #[derive(Debug)]
@@ -427,6 +428,11 @@ impl Catalog {
             format!("({col} = ?1 AND ?2 = ?2)")
         };
         (cond, [key, prefix])
+    }
+
+    /// Tells the app that edits were stored through another connection.
+    pub fn touch_edits(&self) {
+        self.edit_gen.set(self.edit_gen.get() + 1);
     }
 
     /// Changes whenever any photo's edit is stored.

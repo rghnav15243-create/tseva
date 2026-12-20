@@ -19,6 +19,7 @@ mod depth;
 mod inpaint;
 mod landscape;
 mod segment;
+pub mod timing;
 pub mod recognize;
 pub mod clip;
 pub use recognize::{FaceRecognizer, FoundFace};
@@ -209,7 +210,61 @@ fn load(dir: &Path, file: &str) -> Result<Plan> {
     if !p.is_file() {
         return Err(AiError(format!("model missing: {}", p.display())));
     }
-    Ok(tract_onnx::onnx().model_for_path(&p)?.into_optimized()?.into_runnable()?)
+    let onnx = tract_onnx::onnx();
+    let mut proto = timing::time("load: read", || onnx.proto_model_for_path(&p))?;
+    speed_up_prelu(&mut proto);
+    let model = timing::time("load: parse", || onnx.model_for_proto_model(&proto))?;
+    let model = timing::time("load: optimise", || model.into_optimized())?;
+    Ok(model.into_runnable()?)
+}
+
+/// The values of an initializer (a stored constant) of the ONNX graph, if it holds floats.
+fn initializer_floats(g: &tract_onnx::pb::GraphProto, name: &str) -> Option<Vec<f32>> {
+    let t = g.initializer.iter().find(|t| t.name == name)?;
+    if !t.float_data.is_empty() {
+        return Some(t.float_data.clone());
+    }
+    if !t.raw_data.is_empty() {
+        return Some(t.raw_data.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect());
+    }
+    None
+}
+
+/// tract runs a PReLU activation as three passes over the data (compare, multiply, select).
+/// With slopes all at most 1 it is the same as `max(x, slope * x)`, and with slopes all at
+/// least 1 the same as `min(x, slope * x)`: two passes, with identical results. Rewrites
+/// those PReLU nodes in the ONNX graph before tract sees it (about 15% faster on the face
+/// mesh and expression models); any other PReLU is left alone.
+fn speed_up_prelu(proto: &mut tract_onnx::pb::ModelProto) {
+    use tract_onnx::pb::NodeProto;
+    let Some(graph) = proto.graph.as_mut() else { return };
+    let old = std::mem::take(&mut graph.node);
+    let mut nodes = Vec::with_capacity(old.len() + 16);
+    for n in old {
+        if n.op_type == "PRelu" && n.input.len() == 2 && n.output.len() == 1 {
+            let slopes = initializer_floats(graph, &n.input[1]);
+            let pick = match &slopes {
+                Some(v) if v.iter().all(|a| *a <= 1.0) => Some("Max"),
+                Some(v) if v.iter().all(|a| *a >= 1.0) => Some("Min"),
+                _ => None,
+            };
+            if let Some(op) = pick {
+                let scaled = format!("{}_scaled", n.output[0]);
+                let node = |name: String, op: &str, input: Vec<String>, output: Vec<String>| NodeProto {
+                    name,
+                    op_type: op.into(),
+                    input,
+                    output,
+                    ..Default::default()
+                };
+                nodes.push(node(format!("{}_mul", n.output[0]), "Mul", vec![n.input[0].clone(), n.input[1].clone()], vec![scaled.clone()]));
+                nodes.push(node(format!("{}_{}", n.output[0], op.to_lowercase()), op, vec![n.input[0].clone(), scaled], n.output.clone()));
+                continue;
+            }
+        }
+        nodes.push(n);
+    }
+    graph.node = nodes;
 }
 
 const COCO: [&str; 80] = [
@@ -244,12 +299,15 @@ fn fit_square(img: &RgbImage, size: u32) -> (RgbImage, f32) {
 /// NCHW f32 tensor, BGR channel order, `(v - mean[c]) / std[c]` (mean/std given in BGR order).
 fn bgr_tensor(img: &RgbImage, mean: [f32; 3], std: [f32; 3]) -> Tensor {
     let (w, h) = (img.width() as usize, img.height() as usize);
+    // Every channel value maps to one of 256 results: work them out once (same arithmetic).
+    let lut: [[f32; 256]; 3] = std::array::from_fn(|c| std::array::from_fn(|v| (v as f32 - mean[c]) / std[c]));
     let mut data = vec![0f32; 3 * w * h];
+    let (b_plane, rest) = data.split_at_mut(w * h);
+    let (g_plane, r_plane) = rest.split_at_mut(w * h);
     for (i, p) in img.pixels().enumerate() {
-        let bgr = [p[2], p[1], p[0]];
-        for c in 0..3 {
-            data[c * w * h + i] = (bgr[c] as f32 - mean[c]) / std[c];
-        }
+        b_plane[i] = lut[0][p[2] as usize];
+        g_plane[i] = lut[1][p[1] as usize];
+        r_plane[i] = lut[2][p[0] as usize];
     }
     tract_ndarray::Array4::from_shape_vec((1, 3, h, w), data).expect("shape").into()
 }
@@ -323,8 +381,9 @@ fn similarity(src: &[[f32; 2]], dst: &[[f32; 2]]) -> (f32, f32, f32, f32) {
 /// YuNet face boxes and 5 points (after NMS), scores at least `min_score`.
 pub(crate) fn yunet_detect(yunet: &Plan, img: &RgbImage, min_score: f32) -> Result<Vec<(BBox, f32, [[f32; 2]; 5])>> {
     const SIZE: u32 = 640;
-    let (input, s) = fit_square(img, SIZE);
-    let out = yunet.run(tvec!(bgr_tensor(&input, [0.0; 3], [1.0; 3]).into()))?;
+    let (input, s) = timing::time("yunet prep", || fit_square(img, SIZE));
+    let tensor = timing::time("yunet prep", || bgr_tensor(&input, [0.0; 3], [1.0; 3]));
+    let out = timing::time("yunet run", || yunet.run(tvec!(tensor.into())))?;
     // Outputs: cls ×3, obj ×3, bbox ×3, kps ×3 for strides 8, 16, 32.
     let mut found = Vec::new();
     for (i, stride) in [8usize, 16, 32].into_iter().enumerate() {
@@ -357,35 +416,84 @@ pub(crate) fn yunet_detect(yunet: &Plan, img: &RgbImage, min_score: f32) -> Resu
 
 impl Models {
     pub fn load(dir: &Path) -> Result<Self> {
-        Ok(Self {
-            yunet: load(dir, YUNET_FILE)?,
-            eye: load(dir, EYE_FILE)?,
-            fer: load(dir, FER_FILE)?,
-            nanodet: load(dir, NANODET_FILE)?,
-            mesh: match (load(dir, MESH_FILE), load(dir, BLEND_FILE)) {
-                (Ok(m), Ok(b)) => Some((m, b)),
-                _ => None,
-            },
+        // Reading and optimising a model takes tens to hundreds of milliseconds, and the
+        // models are independent: load them side by side.
+        std::thread::scope(|s| {
+            let yunet = s.spawn(|| load(dir, YUNET_FILE));
+            let eye = s.spawn(|| load(dir, EYE_FILE));
+            let fer = s.spawn(|| load(dir, FER_FILE));
+            let mesh = s.spawn(|| load(dir, MESH_FILE));
+            let blend = s.spawn(|| load(dir, BLEND_FILE));
+            let nanodet = load(dir, NANODET_FILE);
+            let done = |h: std::thread::ScopedJoinHandle<'_, Result<Plan>>| {
+                h.join().unwrap_or_else(|_| Err(AiError("model loading panicked".into())))
+            };
+            Ok(Self {
+                yunet: done(yunet)?,
+                eye: done(eye)?,
+                fer: done(fer)?,
+                nanodet: nanodet?,
+                mesh: match (done(mesh), done(blend)) {
+                    (Ok(m), Ok(b)) => Some((m, b)),
+                    _ => None,
+                },
+            })
         })
     }
 
     /// Finds faces and judges eyes and smile for each. Works best with faces at least
     /// ~1/60 of the image's long edge.
     pub fn faces(&self, img: &RgbImage) -> Result<Vec<Face>> {
+        let mut faces = self.detect_faces(img)?;
+        self.judge_faces(img, &mut faces)?;
+        Ok(faces)
+    }
+
+    /// Only the cheap first step of [Models::faces]: finds the faces (box, score, 5 points).
+    /// Eyes and smile are not judged yet (eyes read as open, no smile); call
+    /// [Models::judge_faces] on the faces you keep. Lets callers drop faces they don't
+    /// care about before paying for the expression and eye models.
+    pub fn detect_faces(&self, img: &RgbImage) -> Result<Vec<Face>> {
         let found = yunet_detect(&self.yunet, img, 0.6)?;
-        let mut faces = Vec::new();
-        for (bbox, score, points) in found {
-            let fer = self.smile(img, &points)?;
-            let mesh = self.mesh_scores(img, &bbox, &points)?;
-            let (eyes_open, smile) = match mesh {
+        Ok(found
+            .into_iter()
+            .map(|(bbox, score, points)| Face { bbox, score, points, eyes_open: [1.0; 2], smile: 0.0 })
+            .collect())
+    }
+
+    /// Fills in `eyes_open` and `smile` of faces from [Models::detect_faces]. Same numbers
+    /// as [Models::faces] gives.
+    pub fn judge_faces(&self, img: &RgbImage, faces: &mut [Face]) -> Result<()> {
+        self.judge(img, faces, false)
+    }
+
+    /// Like [Models::judge_faces], but skips the expression model for faces whose mouth the
+    /// face mesh finds clearly shut: `smile` is then only an upper bound, always below the
+    /// [Face::smiling] threshold, so `smiling()` and `eyes_closed()` give the same answers.
+    /// For callers that only count smiles and closed eyes (culling).
+    pub fn judge_faces_quick(&self, img: &RgbImage, faces: &mut [Face]) -> Result<()> {
+        self.judge(img, faces, true)
+    }
+
+    fn judge(&self, img: &RgbImage, faces: &mut [Face], quick: bool) -> Result<()> {
+        for face in faces {
+            let (bbox, points) = (face.bbox, face.points);
+            let mesh = timing::time("mesh total", || self.mesh_scores(img, &bbox, &points))?;
+            // The expression model's answer is at most 1, and `smile` averages it with the
+            // mouth score, so a mouth score under 0.1 can never reach the 0.55 of [Face::smiling].
+            let mouth_shut = |mouth: f32| quick && (mouth / 0.4).min(1.0) < 0.09;
+            let fer = match &mesh {
+                MeshResult::Face(_, mouth) if mouth_shut(*mouth) => 0.0,
+                _ => timing::time("fer total", || self.smile(img, &points))?,
+            };
+            (face.eyes_open, face.smile) = match mesh {
                 // The expression model also calls a closed-mouth smirk "happy"; MediaPipe's
                 // smile score is cautious even on big smiles (0.3-0.4). Averaging both works.
                 MeshResult::Face(open, mouth) => (open, (fer + (mouth / 0.4).min(1.0)) / 2.0),
-                _ => ([self.eye_open(img, &points, 0)?, self.eye_open(img, &points, 1)?], fer),
+                _ => (timing::time("eye total", || -> Result<_> { Ok([self.eye_open(img, &points, 0)?, self.eye_open(img, &points, 1)?]) })?, fer),
             };
-            faces.push(Face { bbox, score, points, eyes_open, smile });
         }
-        Ok(faces)
+        Ok(())
     }
 
     /// Probability that eye `which` (0/1) is open.
@@ -433,7 +541,7 @@ impl Models {
             data.push(marks[i][1]);
         }
         let t: Tensor = tract_ndarray::Array3::from_shape_vec((1, 146, 2), data).expect("shape").into();
-        let out = blend.run(tvec!(t.into()))?;
+        let out = timing::time("blend run", || blend.run(tvec!(t.into())))?;
         let b = f32s(&out[0])?;
         // MediaPipe's left/right are the person's; the person's right eye is on the image left.
         let open = [1.0 - b[BLINK_R], 1.0 - b[BLINK_L]];
@@ -462,7 +570,7 @@ impl Models {
             }
         }
         let t: Tensor = tract_ndarray::Array4::from_shape_vec((1, 3, N, N), data).expect("shape").into();
-        let out = mesh.run(tvec!(t.into()))?;
+        let out = timing::time("mesh run", || mesh.run(tvec!(t.into())))?;
         let mut pts = None;
         for o in out.iter() {
             let v = f32s(o)?;
@@ -561,7 +669,7 @@ impl Models {
             }
         }
         let t: Tensor = tract_ndarray::Array4::from_shape_vec((1, 3, N, N), data).expect("shape").into();
-        let out = self.eye.run(tvec!(t.into()))?;
+        let out = timing::time("eye run", || self.eye.run(tvec!(t.into())))?;
         let v = f32s(&out[0])?;
         // Softmax over two classes. Intel's reference demo treats index 1 as open
         // (its README lists them the other way round, but the demo is what was validated).
@@ -585,7 +693,7 @@ impl Models {
             }
         }
         let t: Tensor = tract_ndarray::Array4::from_shape_vec((1, 3, N, N), data).expect("shape").into();
-        let out = self.fer.run(tvec!(t.into()))?;
+        let out = timing::time("fer run", || self.fer.run(tvec!(t.into())))?;
         let p = softmax(&f32s(&out[0])?);
         Ok(p[3])
     }
@@ -624,10 +732,9 @@ pub(crate) fn detect_all(nanodet: &Plan, img: &RgbImage) -> Result<Vec<Subject>>
 fn detect_in(nanodet: &Plan, img: &RgbImage, ox: u32, oy: u32) -> Result<Vec<Subject>> {
     {
         const SIZE: u32 = 416;
-        let (input, s) = fit_square(img, SIZE);
-        let out = nanodet.run(tvec!(
-            bgr_tensor(&input, [103.53, 116.28, 123.675], [57.375, 57.12, 58.395]).into()
-        ))?;
+        let (input, s) = timing::time("nanodet prep", || fit_square(img, SIZE));
+        let tensor = timing::time("nanodet prep", || bgr_tensor(&input, [103.53, 116.28, 123.675], [57.375, 57.12, 58.395]));
+        let out = timing::time("nanodet run", || nanodet.run(tvec!(tensor.into())))?;
         // Pair score maps (…×80) with box maps (…×32) by their number of cells.
         let mut cls_maps = Vec::new();
         let mut box_maps = Vec::new();

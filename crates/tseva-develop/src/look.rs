@@ -7,7 +7,7 @@
 //! noise reduction) uses blurred copies made once per photo and kept.
 
 use rayon::prelude::*;
-use crate::{blur, hsv_to_rgb, rgb_to_hsv, Linear, HSL_CENTRES};
+use crate::{blur, hsv_to_rgb, rgb_to_hsv, rows::RowBuf, Linear, HSL_CENTRES};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Every setting: (name in the text format, default). Defaults are Lightroom's.
@@ -166,7 +166,7 @@ impl PointColor {
     }
 
     /// How much a colour (hue in degrees, saturation and brightness 0..1) is affected, 0..1.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn weight(&self, h: f32, s: f32, v: f32) -> f32 {
         let mut dh = (h - self.h).abs();
         if dh > 180.0 {
@@ -181,19 +181,26 @@ impl PointColor {
         t * t * (3.0 - 2.0 * t) * (s / 0.06).min(1.0)
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn apply(&self, c: [f32; 3]) -> [f32; 3] {
         let (h, s, v) = rgb_to_hsv(c);
         let w = self.weight(h, s, v);
         if w <= 0.0 {
             return c;
         }
+        self.shift(h, s, v, w)
+    }
+
+    /// The moved colour, for one that `weight` gave `w` > 0.
+    #[inline(always)]
+    pub(crate) fn shift(&self, h: f32, s: f32, v: f32, w: f32) -> [f32; 3] {
         let s2 = (s * (1.0 + self.ds * w)).clamp(0.0, 1.0);
         let v2 = (v * (1.0 + self.dl * 0.5 * w)).max(0.0);
         hsv_to_rgb(h + self.dh * w, s2, v2)
     }
 }
 
+#[inline(always)]
 fn smooth(a: f32, b: f32, x: f32) -> f32 {
     let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
@@ -269,6 +276,7 @@ pub fn green_hue(v: f32) -> f32 {
     60.0 + v * 1.2
 }
 
+#[inline(always)]
 fn luma(p: &[f32]) -> f32 {
     0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]
 }
@@ -402,8 +410,53 @@ pub(crate) struct Chroma {
 
 impl Chroma {
     /// Smoothly sampled at a full-size pixel.
+    #[inline(always)]
     fn at(&self, idx: usize) -> (f32, f32) {
-        let (x, y) = ((idx % self.full_w) as f32 * 0.5 - 0.25, (idx / self.full_w) as f32 * 0.5 - 0.25);
+        self.at_xy(idx % self.full_w, idx / self.full_w)
+    }
+
+    /// [`Chroma::at`] for a row of pixels given by column and row: (u, v) shifts.
+    /// `straight`: the row is a run of neighbouring pixels of one source row, so the vertical
+    /// blend is done once per map column (into `scratch`) instead of once per pixel.
+    #[inline(always)]
+    pub(crate) fn row(&self, straight: bool, xi: &[u32], yi: &[u32], du: &mut [f32], dv: &mut [f32], scratch: [&mut [f32]; 2]) {
+        let n = du.len();
+        if !straight || n == 0 {
+            for i in 0..n {
+                (du[i], dv[i]) = self.at_xy(xi[i] as usize, yi[i] as usize);
+            }
+            return;
+        }
+        let [vu, vv] = scratch;
+        let y = yi[0] as f32 * 0.5 - 0.25;
+        let y0f = y.floor().max(0.0);
+        let ty = (y - y0f).clamp(0.0, 1.0);
+        let y0 = (y0f as usize).min(self.h - 1);
+        let y1 = (y0 + 1).min(self.h - 1);
+        // The map columns this row reads: from one before the first pixel's half to one past the last's.
+        let k0 = (xi[0] as usize / 2).saturating_sub(1);
+        let k1 = (xi[n - 1] as usize / 2 + 2).min(self.w);
+        for k in k0..k1 {
+            let (a, b) = (y0 * self.w + k, y1 * self.w + k);
+            vu[k - k0] = self.u[a] + (self.u[b] - self.u[a]) * ty;
+            vv[k - k0] = self.v[a] + (self.v[b] - self.v[a]) * ty;
+        }
+        for i in 0..n {
+            let x = xi[i] as f32 * 0.5 - 0.25;
+            let x0f = x.floor().max(0.0);
+            let tx = (x - x0f).clamp(0.0, 1.0);
+            let x0 = (x0f as usize).min(self.w - 1);
+            let x1 = (x0 + 1).min(self.w - 1);
+            let (a, b) = (x0 - k0, x1 - k0);
+            du[i] = vu[a] + (vu[b] - vu[a]) * tx;
+            dv[i] = vv[a] + (vv[b] - vv[a]) * tx;
+        }
+    }
+
+    /// [`Chroma::at`] for a pixel given by column and row.
+    #[inline(always)]
+    pub(crate) fn at_xy(&self, px: usize, py: usize) -> (f32, f32) {
+        let (x, y) = (px as f32 * 0.5 - 0.25, py as f32 * 0.5 - 0.25);
         let (x0, y0) = (x.floor().max(0.0), y.floor().max(0.0));
         let (tx, ty) = ((x - x0).clamp(0.0, 1.0), (y - y0).clamp(0.0, 1.0));
         let (x0, y0) = ((x0 as usize).min(self.w - 1), (y0 as usize).min(self.h - 1));
@@ -556,11 +609,11 @@ impl LookPrep {
         }
         if let Some((base, amt, detail, mask)) = &self.sharp {
             let b = base[idx.min(base.len() - 1)].max(1e-5);
-            let d = (y / b).log2();
+            let d = crate::fastmath::log2(y / b);
             // Soft limit keeps halos down (Detail), and Masking leaves flat areas alone.
             let lim = d / (1.0 + d.abs() / detail);
             let m = if *mask > 0.0 { smooth(mask * 0.4, *mask, d.abs()) } else { 1.0 };
-            gain *= (amt * lim * m).exp2();
+            gain *= crate::fastmath::exp2(amt * lim * m);
         }
         if gain != 1.0 {
             for v in &mut c {
@@ -617,7 +670,7 @@ impl LookPrep {
     }
 
     /// The B&W grey of a colour, with the B&W mix.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn grey(&self, c: [f32; 3]) -> f32 {
         let y = luma(&c);
         match &self.bw_mix {
@@ -630,7 +683,7 @@ impl LookPrep {
     }
 
     /// Post-crop vignetting and grain, by output position (0..1).
-    #[inline]
+    #[inline(always)]
     pub(crate) fn finish(&self, mut c: [f32; 3], ox: f32, oy: f32) -> [f32; 3] {
         if let Some([amt, mid, round, feather, hl]) = self.vignette {
             // Distance from the centre: an ellipse with the frame's shape, or a circle as
@@ -645,7 +698,7 @@ impl LookPrep {
                 }
             }
             let p = 2.0 + (-round).max(0.0) * 4.0;
-            let d = (u.abs().powf(p) + v.abs().powf(p)).powf(1.0 / p);
+            let d = if p == 2.0 { (u * u + v * v).sqrt() } else { fpow(fpow(u.abs(), p) + fpow(v.abs(), p), 1.0 / p) };
             let start = 0.15 + mid * 0.9;
             let w = smooth(start, start + 0.05 + feather * 0.9, d);
             if amt < 0.0 {
@@ -677,11 +730,158 @@ impl LookPrep {
         c
     }
 
+    /// [`LookPrep::detail`] for a whole row (without Defringe, which the row path leaves to
+    /// the per-pixel one): noise reduction, sharpening, colour noise.
+    #[inline(always)]
+    pub(crate) fn detail_row(&self, rb: &mut RowBuf) {
+        if self.sharp.is_none() && self.nr.is_none() && self.chroma.is_none() {
+            return;
+        }
+        let n = rb.n;
+        let [cr, cg, cb] = &mut rb.c;
+        let [y, gain, tmp, du, dv, vu, vv, ..] = &mut rb.t;
+        let (cr, cg, cb) = (&mut cr[..n], &mut cg[..n], &mut cb[..n]);
+        let (y, gain, tmp) = (&mut y[..n], &mut gain[..n], &mut tmp[..n]);
+        for i in 0..n {
+            y[i] = (0.2126 * cr[i] + 0.7152 * cg[i] + 0.0722 * cb[i]).max(1e-5);
+            gain[i] = 1.0;
+        }
+        if let Some(den) = &self.nr {
+            rb.src.gather(den, tmp);
+            for i in 0..n {
+                gain[i] *= tmp[i].max(1e-6) / y[i];
+            }
+        }
+        if let Some((base, amt, detail, mask)) = &self.sharp {
+            rb.src.gather(base, tmp);
+            for i in 0..n {
+                let d = crate::fastmath::log2(y[i] / tmp[i].max(1e-5));
+                // Soft limit keeps halos down (Detail), and Masking leaves flat areas alone.
+                let lim = d / (1.0 + d.abs() / detail);
+                let m = if *mask > 0.0 { smooth(mask * 0.4, *mask, d.abs()) } else { 1.0 };
+                gain[i] *= crate::fastmath::exp2(amt * lim * m);
+            }
+        }
+        for i in 0..n {
+            cr[i] *= gain[i];
+            cg[i] *= gain[i];
+            cb[i] *= gain[i];
+        }
+        if let Some(ch) = &self.chroma {
+            use crate::denoise::{root, unroot};
+            ch.row(rb.src.contig.is_some(), &rb.src.xi[..n], &rb.src.yi[..n], &mut du[..n], &mut dv[..n], [&mut vu[..], &mut vv[..]]);
+            for i in 0..n {
+                // Colour noise: taken out of the pixel's colour; its brightness stays.
+                let y = 0.2126 * cr[i] + 0.7152 * cg[i] + 0.0722 * cb[i];
+                let (r, b) = (unroot(root(cr[i]) + du[i]), unroot(root(cb[i]) + dv[i]));
+                // Green from luminance: y = .2126 r + .7152 g + .0722 b.
+                cg[i] = ((y - 0.2126 * r - 0.0722 * b) / 0.7152).max(0.0);
+                cr[i] = r;
+                cb[i] = b;
+            }
+        }
+    }
+
+    /// [`LookPrep::calibrate`] for a row.
+    #[inline(always)]
+    pub(crate) fn calibrate_row(&self, rb: &mut RowBuf) {
+        let Some(m) = &self.cal else { return };
+        let n = rb.n;
+        let [cr, cg, cb] = &mut rb.c;
+        let (cr, cg, cb) = (&mut cr[..n], &mut cg[..n], &mut cb[..n]);
+        for i in 0..n {
+            let (r, g, b) = (cr[i], cg[i], cb[i]);
+            cr[i] = (m[0][0] * r + m[0][1] * g + m[0][2] * b).max(0.0);
+            cg[i] = (m[1][0] * r + m[1][1] * g + m[1][2] * b).max(0.0);
+            cb[i] = (m[2][0] * r + m[2][1] * g + m[2][2] * b).max(0.0);
+        }
+    }
+
+    pub(crate) fn has_grade(&self) -> bool {
+        self.shadow_tint != 0.0 || self.grading.is_some()
+    }
+
+    /// [`LookPrep::grade`] for a row.
+    #[inline(always)]
+    pub(crate) fn grade_row(&self, rb: &mut RowBuf) {
+        if !self.has_grade() {
+            return;
+        }
+        let n = rb.n;
+        let [cr, cg, cb] = &mut rb.c;
+        let (cr, cg, cb) = (&mut cr[..n], &mut cg[..n], &mut cb[..n]);
+        let st = self.shadow_tint;
+        for i in 0..n {
+            let (mut r, mut g, mut b) = (cr[i], cg[i], cb[i]);
+            let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            if st != 0.0 {
+                let w = 1.0 - smooth(0.0, 0.45, y);
+                g -= st * 0.08 * w;
+                r += st * 0.03 * w;
+                b += st * 0.03 * w;
+            }
+            if let Some((zones, blend, balance)) = &self.grading {
+                let m = (0.5 - 0.3 * balance).clamp(0.2, 0.8);
+                let k = 0.12 + 0.38 * blend;
+                let ws = 1.0 - smooth(m - k, m, y);
+                let wh = smooth(m, m + k, y);
+                let wm = (1.0 - ws - wh).max(0.0);
+                for (z, w) in zones.iter().zip([ws, wm, wh, 1.0]) {
+                    if let (Some(z), true) = (z, w > 0.001) {
+                        let lum = 1.0 + z.lum * 0.4 * w;
+                        r = (r + z.off[0] * w) * lum;
+                        g = (g + z.off[1] * w) * lum;
+                        b = (b + z.off[2] * w) * lum;
+                    }
+                }
+            }
+            cr[i] = r;
+            cg[i] = g;
+            cb[i] = b;
+        }
+    }
+
+    /// B&W: every pixel becomes its grey (see [`LookPrep::grey`]).
+    #[inline(always)]
+    pub(crate) fn grey_row(&self, rb: &mut RowBuf) {
+        let n = rb.n;
+        let [cr, cg, cb] = &mut rb.c;
+        for i in 0..n {
+            let g = self.grey([cr[i], cg[i], cb[i]]);
+            (cr[i], cg[i], cb[i]) = (g, g, g);
+        }
+    }
+
+    /// [`LookPrep::finish`] (vignette, grain) for a row at output row fraction `oy`.
+    #[inline(always)]
+    pub(crate) fn finish_row(&self, rb: &mut RowBuf) {
+        if !self.has_finish() {
+            return;
+        }
+        let n = rb.n;
+        let [cr, cg, cb] = &mut rb.c;
+        for i in 0..n {
+            let c = self.finish([cr[i], cg[i], cb[i]], rb.ox[i], rb.oy);
+            (cr[i], cg[i], cb[i]) = (c[0], c[1], c[2]);
+        }
+    }
+
+    pub(crate) fn has_fringe(&self) -> bool {
+        self.fringe.iter().any(Option::is_some)
+    }
+
     pub(crate) fn has_finish(&self) -> bool {
         self.vignette.is_some() || self.grain.is_some()
     }
 }
 
+/// x^p for x >= 0 (cheap, no library call).
+#[inline(always)]
+fn fpow(x: f32, p: f32) -> f32 {
+    crate::fastmath::exp2(p * crate::fastmath::log2(x.max(1e-30)))
+}
+
+#[inline(always)]
 fn hash(x: i32, y: i32) -> f32 {
     let mut h = (x as u32).wrapping_mul(0x8da6_b343) ^ (y as u32).wrapping_mul(0xd816_3841);
     h ^= h >> 13;
@@ -690,6 +890,7 @@ fn hash(x: i32, y: i32) -> f32 {
     (h & 0xffff) as f32 / 32767.5 - 1.0
 }
 
+#[inline(always)]
 fn value_noise(x: f32, y: f32) -> f32 {
     let (xi, yi) = (x.floor() as i32, y.floor() as i32);
     let (tx, ty) = (x - xi as f32, y - yi as f32);

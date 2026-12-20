@@ -25,6 +25,8 @@ mod masks;
 mod look;
 mod spots;
 mod denoise;
+mod fastmath;
+mod rows;
 mod export;
 mod presets;
 pub use presets::{from_lightroom_xmp, lerp_params, params_for_iso, LrPreset};
@@ -878,6 +880,10 @@ fn adjust(mut u: f32, p: &Params, pc: &look::ParamCurve) -> f32 {
     p.curve.eval(pc.apply(u.clamp(0.0, 1.0)))
 }
 
+fn lut_pairs(luts: &[Vec<f32>; 3]) -> [Vec<[f32; 2]>; 3] {
+    std::array::from_fn(|k| (0..LUT_SIZE).map(|i| [luts[k][i], luts[k].get(i + 1).map_or(0.0, |n| n - luts[k][i])]).collect())
+}
+
 /// Per channel: linear value (before exposure) → final display value.
 fn channel_luts(look: &CameraLook, p: &Params) -> [Vec<f32>; 3] {
     let gain = 2f32.powf(p.exposure);
@@ -952,7 +958,7 @@ fn hsl_shift(p: &Params) -> Vec<[f32; 3]> {
         .collect()
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn rgb_to_hsv(c: [f32; 3]) -> (f32, f32, f32) {
     let mx = c[0].max(c[1]).max(c[2]);
     let mn = c[0].min(c[1]).min(c[2]);
@@ -960,8 +966,10 @@ pub(crate) fn rgb_to_hsv(c: [f32; 3]) -> (f32, f32, f32) {
     if d <= 1e-6 || mx <= 0.0 {
         return (0.0, 0.0, mx);
     }
+    // (g - b) / d is in -1..1, so "rem_euclid(6)" is just "add 6 if negative".
     let h = if mx == c[0] {
-        ((c[1] - c[2]) / d).rem_euclid(6.0)
+        let v = (c[1] - c[2]) / d;
+        if v < 0.0 { v + 6.0 } else { v }
     } else if mx == c[1] {
         (c[2] - c[0]) / d + 2.0
     } else {
@@ -970,13 +978,16 @@ pub(crate) fn rgb_to_hsv(c: [f32; 3]) -> (f32, f32, f32) {
     (h * 60.0, d / mx, mx)
 }
 
-#[inline]
+#[inline(always)]
 fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
-    let h = h.rem_euclid(360.0) / 60.0;
+    // Hue is nearly always in range already: skip the (slow) remainder then.
+    let h = if (0.0..360.0).contains(&h) { h } else { h.rem_euclid(360.0) } / 60.0;
     let c = v * s;
-    let x = c * (1.0 - ((h % 2.0) - 1.0).abs());
+    let sector = (h as u32).min(5);
+    // h % 2 without a library call (the integer part of h is below 6, so this is exact).
+    let x = c * (1.0 - (h - (sector & !1) as f32 - 1.0).abs());
     let m = v - c;
-    let (r, g, b) = match h as u32 {
+    let (r, g, b) = match sector {
         0 => (c, x, 0.0),
         1 => (x, c, 0.0),
         2 => (0.0, c, x),
@@ -1018,9 +1029,16 @@ struct Haze {
     air: f32,
 }
 
-#[inline]
+#[inline(always)]
 fn log_lum(px: &[f32]) -> f32 {
-    (0.2126 * px[0] + 0.7152 * px[1] + 0.0722 * px[2]).max(1e-5).log2()
+    fastmath::log2((0.2126 * px[0] + 0.7152 * px[1] + 0.0722 * px[2]).max(1e-5))
+}
+
+/// Clarity works mostly on the mid-tones (deep shadows and bright highlights less).
+#[inline(always)]
+fn clarity_weight(lum: f32) -> f32 {
+    let t = (lum + 2.5) / 3.0;
+    fastmath::exp2(-(t * t) * std::f32::consts::LOG2_E)
 }
 
 /// Two passes of a box blur with radius `r` (close to a Gaussian).
@@ -1182,7 +1200,7 @@ impl Linear {
 }
 
 /// Soft limit for local-contrast boosts (in stops), so strong edges don't get halos.
-#[inline]
+#[inline(always)]
 fn soft(d: f32) -> f32 {
     d / (1.0 + d.abs() * 0.9)
 }
@@ -1250,6 +1268,8 @@ pub fn wb_for_neutral(c: [f32; 3]) -> (f32, f32) {
 /// Everything precomputed for one render.
 struct Prepared<'a> {
     luts: [Vec<f32>; 3],
+    /// The same tables as (value, step to the next value) pairs: one load per lookup.
+    lut_pairs: [Vec<[f32; 2]>; 3],
     wb: [f32; 3],
     sat: f32,
     vib: f32,
@@ -1403,6 +1423,7 @@ impl<'a> Prepared<'a> {
         let tone = Tone { hl: p.highlights / 100.0, sh: p.shadows / 100.0, expo: p.exposure };
         let need_coarse = clarity != 0.0 || tone.on() || any(&|m| m.clarity != 0.0 || m.tone.on());
         let need_haze = dehaze != 0.0 || any(&|m| m.dehaze != 0.0);
+        let luts = channel_luts(look, &q);
         Self {
             masks,
             img,
@@ -1419,7 +1440,8 @@ impl<'a> Prepared<'a> {
             },
             aw,
             ah,
-            luts: channel_luts(look, &q),
+            lut_pairs: lut_pairs(&luts),
+            luts,
             wb: wb_gains(p.temp, p.tint),
             sat: look.base_sat * psat * (1.0 + p.saturation / 100.0),
             vib: p.vibrance / 100.0,
@@ -1519,7 +1541,7 @@ impl<'a> Prepared<'a> {
             let hw = smooth(-0.5, 2.2, s);
             let sw = 1.0 - smooth(-4.5, -0.3, s);
             let stops = tone.hl * if tone.hl < 0.0 { 1.7 } else { 0.9 } * hw + tone.sh * if tone.sh > 0.0 { 1.9 } else { 1.2 } * sw;
-            let g = stops.exp2();
+            let g = fastmath::exp2(stops);
             for v in &mut l {
                 *v *= g;
             }
@@ -1535,7 +1557,7 @@ impl<'a> Prepared<'a> {
                     let t = (1.0 - 0.95 * dehaze * d).max(0.25);
                     let veil = hz.air * (1.0 - t);
                     // Contrast around middle grey and colour, everywhere.
-                    let g = ((y.max(1e-5) / 0.18).powf(0.22 * dehaze)).clamp(0.4, 2.5);
+                    let g = fastmath::exp2(0.22 * dehaze * fastmath::log2(y.max(1e-5) / 0.18)).clamp(0.4, 2.5);
                     let k = 1.0 + 0.3 * dehaze;
                     for v in &mut l {
                         let sat = (y + (*v - y) * k) * g;
@@ -1559,10 +1581,10 @@ impl<'a> Prepared<'a> {
                 }
                 if let (Some(c), true) = (self.coarse, clarity != 0.0) {
                     // Mostly the mid-tones (deep shadows and bright highlights less).
-                    let m = (-((lum + 2.5) / 3.0).powi(2)).exp();
+                    let m = clarity_weight(lum);
                     g += clarity * 0.6 * m * soft(lum - c.at(fx, fy));
                 }
-                let gain = g.exp2();
+                let gain = fastmath::exp2(g);
                 for v in &mut l {
                     *v *= gain;
                 }
@@ -1721,11 +1743,32 @@ fn render_with<T: Copy + Send + Sync>(img: &Linear, p: &Params, g: &Geometry, x0
     if let Some((src, q)) = prepass(img, p) {
         return render_with(&src, &q, g, x0, y0, w, h, out, n, put, bg);
     }
-    let mut prep = Prepared::new(img, p);
+    let mut prep = timed("render setup", || Prepared::new(img, p));
     (prep.fx.out_w, prep.fx.out_h) = (g.out_w as f32, g.out_h as f32);
     let (ow, oh) = (1.0 / g.out_w as f32, 1.0 / g.out_h as f32);
     let (iw, ih, w, x0) = (img.width as usize, img.height as usize, w as usize, x0 as usize);
     let (inv_w, inv_h) = (1.0 / iw as f32, 1.0 / ih as f32);
+    let path = render_path();
+    if path != RenderPath::Scalar && prep.row_ok() {
+        let avx2 = path == RenderPath::Avx2;
+        out.par_chunks_mut(w * n).enumerate().for_each_init(
+            || rows::RowBuf::new(w),
+            |rb, (row, o)| {
+                rb.n = w;
+                let job = rows::RowJob { img, g, x0, y: y0 as usize + row, inv_w, inv_h, ow, oh };
+                prep.render_row(rb, &job, avx2);
+                let [cr, cg, cb] = &rb.c;
+                for (i, o) in o.chunks_exact_mut(n).enumerate() {
+                    if rb.any_outside && rb.outside[i] {
+                        o.copy_from_slice(bg);
+                    } else {
+                        put([cr[i], cg[i], cb[i]], o);
+                    }
+                }
+            },
+        );
+        return;
+    }
     if g.identity {
         out.par_chunks_mut(w * n).enumerate().for_each(|(row, o)| {
             let y = (y0 as usize + row).min(ih - 1);
@@ -1751,6 +1794,44 @@ fn render_with<T: Copy + Send + Sync>(img: &Linear, p: &Params, g: &Geometry, x0
             }
         }
     });
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RenderPath {
+    /// One pixel at a time, everything (spots, masks...).
+    Scalar,
+    /// Rows at a time, plain build.
+    Rows,
+    /// Rows at a time, built for AVX2 + FMA CPUs.
+    Avx2,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests pick the path with this.
+    static FORCE_PATH: std::cell::Cell<Option<RenderPath>> = const { std::cell::Cell::new(None) };
+}
+
+/// Which render path to use: the best this CPU can run, or the one named by the
+/// `TSEVA_RENDER_PATH` environment variable (scalar, rows, avx2) for testing.
+fn render_path() -> RenderPath {
+    #[cfg(test)]
+    if let Some(p) = FORCE_PATH.with(|f| f.get()) {
+        return p;
+    }
+    static PATH: OnceLock<RenderPath> = OnceLock::new();
+    *PATH.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        let fast = std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
+        #[cfg(not(target_arch = "x86_64"))]
+        let fast = false;
+        match std::env::var("TSEVA_RENDER_PATH").ok().as_deref() {
+            Some("scalar") => RenderPath::Scalar,
+            Some("rows") => RenderPath::Rows,
+            _ if fast => RenderPath::Avx2,
+            _ => RenderPath::Rows,
+        }
+    })
 }
 
 /// The photo with Generative Remove fills and Lens Blur applied (kept while the settings

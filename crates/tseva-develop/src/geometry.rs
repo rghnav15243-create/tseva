@@ -8,7 +8,7 @@
 //! Coordinates: "canvas" = the photo after 90° turns (same size as the source, or swapped).
 //! Points are centred and divided by the half-diagonal, so corners are at radius 1.
 
-use crate::{lens::{knot, LensProfile}, Linear, Params};
+use crate::{fastmath, lens::{knot, LensProfile}, rows::RowBuf, Linear, Params};
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
@@ -229,6 +229,177 @@ impl Geometry {
         (x, y)
     }
 
+    /// The source position (in pixels) of lens-corrected points, for colour channel `k`: one
+    /// pass over a row (see `sample_row`). `scale`: the lens profile's distortion at each
+    /// point's radius, and `ca`: its chromatic aberration for this channel (when it has any).
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn source_row(&self, k: usize, qx: &[f32], qy: &[f32], r2: &[f32], scale: &[f32], ca: Option<&[f32]>, sx: &mut [f32], sy: &mut [f32]) {
+        let n = sx.len();
+        for i in 0..n {
+            let mut f = (1.0 + self.k1 * r2[i]) * self.ca[k];
+            if self.prof.is_some() {
+                f *= scale[i] * ca.map_or(1.0, |c| c[i]);
+            }
+            let (mut x, mut y) = (qx[i] * f, qy[i] * f);
+            if self.flip {
+                x = -x;
+            }
+            // Quarter turns: (x, y) -> (y, -x), `rot` times.
+            (x, y) = match self.rot {
+                0 => (x, y),
+                1 => (y, -x),
+                2 => (-x, -y),
+                _ => (-y, x),
+            };
+            sx[i] = x * self.rn + self.sw / 2.0 - 0.5;
+            sy[i] = y * self.rn + self.sh / 2.0 - 0.5;
+        }
+    }
+
+    /// [`Geometry::sample`] for the `rb.n` pixels of output row `oy` starting at column `x0`:
+    /// fills the colour, the source positions and the "outside the photo" flags of `rb`.
+    /// Works in passes over the whole row (the arithmetic ones vectorise).
+    #[inline(always)]
+    pub(crate) fn sample_row(&self, img: &Linear, x0: usize, oy: usize, rb: &mut RowBuf) {
+        let n = rb.n;
+        let [l, t, r, b] = self.crop;
+        let (out_w, out_h) = (self.out_w as f32, self.out_h as f32);
+        let cy = t + (oy as f32 + 0.5) / out_h * (1.0 - t - b);
+        let py = (cy - 0.5) * self.ch / self.rn;
+        let [qx, qy, r2, sx0, sy0, sx1, sy1, sx2, sy2, gain, rr, fd, cr_, cb_, tf, ta, ..] = &mut rb.t;
+        let (qx, qy, r2, gain) = (&mut qx[..n], &mut qy[..n], &mut r2[..n], &mut gain[..n]);
+        let (rr, fd, cr_, cb_) = (&mut rr[..n], &mut fd[..n], &mut cr_[..n], &mut cb_[..n]);
+        let (sx0, sy0, sx1, sy1, sx2, sy2) = (&mut sx0[..n], &mut sy0[..n], &mut sx1[..n], &mut sy1[..n], &mut sx2[..n], &mut sy2[..n]);
+        // Output pixel -> canvas -> undo straighten and Transform (see `unview`).
+        for i in 0..n {
+            let cx = l + ((x0 + i) as f32 + 0.5) / out_w * (1.0 - l - r);
+            let (px, py) = ((cx - 0.5) * self.cw / self.rn, py);
+            let (x, y) = (px * self.cos - py * self.sin, px * self.sin + py * self.cos);
+            let (x, y) = ((x - self.offset[0]) / self.scale, (y - self.offset[1]) / self.scale);
+            let (x, y) = (x / self.aspect, y * self.aspect);
+            let w = 1.0 + self.persp[0] * x + self.persp[1] * y;
+            let w = if w.abs() < 0.05 { 0.05 } else { w };
+            (qx[i], qy[i]) = (x / w, y / w);
+            r2[i] = qx[i] * qx[i] + qy[i] * qy[i];
+        }
+        // The lens profile's tables, once for the row.
+        let (mut ca_r, mut ca_b) = (None, None);
+        if let Some(l) = &self.prof {
+            for i in 0..n {
+                rr[i] = r2[i].sqrt();
+            }
+            let mut sc = KnotScratch { pos: &mut rb.ti[1][..n], frac: &mut tf[..n], a: &mut ta[..n] };
+            knot_row(&l.dist, rr, fd, &mut sc);
+            if !l.ca_r.is_empty() {
+                knot_row(&l.ca_r, rr, cr_, &mut sc);
+                ca_r = Some(&*cr_);
+            }
+            if !l.ca_b.is_empty() {
+                knot_row(&l.ca_b, rr, cb_, &mut sc);
+                ca_b = Some(&*cb_);
+            }
+        }
+        self.source_row(1, qx, qy, r2, fd, None, sx1, sy1);
+        if self.has_ca {
+            self.source_row(0, qx, qy, r2, fd, ca_r, sx0, sy0);
+            self.source_row(2, qx, qy, r2, fd, ca_b, sx2, sy2);
+        }
+        let (iw, ih) = (img.width as usize, img.height as usize);
+        let d = &img.data;
+        let cl = |v: f32, m: f32| v.clamp(0.0, m - 1.0) as usize;
+        let outside = &mut rb.outside[..n];
+        outside.fill(false);
+        if self.has_ca {
+            // Each colour channel at its own position.
+            for (k, (sx, sy)) in [(&*sx0, &*sy0), (&*sx1, &*sy1), (&*sx2, &*sy2)].into_iter().enumerate() {
+                let col = &mut rb.c[k][..n];
+                for i in 0..n {
+                    let (x, y) = (sx[i], sy[i]);
+                    let (xf, yf) = (floor_f(x), floor_f(y));
+                    if xf < -1.0 || yf < -1.0 || xf >= self.sw || yf >= self.sh {
+                        outside[i] = true;
+                        continue;
+                    }
+                    let (tx, ty) = (x - xf, y - yf);
+                    let (xa, xb, ya, yb) = (cl(xf, self.sw), cl(xf + 1.0, self.sw), cl(yf, self.sh), cl(yf + 1.0, self.sh));
+                    let a = d[(ya * iw + xa) * 3 + k] * (1.0 - tx) + d[(ya * iw + xb) * 3 + k] * tx;
+                    let c = d[(yb * iw + xa) * 3 + k] * (1.0 - tx) + d[(yb * iw + xb) * 3 + k] * tx;
+                    col[i] = a * (1.0 - ty) + c * ty;
+                }
+            }
+        } else {
+            let [cr, cg, cb] = &mut rb.c;
+            let (cr, cg, cb) = (&mut cr[..n], &mut cg[..n], &mut cb[..n]);
+            for i in 0..n {
+                let (x, y) = (sx1[i], sy1[i]);
+                let (xf, yf) = (floor_f(x), floor_f(y));
+                if xf < -1.0 || yf < -1.0 || xf >= self.sw || yf >= self.sh {
+                    outside[i] = true;
+                    continue;
+                }
+                let (tx, ty) = (x - xf, y - yf);
+                let (xa, xb, ya, yb) = (cl(xf, self.sw), cl(xf + 1.0, self.sw), cl(yf, self.sh), cl(yf + 1.0, self.sh));
+                // The four neighbours, three channels each.
+                let (p00, p01, p10, p11) = (&d[(ya * iw + xa) * 3..][..3], &d[(ya * iw + xb) * 3..][..3], &d[(yb * iw + xa) * 3..][..3], &d[(yb * iw + xb) * 3..][..3]);
+                let lerp = |k: usize| (p00[k] * (1.0 - tx) + p01[k] * tx) * (1.0 - ty) + (p10[k] * (1.0 - tx) + p11[k] * tx) * ty;
+                (cr[i], cg[i], cb[i]) = (lerp(0), lerp(1), lerp(2));
+            }
+        }
+        let mut any_outside = false;
+        for i in 0..n {
+            if outside[i] {
+                (rb.c[0][i], rb.c[1][i], rb.c[2][i]) = (0.0, 0.0, 0.0);
+                (sx1[i], sy1[i]) = (0.5, 0.5);
+                any_outside = true;
+            }
+        }
+        rb.any_outside = any_outside;
+        if self.vig != 0.0 || self.prof.as_ref().is_some_and(|l| !l.vig.is_empty()) {
+            // Lens vignetting: brighten (or darken) towards the corners of the original frame.
+            // (`rr` and `fd` hold the radius and the profile's distortion when there is a profile.)
+            if self.prof.is_none() {
+                for i in 0..n {
+                    rr[i] = r2[i].sqrt();
+                }
+            }
+            for i in 0..n {
+                let f = ((rr[i] - self.vig_m0) / (1.0 - self.vig_m0)).clamp(0.0, 1.0);
+                gain[i] = fastmath::exp2(self.vig * 1.5 * f * f);
+            }
+            if let Some(l) = self.prof.as_ref().filter(|l| !l.vig.is_empty()) {
+                for i in 0..n {
+                    cr_[i] = rr[i] * fd[i];
+                }
+                let mut sc = KnotScratch { pos: &mut rb.ti[1][..n], frac: &mut tf[..n], a: &mut ta[..n] };
+                knot_row(&l.vig, cr_, cb_, &mut sc);
+                for i in 0..n {
+                    gain[i] *= cb_[i];
+                }
+            }
+            for k in 0..3 {
+                for (v, g) in rb.c[k][..n].iter_mut().zip(gain.iter()) {
+                    *v *= g;
+                }
+            }
+        }
+        // Where each pixel sits in the source (for the local effects and the maps).
+        let (inv_w, inv_h) = (1.0 / iw as f32, 1.0 / ih as f32);
+        let (xm, ym) = ((iw - 1) as f32, (ih - 1) as f32);
+        for i in 0..n {
+            let (x, y) = (sx1[i], sy1[i]);
+            // Nearest source pixel (x, y are not negative once clamped, so +0.5 and truncate rounds).
+            let (xi, yi) = ((x.clamp(0.0, xm) + 0.5) as u32 as usize, (y.clamp(0.0, ym) + 0.5) as u32 as usize);
+            let (xi, yi) = (xi.min(iw - 1), yi.min(ih - 1));
+            rb.src.xi[i] = xi as u32;
+            rb.src.yi[i] = yi as u32;
+            rb.src.idx[i] = (yi * iw + xi) as u32;
+            rb.src.fx[i] = (x + 0.5) * inv_w;
+            rb.src.fy[i] = (y + 0.5) * inv_h;
+        }
+        rb.src.contig = None;
+    }
+
     /// Samples the source for output pixel (ox, oy): linear colour, the main source position
     /// (for local effects), or None outside the photo.
     #[inline]
@@ -262,7 +433,7 @@ impl Geometry {
             // Lens vignetting: brighten (or darken) towards the corners of the original frame.
             let r = (q[0] * q[0] + q[1] * q[1]).sqrt();
             let f = ((r - self.vig_m0) / (1.0 - self.vig_m0)).clamp(0.0, 1.0);
-            let mut gain = (self.vig * 1.5 * f * f).exp2();
+            let mut gain = fastmath::exp2(self.vig * 1.5 * f * f);
             if let Some(l) = &self.prof {
                 if !l.vig.is_empty() {
                     gain *= knot(&l.vig, r * knot(&l.dist, r));
@@ -276,7 +447,48 @@ impl Geometry {
     }
 }
 
-#[inline]
+/// Scratch for [`knot_row`].
+struct KnotScratch<'a> {
+    pos: &'a mut [u32],
+    frac: &'a mut [f32],
+    a: &'a mut [f32],
+}
+
+/// [`knot`] for a whole row of radii. Three passes, so the arithmetic runs on whole vectors
+/// and only the table lookups are scalar.
+#[inline(always)]
+fn knot_row(v: &[f32], r: &[f32], out: &mut [f32], s: &mut KnotScratch) {
+    let n = out.len();
+    match v.len() {
+        0 => out.fill(1.0),
+        1 => out.fill(v[0]),
+        m => {
+            let top = (m - 1) as f32;
+            for i in 0..n {
+                let t = (r[i].max(0.0) * top).min(top);
+                let p = (t as i32 as u32).min(m as u32 - 2);
+                s.pos[i] = p;
+                s.frac[i] = t - p as f32;
+            }
+            for i in 0..n {
+                let p = s.pos[i] as usize;
+                (s.a[i], out[i]) = (v[p], v[p + 1]);
+            }
+            for i in 0..n {
+                out[i] = s.a[i] * (1.0 - s.frac[i]) + out[i] * s.frac[i];
+            }
+        }
+    }
+}
+
+/// floor(x) for the sizes of photos, without a library call.
+#[inline(always)]
+fn floor_f(x: f32) -> f32 {
+    let t = x as i32 as f32;
+    if t > x { t - 1.0 } else { t }
+}
+
+#[inline(always)]
 fn bilinear(img: &Linear, x: f32, y: f32, k: usize) -> Option<f32> {
     let (w, h) = (img.width as f32, img.height as f32);
     let (x0, y0) = (x.floor(), y.floor());

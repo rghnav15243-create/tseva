@@ -33,10 +33,12 @@ fn bin(v: f32) -> usize {
     ((v * BINS as f32 / 1.2) as usize).min(BINS - 1)
 }
 
+#[inline(always)]
 pub(crate) fn root(v: f32) -> f32 {
     (v.max(0.0) + FLOOR).sqrt()
 }
 
+#[inline(always)]
 pub(crate) fn unroot(v: f32) -> f32 {
     (v.max(0.0) * v.max(0.0) - FLOOR).max(0.0)
 }

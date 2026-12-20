@@ -53,6 +53,8 @@ fn main() -> ExitCode {
         Some("aitry") if args.len() >= 3 => ai_try(Path::new(&args[1]), Path::new(&args[2]), args.get(3).map(|s| s.as_str()).unwrap_or("")),
         Some("merge") => merge::run(&args[1..]),
         Some("renderbench") if args.len() == 2 => render_bench(Path::new(&args[1])),
+        Some("renderdump") if args.len() == 3 => render_dump(Path::new(&args[1]), Path::new(&args[2])),
+        Some("renderdiff") if args.len() == 3 => render_diff(Path::new(&args[1]), Path::new(&args[2])),
         Some("info") if args.len() == 2 => info(Path::new(&args[1])),
         Some("cameras") => cameras(args.get(1).is_some_and(|a| a == "--list")),
         Some("video") if args.len() >= 2 => video(Path::new(&args[1]), args.get(2).map(Path::new)),
@@ -751,12 +753,9 @@ fn edit_export(raw: &Path, out: &Path, mode: Option<&str>) -> Result<()> {
 }
 
 /// Times the editing preview render (3000 px) with different settings on: median of 7.
-fn render_bench(raw: &Path) -> Result<()> {
+/// The parameter sets `renderbench` times and `renderdump` writes out.
+fn render_sets() -> Vec<(&'static str, tseva_develop::Params)> {
     use tseva_develop::Params;
-    let t0 = Instant::now();
-    let edge = std::env::var("TSEVA_EDGE").ok().and_then(|v| v.parse().ok()).unwrap_or(3000);
-    let img = tseva_develop::load(raw, edge)?;
-    println!("load {}x{} in {:?}", img.width, img.height, t0.elapsed());
     let mut tone = Params { exposure: 0.3, contrast: 20.0, highlights: -40.0, shadows: 30.0, vibrance: 15.0, ..Default::default() };
     tone.hsl[4] = [10.0, -20.0, 0.0];
     let local = Params { texture: 20.0, clarity: 25.0, dehaze: 15.0, ..tone.clone() };
@@ -766,7 +765,36 @@ fn render_bench(raw: &Path) -> Result<()> {
     for (n, v) in [("pt.hue", 50.0), ("pt.sat", 70.0), ("pt.val", 80.0), ("pt.dhue", 20.0)] {
         *point.look.get_mut(n).unwrap() = v;
     }
-    for (name, p) in [("default", Params::default()), ("tone+hsl", tone), ("texture/clarity/dehaze", local), ("lens profile", lens), ("straighten 2deg", turned), ("point color", point)] {
+    vec![("default", Params::default()), ("tone+hsl", tone), ("texture/clarity/dehaze", local), ("lens profile", lens), ("straighten 2deg", turned), ("point color", point)]
+}
+
+/// Like `render_sets`, plus one with curves, a gradient mask and a radial mask (output check only).
+fn dump_sets() -> Vec<(String, tseva_develop::Params)> {
+    use tseva_develop::{Mask, MaskKind};
+    let mut v: Vec<(String, tseva_develop::Params)> = render_sets().into_iter().map(|(n, p)| (n.replace(['/', ' ', '+'], "_"), p)).collect();
+    let mut p = v[1].1.clone();
+    p.curve.set_points(&[[0.0, 0.05], [0.3, 0.25], [0.7, 0.8], [1.0, 1.0]]);
+    p.curve_r.set_points(&[[0.0, 0.0], [0.5, 0.55], [1.0, 1.0]]);
+    p.curve_b.set_points(&[[0.0, 0.02], [0.5, 0.45], [1.0, 0.97]]);
+    let mut lin = Mask::new(MaskKind::Linear { a: [0.5, 0.2], b: [0.5, 0.6] });
+    lin.adj.exposure = -0.8;
+    lin.adj.saturation = 20.0;
+    lin.adj.temp = 15.0;
+    let mut rad = Mask::new(MaskKind::Radial { c: [0.4, 0.5], r: [0.25, 0.18], angle: 20.0, feather: 60.0 });
+    rad.adj.exposure = 0.6;
+    rad.adj.clarity = 30.0;
+    rad.adj.hue = 10.0;
+    p.masks = vec![lin, rad];
+    v.push(("curves_masks".into(), p));
+    v
+}
+
+fn render_bench(raw: &Path) -> Result<()> {
+    let t0 = Instant::now();
+    let edge = std::env::var("TSEVA_EDGE").ok().and_then(|v| v.parse().ok()).unwrap_or(3000);
+    let img = tseva_develop::load(raw, edge)?;
+    println!("load {}x{} in {:?}", img.width, img.height, t0.elapsed());
+    for (name, p) in render_sets() {
         let (w, h) = tseva_develop::output_size(&img, &p);
         let mut out = vec![0u8; (w * h * 4) as usize];
         tseva_develop::render(&img, &p, &mut out); // warm caches
@@ -779,6 +807,63 @@ fn render_bench(raw: &Path) -> Result<()> {
             .collect();
         t.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!("{name:>24}: {:6.1} ms", t[3]);
+    }
+    Ok(())
+}
+
+/// Writes every `dump_sets` render as raw RGBA8 (`name.rgba`) and float RGB (`name.f32`) so a
+/// later build can be compared with `renderdiff`.
+fn render_dump(raw: &Path, out_dir: &Path) -> Result<()> {
+    let edge = std::env::var("TSEVA_EDGE").ok().and_then(|v| v.parse().ok()).unwrap_or(3000);
+    let img = tseva_develop::load(raw, edge)?;
+    std::fs::create_dir_all(out_dir)?;
+    for (name, p) in dump_sets() {
+        let (w, h) = tseva_develop::output_size(&img, &p);
+        let mut o8 = vec![0u8; (w * h * 4) as usize];
+        tseva_develop::render(&img, &p, &mut o8);
+        let mut of = vec![0f32; (w * h * 3) as usize];
+        tseva_develop::render_f32(&img, &p, &mut of);
+        std::fs::write(out_dir.join(format!("{name}.rgba")), &o8)?;
+        let bytes: Vec<u8> = of.iter().flat_map(|f| f.to_le_bytes()).collect();
+        std::fs::write(out_dir.join(format!("{name}.f32")), bytes)?;
+        println!("{name}: {w}x{h}");
+    }
+    Ok(())
+}
+
+/// Compares two `renderdump` folders: max difference in 8-bit levels, how many bytes differ.
+fn render_diff(a: &Path, b: &Path) -> Result<()> {
+    let mut names: Vec<String> = std::fs::read_dir(a)?.filter_map(|e| e.ok()?.file_name().into_string().ok()).filter(|n| n.ends_with(".rgba")).collect();
+    names.sort();
+    for n in names {
+        let (x, y) = (std::fs::read(a.join(&n))?, std::fs::read(b.join(&n))?);
+        if x.len() != y.len() {
+            println!("{n}: SIZE DIFFERS");
+            continue;
+        }
+        let mut hist = [0usize; 4];
+        let mut max = 0u8;
+        for (p, q) in x.iter().zip(&y) {
+            let d = p.abs_diff(*q);
+            max = max.max(d);
+            hist[(d as usize).min(3)] += 1;
+        }
+        let f = n.replace(".rgba", ".f32");
+        let (fx, fy) = (std::fs::read(a.join(&f))?, std::fs::read(b.join(&f))?);
+        let mut fmax = 0f32;
+        for (p, q) in fx.chunks_exact(4).zip(fy.chunks_exact(4)) {
+            let (p, q) = (f32::from_le_bytes(p.try_into().unwrap()), f32::from_le_bytes(q.try_into().unwrap()));
+            fmax = fmax.max((p - q).abs());
+        }
+        let tot = x.len() as f64;
+        println!(
+            "{n:>26}: max {max} level(s); equal {:.4}%  off-by-1 {:.4}%  >=2 {}  | f32 max diff {:.5} ({:.2} levels)",
+            hist[0] as f64 / tot * 100.0,
+            hist[1] as f64 / tot * 100.0,
+            hist[2] + hist[3],
+            fmax,
+            fmax * 255.0
+        );
     }
     Ok(())
 }

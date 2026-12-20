@@ -305,10 +305,11 @@ impl TsevaApp {
         let read_only = self.rel.read_only;
         let (mut backup, mut hide, mut restore) = (false, false, false);
         egui::Panel::top("reliability_banner")
-            .frame(egui::Frame::new().fill(theme::ui(Color32::from_rgb(52, 44, 26))).inner_margin(egui::Margin::symmetric(12, 5)))
+            .frame(egui::Frame::new().fill(if theme::is_light() { Color32::from_rgb(252, 240, 212) } else { Color32::from_rgb(52, 44, 26) }).inner_margin(egui::Margin::symmetric(12, 5)))
             .show(root, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(text).size(13.0).color(Color32::from_rgb(235, 200, 120)));
+                    let ink = if theme::is_light() { Color32::from_rgb(120, 80, 0) } else { Color32::from_rgb(235, 200, 120) };
+                    ui.label(RichText::new(text).size(13.0).color(ink));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if read_only {
                             restore = ui.button("Restore from Backup…").clicked();
@@ -1169,6 +1170,17 @@ impl TsevaApp {
         }
         match mode {
             "rel-crash" => self.rel.crash = Some(CrashNotice { log: None }),
+            // For trying the crash report and the notice after it.
+            "rel-panic" => panic!("test panic from TSEVA_SCREENSHOT_VIEW=rel-panic"),
+            "rel-settings" => self.open_catalog_dialog(true),
+            // As if "Restore from the Newest Good Backup" was pressed on the recovery dialog.
+            "rel-recover-auto" => {
+                let good = self.rel.recovery.as_ref().and_then(|r| r.backups.iter().find(|b| rel::quick_check(&b.path).is_ok()).map(|b| b.path.clone()));
+                if let Some(b) = good {
+                    let ctx = self.egui_ctx.clone();
+                    self.restore_catalog_from(&ctx, &b);
+                }
+            }
             "rel-check" => self.open_check_dialog(),
             "rel-restore" => {
                 let _ = self.backup_now();

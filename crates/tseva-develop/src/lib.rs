@@ -880,6 +880,10 @@ fn adjust(mut u: f32, p: &Params, pc: &look::ParamCurve) -> f32 {
     p.curve.eval(pc.apply(u.clamp(0.0, 1.0)))
 }
 
+fn lut_pairs(luts: &[Vec<f32>; 3]) -> [Vec<[f32; 2]>; 3] {
+    std::array::from_fn(|k| (0..LUT_SIZE).map(|i| [luts[k][i], luts[k].get(i + 1).map_or(0.0, |n| n - luts[k][i])]).collect())
+}
+
 /// Per channel: linear value (before exposure) → final display value.
 fn channel_luts(look: &CameraLook, p: &Params) -> [Vec<f32>; 3] {
     let gain = 2f32.powf(p.exposure);
@@ -1264,6 +1268,8 @@ pub fn wb_for_neutral(c: [f32; 3]) -> (f32, f32) {
 /// Everything precomputed for one render.
 struct Prepared<'a> {
     luts: [Vec<f32>; 3],
+    /// The same tables as (value, step to the next value) pairs: one load per lookup.
+    lut_pairs: [Vec<[f32; 2]>; 3],
     wb: [f32; 3],
     sat: f32,
     vib: f32,
@@ -1417,6 +1423,7 @@ impl<'a> Prepared<'a> {
         let tone = Tone { hl: p.highlights / 100.0, sh: p.shadows / 100.0, expo: p.exposure };
         let need_coarse = clarity != 0.0 || tone.on() || any(&|m| m.clarity != 0.0 || m.tone.on());
         let need_haze = dehaze != 0.0 || any(&|m| m.dehaze != 0.0);
+        let luts = channel_luts(look, &q);
         Self {
             masks,
             img,
@@ -1433,7 +1440,8 @@ impl<'a> Prepared<'a> {
             },
             aw,
             ah,
-            luts: channel_luts(look, &q),
+            lut_pairs: lut_pairs(&luts),
+            luts,
             wb: wb_gains(p.temp, p.tint),
             sat: look.base_sat * psat * (1.0 + p.saturation / 100.0),
             vib: p.vibrance / 100.0,
@@ -1735,7 +1743,7 @@ fn render_with<T: Copy + Send + Sync>(img: &Linear, p: &Params, g: &Geometry, x0
     if let Some((src, q)) = prepass(img, p) {
         return render_with(&src, &q, g, x0, y0, w, h, out, n, put, bg);
     }
-    let mut prep = Prepared::new(img, p);
+    let mut prep = timed("render setup", || Prepared::new(img, p));
     (prep.fx.out_w, prep.fx.out_h) = (g.out_w as f32, g.out_h as f32);
     let (ow, oh) = (1.0 / g.out_w as f32, 1.0 / g.out_h as f32);
     let (iw, ih, w, x0) = (img.width as usize, img.height as usize, w as usize, x0 as usize);
@@ -1747,56 +1755,14 @@ fn render_with<T: Copy + Send + Sync>(img: &Linear, p: &Params, g: &Geometry, x0
             || rows::RowBuf::new(w),
             |rb, (row, o)| {
                 rb.n = w;
-                if g.identity {
-                    let y = (y0 as usize + row).min(ih - 1);
-                    let start = (y * iw + x0) * 3;
-                    let src = &img.data[start..start + w * 3];
-                    let fy = (y as f32 + 0.5) * inv_h;
-                    rb.src.contig = Some(y * iw + x0);
-                    rb.any_outside = false;
-                    rb.oy = (y as f32 + 0.5) * oh;
-                    let [cr, cg, cb] = &mut rb.c;
-                    for (i, px) in src.chunks_exact(3).enumerate() {
-                        let x = x0 + i;
-                        (cr[i], cg[i], cb[i]) = (px[0], px[1], px[2]);
-                        rb.src.xi[i] = x as u32;
-                        rb.src.yi[i] = y as u32;
-                        rb.src.idx[i] = (y * iw + x) as u32;
-                        rb.src.fx[i] = (x as f32 + 0.5) * inv_w;
-                        rb.src.fy[i] = fy;
-                        rb.ox[i] = (x as f32 + 0.5) * ow;
-                    }
-                } else {
-                    let oy = y0 as usize + row;
-                    rb.src.contig = None;
-                    rb.any_outside = false;
-                    rb.oy = (oy as f32 + 0.5) * oh;
-                    for i in 0..w {
-                        rb.ox[i] = ((x0 + i) as f32 + 0.5) * ow;
-                        match g.sample(img, x0 + i, oy) {
-                            Some((px, x, y)) => {
-                                let (xi, yi) = (x.round().clamp(0.0, (iw - 1) as f32) as usize, y.round().clamp(0.0, (ih - 1) as f32) as usize);
-                                (rb.c[0][i], rb.c[1][i], rb.c[2][i]) = (px[0], px[1], px[2]);
-                                (rb.src.xi[i], rb.src.yi[i], rb.src.idx[i]) = (xi as u32, yi as u32, (yi * iw + xi) as u32);
-                                (rb.src.fx[i], rb.src.fy[i]) = ((x + 0.5) * inv_w, (y + 0.5) * inv_h);
-                                rb.outside[i] = false;
-                            }
-                            None => {
-                                (rb.c[0][i], rb.c[1][i], rb.c[2][i]) = (0.0, 0.0, 0.0);
-                                (rb.src.xi[i], rb.src.yi[i], rb.src.idx[i]) = (0, 0, 0);
-                                (rb.src.fx[i], rb.src.fy[i]) = (0.5, 0.5);
-                                rb.outside[i] = true;
-                                rb.any_outside = true;
-                            }
-                        }
-                    }
-                }
-                prep.shade_row(rb, avx2);
+                let job = rows::RowJob { img, g, x0, y: y0 as usize + row, inv_w, inv_h, ow, oh };
+                prep.render_row(rb, &job, avx2);
+                let [cr, cg, cb] = &rb.c;
                 for (i, o) in o.chunks_exact_mut(n).enumerate() {
                     if rb.any_outside && rb.outside[i] {
                         o.copy_from_slice(bg);
                     } else {
-                        put([rb.c[0][i], rb.c[1][i], rb.c[2][i]], o);
+                        put([cr[i], cg[i], cb[i]], o);
                     }
                 }
             },
@@ -1840,9 +1806,19 @@ enum RenderPath {
     Avx2,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests pick the path with this.
+    static FORCE_PATH: std::cell::Cell<Option<RenderPath>> = const { std::cell::Cell::new(None) };
+}
+
 /// Which render path to use: the best this CPU can run, or the one named by the
 /// `TSEVA_RENDER_PATH` environment variable (scalar, rows, avx2) for testing.
 fn render_path() -> RenderPath {
+    #[cfg(test)]
+    if let Some(p) = FORCE_PATH.with(|f| f.get()) {
+        return p;
+    }
     static PATH: OnceLock<RenderPath> = OnceLock::new();
     *PATH.get_or_init(|| {
         #[cfg(target_arch = "x86_64")]

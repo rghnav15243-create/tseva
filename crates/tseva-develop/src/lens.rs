@@ -21,7 +21,7 @@ pub struct LensProfile {
 }
 
 /// Linear interpolation of evenly spaced knots at radius r (0..1, clamped).
-#[inline]
+#[inline(always)]
 pub fn knot(v: &[f32], r: f32) -> f32 {
     match v.len() {
         0 => 1.0,

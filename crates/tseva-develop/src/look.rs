@@ -188,6 +188,12 @@ impl PointColor {
         if w <= 0.0 {
             return c;
         }
+        self.shift(h, s, v, w)
+    }
+
+    /// The moved colour, for one that `weight` gave `w` > 0.
+    #[inline(always)]
+    pub(crate) fn shift(&self, h: f32, s: f32, v: f32, w: f32) -> [f32; 3] {
         let s2 = (s * (1.0 + self.ds * w)).clamp(0.0, 1.0);
         let v2 = (v * (1.0 + self.dl * 0.5 * w)).max(0.0);
         hsv_to_rgb(h + self.dh * w, s2, v2)
@@ -407,6 +413,44 @@ impl Chroma {
     #[inline(always)]
     fn at(&self, idx: usize) -> (f32, f32) {
         self.at_xy(idx % self.full_w, idx / self.full_w)
+    }
+
+    /// [`Chroma::at`] for a row of pixels given by column and row: (u, v) shifts.
+    /// `straight`: the row is a run of neighbouring pixels of one source row, so the vertical
+    /// blend is done once per map column (into `scratch`) instead of once per pixel.
+    #[inline(always)]
+    pub(crate) fn row(&self, straight: bool, xi: &[u32], yi: &[u32], du: &mut [f32], dv: &mut [f32], scratch: [&mut [f32]; 2]) {
+        let n = du.len();
+        if !straight || n == 0 {
+            for i in 0..n {
+                (du[i], dv[i]) = self.at_xy(xi[i] as usize, yi[i] as usize);
+            }
+            return;
+        }
+        let [vu, vv] = scratch;
+        let y = yi[0] as f32 * 0.5 - 0.25;
+        let y0f = y.floor().max(0.0);
+        let ty = (y - y0f).clamp(0.0, 1.0);
+        let y0 = (y0f as usize).min(self.h - 1);
+        let y1 = (y0 + 1).min(self.h - 1);
+        // The map columns this row reads: from one before the first pixel's half to one past the last's.
+        let k0 = (xi[0] as usize / 2).saturating_sub(1);
+        let k1 = (xi[n - 1] as usize / 2 + 2).min(self.w);
+        for k in k0..k1 {
+            let (a, b) = (y0 * self.w + k, y1 * self.w + k);
+            vu[k - k0] = self.u[a] + (self.u[b] - self.u[a]) * ty;
+            vv[k - k0] = self.v[a] + (self.v[b] - self.v[a]) * ty;
+        }
+        for i in 0..n {
+            let x = xi[i] as f32 * 0.5 - 0.25;
+            let x0f = x.floor().max(0.0);
+            let tx = (x - x0f).clamp(0.0, 1.0);
+            let x0 = (x0f as usize).min(self.w - 1);
+            let x1 = (x0 + 1).min(self.w - 1);
+            let (a, b) = (x0 - k0, x1 - k0);
+            du[i] = vu[a] + (vu[b] - vu[a]) * tx;
+            dv[i] = vv[a] + (vv[b] - vv[a]) * tx;
+        }
     }
 
     /// [`Chroma::at`] for a pixel given by column and row.
@@ -695,7 +739,7 @@ impl LookPrep {
         }
         let n = rb.n;
         let [cr, cg, cb] = &mut rb.c;
-        let [y, gain, tmp, ..] = &mut rb.t;
+        let [y, gain, tmp, du, dv, vu, vv, ..] = &mut rb.t;
         let (cr, cg, cb) = (&mut cr[..n], &mut cg[..n], &mut cb[..n]);
         let (y, gain, tmp) = (&mut y[..n], &mut gain[..n], &mut tmp[..n]);
         for i in 0..n {
@@ -725,11 +769,11 @@ impl LookPrep {
         }
         if let Some(ch) = &self.chroma {
             use crate::denoise::{root, unroot};
+            ch.row(rb.src.contig.is_some(), &rb.src.xi[..n], &rb.src.yi[..n], &mut du[..n], &mut dv[..n], [&mut vu[..], &mut vv[..]]);
             for i in 0..n {
                 // Colour noise: taken out of the pixel's colour; its brightness stays.
-                let (du, dv) = ch.at_xy(rb.src.xi[i] as usize, rb.src.yi[i] as usize);
                 let y = 0.2126 * cr[i] + 0.7152 * cg[i] + 0.0722 * cb[i];
-                let (r, b) = (unroot(root(cr[i]) + du), unroot(root(cb[i]) + dv));
+                let (r, b) = (unroot(root(cr[i]) + du[i]), unroot(root(cb[i]) + dv[i]));
                 // Green from luminance: y = .2126 r + .7152 g + .0722 b.
                 cg[i] = ((y - 0.2126 * r - 0.0722 * b) / 0.7152).max(0.0);
                 cr[i] = r;

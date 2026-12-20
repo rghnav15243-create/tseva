@@ -13,6 +13,7 @@ use tseva_preview::{Source, ThumbCache};
 
 use crate::loader::{Kind, Loader};
 
+mod colour;
 mod cull;
 mod toolbar;
 use crate::theme;
@@ -23,6 +24,8 @@ mod sync;
 mod crop;
 mod masks;
 mod catalogs;
+mod lr_import;
+mod reliability;
 mod import;
 mod photo_menu;
 mod workflow;
@@ -41,6 +44,8 @@ mod lens_blur;
 mod gen_remove;
 mod merge;
 mod magnets;
+mod compare_math;
+mod compare;
 
 /// GPU memory guard: ~384x256 RGBA thumbnails, about 400 KB each.
 const MAX_THUMB_TEXTURES: usize = 1200;
@@ -67,6 +72,10 @@ enum View {
     Develop,
     Import,
     Magnets,
+    /// Shift+C: Select and Candidate side by side (compare.rs).
+    Compare,
+    /// N: all selected photos tiled (compare.rs).
+    Survey,
 }
 
 #[derive(PartialEq, Clone, Copy, Debug)]
@@ -177,6 +186,11 @@ enum Action {
     Merge(merge::MergeKind),
     /// The Magnets tab.
     Magnets,
+    /// Shift+C and N.
+    Compare,
+    Survey,
+    /// Commands inside Compare and Survey.
+    Cmp(compare::CmpCmd),
 }
 
 struct ImportJob {
@@ -267,6 +281,8 @@ pub struct TsevaApp {
     lens_defaults: std::collections::HashMap<String, lens_defaults::LensValues>,
     /// Appearance: "dark", "light" or "system".
     theme_choice: String,
+    /// Monitor colour management (see colour.rs).
+    colour: colour::Colour,
     /// Actions picked in a right-click menu, run next frame like shortcuts.
     menu_actions: Vec<Action>,
     /// Screenshot test of the right-click menus: > 0 = draw the menu open, counting frames.
@@ -294,6 +310,10 @@ pub struct TsevaApp {
     /// The Import tab, made when first opened.
     importer: Option<import::ImportUi>,
     catalog_dialog: Option<catalogs::CatalogDialog>,
+    /// Import Lightroom Catalog… dialog.
+    lr_import: Option<lr_import::LrImportUi>,
+    /// Integrity, backups and recovery, crash notice, interrupted imports (reliability.rs).
+    rel: reliability::State,
     focus: photo_menu::FocusCache,
     confirm_remove: Option<Vec<i64>>,
     /// Before-settings of the last sync, for undo.
@@ -315,6 +335,8 @@ pub struct TsevaApp {
     merge: merge::MergeUi,
     /// The Magnets tab, made when first opened.
     mag: Option<magnets::MagnetsUi>,
+    /// Compare and Survey.
+    cmp: compare::CmpUi,
 }
 
 fn source(r: &ImageRecord) -> Source {
@@ -328,7 +350,7 @@ fn fit(tex: Vec2, area: Rect) -> Rect {
 }
 
 fn to_texture(ctx: &egui::Context, name: String, img: &image::RgbaImage) -> TextureHandle {
-    let color = ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+    let color = ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], &tseva_develop::display::convert_rgba(img.as_raw()));
     ctx.load_texture(name, color, TextureOptions::LINEAR)
 }
 
@@ -404,7 +426,8 @@ impl TsevaApp {
         // The catalog last used (File > Open / New Catalog), else the default one.
         let catalog_path = catalogs::recent(&data_dir).into_iter().find(|p| p.is_file()).unwrap_or_else(|| data_dir.join("catalog.sqlite"));
         catalogs::remember(&data_dir, &catalog_path);
-        let catalog = Catalog::open(&catalog_path).expect("cannot open catalog");
+        let rel = reliability::State::start(&data_dir);
+        let (catalog, recovery) = reliability::open_checked(&catalog_path, &data_dir);
         let cache = Arc::new(ThumbCache::new(data_dir.join("thumbs")));
         let loader = Loader::new(cc.egui_ctx.clone(), cache, DISPLAY_EDGE);
         let last = catalog.setting("last_folder").ok().flatten().map(PathBuf::from);
@@ -492,6 +515,7 @@ impl TsevaApp {
             export_dialog: None,
             export_settings: export::ExportSettings::load(&data_dir),
             theme_choice: crate::theme::saved(&data_dir),
+            colour: colour::Colour::load(&data_dir),
             menu_actions: Vec::new(),
             test_click: 0,
             lens_defaults: lens_defaults::load(&data_dir),
@@ -510,6 +534,8 @@ impl TsevaApp {
             reference_id: None,
             importer: None,
             catalog_dialog: None,
+            lr_import: None,
+            rel,
             focus: Default::default(),
             confirm_remove: None,
             last_sync: None,
@@ -523,7 +549,9 @@ impl TsevaApp {
             find: find::FindState::new(&data_dir),
             merge: Default::default(),
             mag: None,
+            cmp: Default::default(),
         };
+        app.rel.recovery = recovery;
         if let Some(f) = start_folder.or(last).filter(|f| f.is_dir()) {
             app.open_folder(&cc.egui_ctx, f);
         }
@@ -532,6 +560,7 @@ impl TsevaApp {
 
     fn screenshot_hook(&mut self, ctx: &egui::Context) {
         let mode = std::env::var("TSEVA_SCREENSHOT_VIEW").unwrap_or_default();
+        self.reliability_screenshot(&mode);
         self.video_screenshot_setup(&mode, self.shot.as_ref().map_or(0, |s| s.1));
         if mode == "cull" && self.shot.as_ref().is_some_and(|s| s.1 == 5) && self.selected.is_some() {
             self.choose_best(); // as if the button was pressed
@@ -559,6 +588,7 @@ impl TsevaApp {
         if mode == "export" && self.shot.as_ref().is_some_and(|s| s.1 == 5) && self.selected.is_some() {
             self.open_export_dialog();
         }
+        self.lr_shot_setup(ctx, &mode, self.shot.as_ref().map_or(0, |s| s.1));
         if mode == "catalog-new" && self.shot.as_ref().is_some_and(|s| s.1 == 5) {
             self.open_catalog_dialog(false);
             if let Some(d) = &mut self.catalog_dialog {
@@ -746,10 +776,12 @@ impl TsevaApp {
         let frame_now = self.shot.as_ref().map_or(0, |s| s.1);
         let find_ready = self.find_screenshot(ctx, &mode, frame_now);
         let develop_ready = develop_ready || self.merge_screenshot(&mode);
+        let cmp_ready = self.cmp_screenshot(&mode, self.shot.as_ref().map_or(0, |s| s.1));
         let magnets_ready = self.magnets_screenshot(ctx, &mode, self.shot.as_ref().map_or(0, |s| s.1));
+        let lr_ready = self.lr_shot_ready(&mode);
         let Some((path, frames, requested)) = &mut self.shot else { return };
         if *frames == 5 && self.selected.is_some() && mode != "" {
-            if mode == "cull" || find_ready.is_some() || mode.starts_with("magnets") {
+            if mode == "cull" || find_ready.is_some() || cmp_ready.is_some() || mode.starts_with("magnets") {
             } else {
                 self.view = View::Loupe;
             }
@@ -770,10 +802,12 @@ impl TsevaApp {
                 View::Develop => false, // decided below
                 View::Import => self.importer.as_ref().is_some_and(|i| !i.busy() && !i.files.is_empty()) && *frames > 120,
                 View::Magnets => magnets_ready,
+                View::Compare | View::Survey => false,
             };
         let culling = mode == "cull" && (self.analyzer.is_some() || !self.best_only);
-        let limit = if mode == "cull" || find_ready.is_some() { 60_000 } else if mode.starts_with("develop-lensblur") || mode.starts_with("develop-remove-gen") || mode.starts_with("develop-masks-") { 6_000 } else { 600 };
-        let loaded = (loaded && find_ready.is_none() && !mode.starts_with("merge")) || develop_ready || find_ready == Some(true);
+        let limit = if mode == "cull" || find_ready.is_some() || mode.contains("cull") { 60_000 } else if mode.starts_with("develop-lensblur") || mode.starts_with("develop-remove-gen") || mode.starts_with("develop-masks-") { 6_000 } else { 600 };
+        let loaded = (loaded && find_ready.is_none() && cmp_ready.is_none() && !mode.starts_with("merge")) || develop_ready || find_ready == Some(true) || cmp_ready == Some(true);
+        let loaded = loaded && (!mode.starts_with("lrcat") || lr_ready);
         // "view-menu" / "develop-menu": right-click the middle of the window once loaded.
         let wants_menu = mode.ends_with("-menu");
         if wants_menu && loaded && self.test_click == 0 {
@@ -955,8 +989,17 @@ impl TsevaApp {
 
     /// Applies an edit to the selected photo, saves it, then refilters.
     fn edit(&mut self, f: impl FnOnce(&Catalog, &mut ImageRecord) -> Result<(), tseva_catalog::DbError>) {
-        let Some(pos) = self.selected_pos() else { return };
-        let idx = self.visible[pos];
+        let cmp = self.cmp_target();
+        let (pos, idx) = match cmp {
+            Some(id) => match self.records.iter().position(|r| r.id == id) {
+                Some(i) => (0, i),
+                None => return,
+            },
+            None => {
+                let Some(pos) = self.selected_pos() else { return };
+                (pos, self.visible[pos])
+            }
+        };
         let before = self.marks_at(idx);
         if let Err(e) = f(&self.catalog, &mut self.records[idx]) {
             self.status = format!("Could not save: {e}");
@@ -965,6 +1008,10 @@ impl TsevaApp {
         let after = self.marks_at(idx);
         let r = &self.records[idx];
         self.history.push(history::describe(before, after, &r.file_name), vec![history::Change { id: r.id, before, after }]);
+        // Compare and Survey keep every photo shown; the grid is refiltered when they close.
+        if cmp.is_some() {
+            return;
+        }
         let was_visible_after = self.passes_idx(idx);
         if self.auto_advance && was_visible_after {
             self.move_by(1);
@@ -1024,6 +1071,7 @@ impl TsevaApp {
                     Key::Home => Action::First,
                     Key::End => Action::Last,
                     _ if *repeat => continue,
+                    Key::C if modifiers.shift && !modifiers.alt => Action::Compare,
                     Key::R if modifiers.shift && !modifiers.alt => Action::Reference,
                     Key::F if modifiers.shift && !modifiers.alt => Action::ToggleFocus,
                     Key::Y if modifiers.alt && !modifiers.shift => Action::SplitViewVertical,
@@ -1052,6 +1100,10 @@ impl TsevaApp {
                     Key::G | Key::Escape => Action::Grid,
                     Key::E | Key::Enter => Action::Loupe,
                     Key::C => Action::Cull,
+                    Key::N => Action::Survey,
+                    Key::L => Action::Cmp(compare::CmpCmd::Lock),
+                    Key::F => Action::Cmp(compare::CmpCmd::Faces),
+                    Key::Delete | Key::Backspace => Action::Cmp(compare::CmpCmd::Remove),
                     Key::D => Action::Develop,
                     Key::Backslash => Action::BeforeAfter,
                     Key::Y => Action::SplitView,
@@ -1104,6 +1156,21 @@ impl TsevaApp {
     fn apply(&mut self, ctx: &egui::Context, a: Action) {
         match a {
             Action::Find(f) => self.run_find_action(ctx, f),
+            Action::Compare => self.open_compare(),
+            Action::Survey => self.open_survey(),
+            Action::Cmp(c) => self.cmp_cmd(c),
+            // Inside Compare and Survey the arrows, S and Shift+mark work on the photos shown.
+            Action::Next(inner) if self.in_compare_views() => {
+                self.apply(ctx, *inner);
+                self.cmp_advance();
+            }
+            Action::Move(d) if self.view == View::Compare => self.cmp_cmd(compare::CmpCmd::Step(d)),
+            Action::Move(d) if self.view == View::Survey => self.cmp_move_focus(d, 0),
+            Action::Row(d) if self.view == View::Survey => self.cmp_move_focus(0, d),
+            Action::Row(d) if self.view == View::Compare => self.cmp_cmd(if d < 0 { compare::CmpCmd::MakeSelect } else { compare::CmpCmd::Swap }),
+            Action::ToggleStack if self.view == View::Compare => self.cmp_cmd(compare::CmpCmd::Swap),
+            Action::First | Action::Last if self.in_compare_views() => {}
+            Action::Zoom(z) if self.in_compare_views() => self.cmp_zoom(z),
             // Esc in the grid ends a search or a person's photos.
             Action::Grid if self.view == View::Grid && !self.find.people.open && (self.find.ranked.is_some() || self.find.bar || self.find.people.source.is_some()) => self.end_search(),
             Action::Next(inner) => {
@@ -1336,10 +1403,14 @@ impl TsevaApp {
                     }
                 }
                 self.commit_develop();
+                let prev_view = self.view;
                 self.view = match self.view {
                     View::Loupe | View::Develop if !matches!(self.return_view, View::Loupe | View::Develop) => self.return_view,
                     _ => View::Grid,
                 };
+                if matches!(prev_view, View::Compare | View::Survey) {
+                    self.cmp_leave();
+                }
                 self.zoomed = false;
                 self.scroll_to_selected = true;
             }
@@ -1386,6 +1457,16 @@ impl TsevaApp {
                         }
                         Kind::Display => {
                             self.displays.insert(done.id, to_texture(ctx, name, &img));
+                        }
+                        Kind::Tile => {
+                            if self.in_compare_views() && self.cmp.wants(done.id) {
+                                self.cmp.keep_tile(done.id, to_texture(ctx, name, &img));
+                            }
+                        }
+                        Kind::Full if self.in_compare_views() => {
+                            if self.cmp.wants(done.id) {
+                                self.cmp.keep_full(done.id, to_texture(ctx, name, &img));
+                            }
                         }
                         Kind::Full => {
                             if self.selected == Some(done.id) {
@@ -1775,6 +1856,9 @@ impl eframe::App for TsevaApp {
             crate::theme::set_light(ctx, light);
             title_bar(frame, !light);
         }
+        if self.colour.tick(frame) {
+            self.refresh_photo_colours();
+        }
         self.poll_import();
         self.receive_images(ctx);
         self.poll_analysis();
@@ -1785,6 +1869,7 @@ impl eframe::App for TsevaApp {
         self.poll_find(ctx);
         self.recompute_groups();
         self.autosave(ctx);
+        self.reliability_ui(ctx);
         if self.view != View::Magnets {
             for a in Self::collect_actions(ctx) {
                 self.apply(ctx, a);
@@ -1794,6 +1879,11 @@ impl eframe::App for TsevaApp {
             self.apply(ctx, a);
         }
         self.video_upkeep();
+        if self.in_compare_views() {
+            self.cmp_sync_selected();
+        } else if self.cmp.has_textures() {
+            self.cmp.release();
+        }
 
         if self.status != self.status_seen {
             self.status_seen = self.status.clone();
@@ -1801,6 +1891,7 @@ impl eframe::App for TsevaApp {
         }
         let bar = |m: i8| egui::Frame::new().fill(theme::panel()).inner_margin(egui::Margin::symmetric(10, m));
         egui::Panel::top("header").frame(bar(5)).show(root, |ui| self.header(ctx, ui));
+        self.reliability_banner(ctx, root);
         if self.view == View::Grid && self.show_filter_bar {
             egui::Panel::top("filterbar")
                 .frame(egui::Frame::new().fill(theme::ui(Color32::from_rgb(34, 34, 36))).inner_margin(egui::Margin::symmetric(10, 5)))
@@ -1872,6 +1963,8 @@ impl eframe::App for TsevaApp {
                     self.cull_view(ui);
                 } else if self.view == View::Develop {
                     self.develop_view(ui);
+                } else if self.in_compare_views() {
+                    self.cmp_view(ui);
                 } else {
                     self.loupe(ui);
                 }
@@ -1955,6 +2048,7 @@ impl TsevaApp {
                     ui.close();
                 }
             }
+            self.colour_menu(ui);
         });
     }
 }

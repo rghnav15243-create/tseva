@@ -429,7 +429,7 @@ impl MagnetsUi {
                         .iter()
                         .enumerate()
                         .map(|(i, img)| {
-                            let c = ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+                            let c = ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], &tseva_develop::display::convert_rgba(img.as_raw()));
                             ctx.load_texture(format!("magnet-{slot}-{i}"), c, TextureOptions::LINEAR)
                         })
                         .collect();

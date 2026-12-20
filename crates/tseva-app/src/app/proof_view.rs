@@ -27,7 +27,9 @@ struct ViewState {
     monitor_warning: bool,
     preview: Preview,
     /// The table for `settings` (or why it couldn't be made).
-    proof: Option<(ProofSettings, Result<Arc<Proof>, String>)>,
+    proof: Option<(ProofSettings, u64, Result<Arc<Proof>, String>)>,
+    /// The last render came out in the monitor's own colour (soft proof with a monitor profile).
+    native: bool,
     /// HDR histogram of the last full render, with its headroom.
     hist: Option<([Vec<u32>; 4], f32)>,
 }
@@ -40,6 +42,7 @@ static STATE: LazyLock<Mutex<ViewState>> = LazyLock::new(|| {
         monitor_warning: false,
         preview: Preview::ToneMapped,
         proof: None,
+        native: false,
         hist: None,
     })
 });
@@ -50,11 +53,18 @@ fn state() -> std::sync::MutexGuard<'static, ViewState> {
 
 impl ViewState {
     fn table(&mut self) -> Option<Arc<Proof>> {
-        if self.proof.as_ref().is_none_or(|(s, _)| *s != self.settings) {
-            self.proof = Some((self.settings.clone(), Proof::new(&self.settings).map(Arc::new)));
+        let generation = tseva_develop::display::generation();
+        if self.proof.as_ref().is_none_or(|(s, g, _)| *s != self.settings || *g != generation) {
+            self.proof = Some((self.settings.clone(), generation, Proof::new(&self.settings).map(Arc::new)));
         }
-        self.proof.as_ref().and_then(|(_, r)| r.as_ref().ok().cloned())
+        self.proof.as_ref().and_then(|(_, _, r)| r.as_ref().ok().cloned())
     }
+}
+
+/// True when the last render is already in the monitor's colour (soft proofing with the
+/// monitor profile): showing it must skip the display transform.
+pub(super) fn native() -> bool {
+    state().native
 }
 
 /// S in the Edit view.
@@ -82,6 +92,7 @@ pub(super) fn background() -> Option<Color32> {
 /// Renders `img` with `p` into `out` (8-bit RGBA) as the Edit view shows it: plain, soft
 /// proofed, or the HDR display. `region`: (x0, y0, w, h) of the output (zoomed in), else all.
 fn render_any(img: &Linear, p: &Params, region: Option<(u32, u32, u32, u32)>, out: &mut [u8]) {
+    state().native = false;
     let hdr_on = hdr::is_on(p);
     let (proof_on, preview) = {
         let s = state();
@@ -137,7 +148,10 @@ fn proofed(px: &[f32], out: &mut [u8]) {
         (s.table(), s.dest_warning, s.monitor_warning)
     };
     match table {
-        Some(t) => t.apply(px, out, dest, monitor),
+        Some(t) => {
+            state().native = t.native;
+            t.apply(px, out, dest, monitor)
+        }
         None => proof::monitor_warning(px, out, monitor),
     }
 }
@@ -279,7 +293,7 @@ pub(super) fn panel(ui: &mut egui::Ui, d: &mut DevState) -> bool {
             changed |= ui.checkbox(&mut s.dest_warning, "Destination gamut").on_hover_text("Colours the destination can't show, in red").changed();
             changed |= ui.checkbox(&mut s.monitor_warning, "Monitor gamut").on_hover_text("Colours this screen (sRGB) can't show, in blue").changed();
         });
-        if let Some((_, Err(e))) = &s.proof {
+        if let Some((_, _, Err(e))) = &s.proof {
             widgets::dim_text(ui, format!("Couldn't use this profile: {e}"));
         }
         if ui.button("Create Proof Copy").on_hover_text("A virtual copy to adjust for this output").clicked() {

@@ -344,7 +344,9 @@ impl MagnetsUi {
             let stale = self.crop.tex.as_ref().is_none_or(|t| t.0 != pk || t.1 != crop.rot || t.2 != crop.flip);
             if stale {
                 let img = render::orient(&ph.img, &crop);
-                let c = ColorImage::from_rgb([img.width() as usize, img.height() as usize], img.as_raw());
+                let mut shown = img.as_raw().clone();
+                tseva_develop::display::apply_rgb(&mut shown);
+                let c = ColorImage::from_rgb([img.width() as usize, img.height() as usize], &shown);
                 self.crop.tex = Some((pk, crop.rot, crop.flip, ctx.load_texture("magnet-crop-live", c, TextureOptions::LINEAR)));
             }
             if let Some((_, _, _, tex)) = &self.crop.tex {

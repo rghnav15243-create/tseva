@@ -104,7 +104,7 @@ pub(super) struct MergeUi {
 }
 
 fn to_color_image(w: usize, h: usize, rgba: &[u8]) -> ColorImage {
-    ColorImage::from_rgba_unmultiplied([w, h], rgba)
+    ColorImage::from_rgba_unmultiplied([w, h], &tseva_develop::display::convert_rgba(rgba))
 }
 
 impl TsevaApp {

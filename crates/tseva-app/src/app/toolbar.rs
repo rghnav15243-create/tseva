@@ -218,7 +218,10 @@ impl TsevaApp {
     }
 
     pub(super) fn toolbar(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        let sel = self.selected_pos().and_then(|p| self.record_at(p)).cloned();
+        let sel = match self.cmp_target() {
+            Some(id) => self.cmp_record(id).cloned(),
+            None => self.selected_pos().and_then(|p| self.record_at(p)).cloned(),
+        };
         let has_sel = sel.is_some();
         let (rating, flag, label) = sel.as_ref().map(|r| (r.rating, r.flag, r.color_label)).unwrap_or((0, Flag::None, ColorLabel::None));
         let mut actions = Vec::new();
@@ -246,6 +249,12 @@ impl TsevaApp {
                 }
                 if icon_button(ui, Icon::Single, "Single photo (E)", self.view == View::Loupe, None).clicked() {
                     actions.push(Action::Loupe);
+                }
+                if icon_button(ui, Icon::Side, "Compare two photos side by side (Shift+C)", self.view == View::Compare, None).clicked() {
+                    actions.push(if self.view == View::Compare { Action::Grid } else { Action::Compare });
+                }
+                if icon_button(ui, Icon::Survey, "Survey: all selected photos together (N)", self.view == View::Survey, None).clicked() {
+                    actions.push(if self.view == View::Survey { Action::Grid } else { Action::Survey });
                 }
             }
             widgets::vline(ui);
@@ -319,8 +328,8 @@ impl TsevaApp {
                         ui.spacing_mut().slider_width = 110.0;
                         ui.add(egui::Slider::new(&mut self.thumb_size, 100.0..=400.0).show_value(false)).on_hover_text("Thumbnail size (Ctrl + wheel)");
                     }
-                    View::Loupe | View::Develop => {
-                        if self.view == View::Loupe && icon_button(ui, Icon::Focus, "Show focus point (Shift+F)", self.focus.on, None).clicked() {
+                    View::Loupe | View::Develop | View::Compare | View::Survey => {
+                        if self.view != View::Develop && icon_button(ui, Icon::Focus, "Show focus point (Shift+F)", self.focus.on, None).clicked() {
                             actions.push(Action::ToggleFocus);
                         }
                         if icon_button(ui, Icon::Plus, "Zoom in (Ctrl +)", false, None).clicked() {
@@ -332,7 +341,7 @@ impl TsevaApp {
                         if ui.add(egui::Button::new(RichText::new("1:1").size(12.0)).frame(false)).on_hover_text("Actual pixels (Z)").clicked() {
                             actions.push(Action::Zoom(ZoomRequest::To(1.0)));
                         }
-                        if icon_button(ui, Icon::Fit, "Fit (Ctrl+0)", !self.zoomed, None).clicked() {
+                        if icon_button(ui, Icon::Fit, "Fit (Ctrl+0)", !self.zoomed && !self.in_compare_views(), None).clicked() {
                             actions.push(Action::Zoom(ZoomRequest::Fit));
                         }
                     }

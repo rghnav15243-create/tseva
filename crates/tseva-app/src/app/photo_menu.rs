@@ -8,6 +8,8 @@ use eframe::egui::Stroke;
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum PhotoCmd {
     Edit,
+    Compare,
+    Survey,
     Rate(u8),
     Flag(Flag),
     Label(ColorLabel),
@@ -21,6 +23,7 @@ pub(super) enum PhotoCmd {
     Explorer,
     Export,
     RemoveFromCatalog,
+    RestoreFromBackup,
     Focus,
     AddToCollection(i64),
     NewCollection,
@@ -67,6 +70,10 @@ impl TsevaApp {
         let video = self.is_video_id(id);
         if self.view != View::Develop {
             ui.add_enabled_ui(!video, |ui| item(ui, "Edit", "D", PhotoCmd::Edit)).response.on_disabled_hover_text(super::video::NO_EDIT);
+            ui.add_enabled_ui(self.visible.len() > 1, |ui| {
+                item(ui, "Compare", "Shift+C", PhotoCmd::Compare);
+                item(ui, if n > 1 { "Survey Selected" } else { "Survey" }, "N", PhotoCmd::Survey);
+            });
             ui.separator();
         }
         ui.menu_button(format!("Rating{many}"), |ui| {
@@ -171,6 +178,9 @@ impl TsevaApp {
         item(ui, focus, "Shift+F", PhotoCmd::Focus);
         item(ui, "Find Similar Photos", "", PhotoCmd::FindSimilar);
         item(ui, "Show in Explorer", "", PhotoCmd::Explorer);
+        if id > 0 && self.view != View::Develop {
+            item(ui, "Restore from Backup…", "", PhotoCmd::RestoreFromBackup);
+        }
         item(ui, &format!("Export{many}…"), "Ctrl+Shift+E", PhotoCmd::Export);
         ui.separator();
         item(ui, &format!("Remove from Catalog{many}…"), "", PhotoCmd::RemoveFromCatalog);
@@ -186,6 +196,8 @@ impl TsevaApp {
         }
         match cmd {
             PhotoCmd::Edit => self.apply(ctx, Action::Develop),
+            PhotoCmd::Compare => self.apply(ctx, Action::Compare),
+            PhotoCmd::Survey => self.apply(ctx, Action::Survey),
             PhotoCmd::Rate(r) => self.apply(ctx, Action::Rate(r)),
             PhotoCmd::Flag(f) => self.apply(ctx, Action::SetFlag(f)),
             PhotoCmd::Label(l) => self.apply(ctx, Action::Color(l)),
@@ -218,6 +230,7 @@ impl TsevaApp {
             }
             PhotoCmd::Export => self.apply(ctx, Action::Export),
             PhotoCmd::Focus => self.focus.on = !self.focus.on,
+            PhotoCmd::RestoreFromBackup => self.open_photo_restore(id),
             PhotoCmd::RemoveFromCatalog => self.confirm_remove = Some(self.selection()),
             PhotoCmd::AddToCollection(c) => {
                 let sel = self.selection();

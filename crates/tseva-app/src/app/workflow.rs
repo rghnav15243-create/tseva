@@ -980,7 +980,7 @@ impl TsevaApp {
                 let (w, h) = tseva_develop::output_size(&img, &params);
                 let mut buf = vec![0u8; (w * h * 4) as usize];
                 tseva_develop::render(&img, &params, &mut buf);
-                ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &buf)
+                ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &tseva_develop::display::convert_rgba(&buf))
             });
             let _ = tx.send(img);
             ctx.request_repaint();

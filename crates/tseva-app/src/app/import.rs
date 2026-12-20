@@ -5,6 +5,7 @@
 use super::*;
 use crate::widgets;
 use tseva_cull::Analysis;
+use tseva_catalog::transfer::{Journal, TransferMode};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -358,11 +359,11 @@ impl TsevaApp {
         let progress = Arc::new(AtomicUsize::new(0));
         let total = chosen.len();
         let (tx, rx) = channel();
-        let (cat_path, ctx, prog) = (self.catalog_path.clone(), self.egui_ctx.clone(), progress.clone());
+        let (cat_path, ctx, prog, data_dir) = (self.catalog_path.clone(), self.egui_ctx.clone(), progress.clone(), self.data_dir.clone());
         std::thread::spawn(move || {
             let res = (|| -> Result<ImportDone, String> {
                 let mut cat = Catalog::open(&cat_path).map_err(|e| e.to_string())?;
-                let mut moved = Vec::new();
+                let mut plan: Vec<(PathBuf, PathBuf)> = Vec::new();
                 let mut seq: HashMap<String, u32> = HashMap::new();
                 for f in &chosen {
                     let to = match mode {
@@ -391,37 +392,28 @@ impl TsevaApp {
                             } else {
                                 f.name.clone()
                             };
-                            let to = dir.join(name);
-                            if to.exists() && std::fs::metadata(&to).map(|m| m.len()).ok() == Some(f.size) {
-                                // Already copied earlier.
-                            } else if mode == Mode::Move {
-                                if std::fs::rename(&f.path, &to).is_err() {
-                                    std::fs::copy(&f.path, &to).map_err(|e| e.to_string())?;
-                                    let _ = std::fs::remove_file(&f.path);
-                                }
-                            } else {
-                                std::fs::copy(&f.path, &to).map_err(|e| format!("{}: {e}", f.name))?;
-                            }
-                            to
+                            dir.join(name)
                         }
                     };
-                    moved.push((f.path.clone(), to));
-                    prog.fetch_add(1, Ordering::Relaxed);
-                    ctx.request_repaint();
+                    plan.push((f.path.clone(), to));
                 }
-                let dests: Vec<PathBuf> = moved.iter().map(|m| m.1.clone()).collect();
-                cat.include_files(&dests).map_err(|e| e.to_string())?;
-                if mode == Mode::Add {
-                    // Photos you left out stay out when the folder is read again.
-                    cat.exclude_files(&left_out).map_err(|e| e.to_string())?;
-                }
-                let mut folders: Vec<PathBuf> = dests.iter().filter_map(|p| p.parent().map(Path::to_path_buf)).collect();
-                folders.sort();
-                folders.dedup();
-                for f in &folders {
-                    // Just the photos chosen: each folder on its own, never its subfolders.
-                    cat.import_folder_with(f, false, &|_, _| {}).map_err(|e| e.to_string())?;
-                }
+                // Copy and Move are written down first and every file is checked after it is
+                // copied (size and hash); a Move removes the original only after that. If
+                // TSEVA stops half way, the next start offers to resume or roll back.
+                let moved = if mode == Mode::Add {
+                    plan.clone()
+                } else {
+                    let tmode = if mode == Mode::Move { TransferMode::Move } else { TransferMode::Copy };
+                    let mut journal = Journal::create(&data_dir.join("journals"), tmode, &cat_path, &plan).map_err(|e| format!("couldn't start the import record: {e}"))?;
+                    let done = journal.run(&|n| {
+                        prog.store(n, Ordering::Relaxed);
+                        ctx.request_repaint();
+                    })?;
+                    let folders = register_import(&mut cat, &done, &[])?;
+                    journal.finish();
+                    return Ok(ImportDone { folders, moved: done });
+                };
+                let folders = register_import(&mut cat, &moved, &left_out)?;
                 Ok(ImportDone { folders, moved })
             })();
             let _ = tx.send(res);
@@ -694,4 +686,22 @@ impl TsevaApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }
+}
+
+/// Lets freshly transferred files into a catalog and reads their folders; returns the
+/// folders. `left_out` are photos that stay out when their folder is read again.
+pub(super) fn register_import(cat: &mut Catalog, moved: &[(PathBuf, PathBuf)], left_out: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let dests: Vec<PathBuf> = moved.iter().map(|m| m.1.clone()).collect();
+    cat.include_files(&dests).map_err(|e| e.to_string())?;
+    if !left_out.is_empty() {
+        cat.exclude_files(left_out).map_err(|e| e.to_string())?;
+    }
+    let mut folders: Vec<PathBuf> = dests.iter().filter_map(|p| p.parent().map(Path::to_path_buf)).collect();
+    folders.sort();
+    folders.dedup();
+    for f in &folders {
+        // Just the photos chosen: each folder on its own, never its subfolders.
+        cat.import_folder_with(f, false, &|_, _| {}).map_err(|e| e.to_string())?;
+    }
+    Ok(folders)
 }

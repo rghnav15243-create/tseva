@@ -8,6 +8,8 @@ description = "SQLite photo catalog for TSEVA"
 [dependencies]
 tseva-raw = { path = "../tseva-raw" }
 tseva-cull = { path = "../tseva-cull" }
+tseva-develop = { path = "../tseva-develop" }
+blake3 = "1"
 rusqlite = { version = "0.44", features = ["bundled"] }
 
 [dev-dependencies]

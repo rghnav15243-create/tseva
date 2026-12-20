@@ -785,7 +785,10 @@ impl TsevaApp {
                 if let Some(buf) = image::RgbaImage::from_raw(w as u32, h as u32, bytes) {
                     let _ = buf.save(&path);
                 }
-                ctx2.send_viewport_cmd(egui::ViewportCommand::Close);
+                // TSEVA_SCREENSHOT_STAY=1 keeps the window open for hands-on testing.
+                if std::env::var_os("TSEVA_SCREENSHOT_STAY").is_none() {
+                    ctx2.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
                 ctx2.request_repaint();
             });
         }

@@ -689,9 +689,10 @@ pub fn render(spec: &Spec, photo: Option<&RgbImage>, w_px: u32, h_px: u32, q: Qu
         match &l.kind {
             // More placeholders show the same photo.
             Kind::Photo { radius } => {
-                if spec.part == Part::All {
-                    // The n-th photo area after the first shows the n-th extra photo, if given.
-                    let nth = spec.layers[..i].iter().filter(|p| p.visible && matches!(p.kind, Kind::Photo { .. })).count().saturating_sub(1);
+                // The n-th photo area after the first shows the n-th extra photo, if given.
+                // The editor's frame pieces draw given extras too, so a collage shows them live.
+                let nth = spec.layers[..i].iter().filter(|p| p.visible && matches!(p.kind, Kind::Photo { .. })).count().saturating_sub(1);
+                if spec.part == Part::All || spec.extras.get(nth).is_some_and(|k| !k.path.is_empty()) {
                     match spec.extras.get(nth).and_then(|k| extra_photo(k, w_px.max(h_px))) {
                         Some(p) => {
                             let o = orient(&p, &Crop::default());

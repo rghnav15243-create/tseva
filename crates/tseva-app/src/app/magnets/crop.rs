@@ -13,12 +13,17 @@ use super::{MagnetsUi, Tab, EDITOR_SLOT};
 use crate::theme;
 use crate::widgets;
 
+/// What is carried when a photo is dragged from the strip onto a photo area.
+struct PhotoDrag(u64);
+
 #[derive(Default)]
 pub struct CropState {
     pub photo: Option<(PhotoKey, Arc<Photo>)>,
     pub asked: Option<PhotoKey>,
     tex: Option<(PhotoKey, u8, bool, egui::TextureHandle)>,
     pub show_faces: bool,
+    /// Screenshot hook: start a photo drag from this magnet.
+    pub demo_drag: Option<u64>,
 }
 
 impl MagnetsUi {
@@ -39,11 +44,21 @@ impl MagnetsUi {
         if self.cur.is_none() {
             self.cur = order.first().copied();
         }
+        if let Some(u) = self.crop.demo_drag.take() {
+            egui::DragAndDrop::set_payload(ctx, PhotoDrag(u));
+        }
         egui::Panel::right("magnets_crop_panel")
             .resizable(false)
             .exact_size(300.0)
             .frame(egui::Frame::new().fill(theme::panel()).inner_margin(egui::Margin { left: 14, right: 12, top: 8, bottom: 4 }))
             .show(root, |ui| egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.crop_panel(ui, &order)));
+        if let Some(uid) = self.cur.filter(|u| self.photo_areas(*u).len() >= 2) {
+            egui::Panel::bottom("magnets_crop_strip")
+                .resizable(false)
+                .exact_size(112.0)
+                .frame(egui::Frame::new().fill(theme::panel()).inner_margin(egui::Margin { left: 12, right: 12, top: 6, bottom: 6 }))
+                .show(root, |ui| self.photo_strip(ctx, ui, uid, &order));
+        }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::bg()).inner_margin(8.0)).show(root, |ui| {
             let Some(uid) = self.cur.filter(|u| self.project.index(*u).is_some()) else {
                 ui.centered_and_justified(|ui| widgets::dim_text(ui, "No magnet to crop. Add photos first."));
@@ -97,43 +112,98 @@ impl MagnetsUi {
         }
     }
 
+    /// The photo areas of the magnet's frame, in mm, in order. The first shows the magnet's
+    /// own photo; area n after it shows `extra[n - 1]`.
+    pub(super) fn photo_areas(&self, uid: u64) -> Vec<(f32, f32, f32, f32)> {
+        let Some(m) = self.project.get(uid) else { return Vec::new() };
+        let size = self.project.settings_of(m).size();
+        self.frame_of(m)
+            .map(|f| render::scale_frame(f, size))
+            .map(|ls| ls.into_iter().filter(|l| l.visible && matches!(l.kind, super::project::Kind::Photo { .. })).map(|l| (l.x, l.y, l.w, l.h)).collect())
+            .unwrap_or_default()
+    }
+
+    /// Put another magnet's photo into photo area `n` (1 = the second area) of `uid`.
+    fn set_extra(&mut self, uid: u64, n: usize, src: u64) {
+        if src == uid || n == 0 {
+            return;
+        }
+        let Some(photo) = self.project.get(src).map(|s| (s.path.clone(), s.edit.clone())) else { return };
+        if let Some(m) = self.project.get_mut(uid) {
+            while m.extra.len() < n {
+                m.extra.push((String::new(), String::new()));
+            }
+            m.extra[n - 1] = photo;
+        }
+        self.touch(uid);
+        self.changed("Photo area");
+    }
+
     /// For a frame with several photo areas: pick the photos for the areas after the first.
     fn extra_photos(&mut self, ui: &mut egui::Ui, uid: u64) {
-        let Some(m) = self.project.get(uid) else { return };
-        let areas = self.frame_of(m).map_or(0, |f| f.layers.iter().filter(|l| l.visible && matches!(l.kind, super::project::Kind::Photo { .. })).count());
+        let areas = self.photo_areas(uid).len();
         if areas < 2 {
             return;
         }
         ui.add_space(8.0);
         ui.label(egui::RichText::new("Photo areas").strong().color(theme::text()));
-        widgets::dim_text(ui, "Select photos on the Magnets tab, then press Use selected.");
+        widgets::dim_text(ui, "Drag a photo from the strip below onto an area, here or on the magnet. Or select photos on the Magnets tab and press Use selected.");
         let others: Vec<u64> = self.sel.iter().copied().filter(|u| *u != uid).collect();
+        let dragging = egui::DragAndDrop::has_payload_of_type::<PhotoDrag>(ui.ctx());
         for n in 1..areas {
             let cur = self.project.get(uid).and_then(|m| m.extra.get(n - 1).cloned()).filter(|e| !e.0.is_empty());
-            ui.horizontal(|ui| {
-                let label = cur.as_ref().map(|e| std::path::Path::new(&e.0).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()).unwrap_or_else(|| "same photo".into());
-                ui.label(format!("Area {}: {label}", n + 1));
-                if ui.add_enabled(others.len() >= n, egui::Button::new("Use selected").small()).on_hover_text("The next selected photo goes here").clicked() {
-                    if let Some(src) = others.get(n - 1).and_then(|u| self.project.get(*u)).map(|s| (s.path.clone(), s.edit.clone())) {
+            let frame = egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(4, 2))
+                .corner_radius(5.0)
+                .stroke(if dragging { Stroke::new(1.0, theme::ACCENT) } else { Stroke::NONE });
+            let (_, dropped) = ui.dnd_drop_zone::<PhotoDrag, _>(frame, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let label = cur.as_ref().map(|e| std::path::Path::new(&e.0).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()).unwrap_or_else(|| "same photo".into());
+                    ui.label(format!("Area {}: {label}", n + 1));
+                    if ui.add_enabled(others.len() >= n, egui::Button::new("Use selected").small()).on_hover_text("The next selected photo goes here").clicked() {
+                        if let Some(src) = others.get(n - 1) {
+                            self.set_extra(uid, n, *src);
+                        }
+                    }
+                    if cur.is_some() && ui.small_button("Clear").clicked() {
                         if let Some(m) = self.project.get_mut(uid) {
-                            while m.extra.len() < n {
-                                m.extra.push((String::new(), String::new()));
-                            }
-                            m.extra[n - 1] = src;
+                            m.extra[n - 1] = (String::new(), String::new());
                         }
                         self.touch(uid);
                         self.changed("Photo area");
                     }
-                }
-                if cur.is_some() && ui.small_button("Clear").clicked() {
-                    if let Some(m) = self.project.get_mut(uid) {
-                        m.extra[n - 1] = (String::new(), String::new());
-                    }
-                    self.touch(uid);
-                    self.changed("Photo area");
+                });
+            });
+            if let Some(d) = dropped {
+                self.set_extra(uid, n, d.0);
+            }
+        }
+    }
+
+    /// The other magnets as thumbnails to drag onto the photo areas.
+    fn photo_strip(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, uid: u64, order: &[u64]) {
+        widgets::dim_text(ui, "Drag a photo onto a photo area");
+        let ppp = ctx.pixels_per_point();
+        let h = ui.available_height().max(40.0);
+        egui::ScrollArea::horizontal().auto_shrink([false, false]).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                for &u in order.iter().filter(|u| **u != uid) {
+                    let Some(m) = self.project.get(u) else { continue };
+                    let (mw, mh) = self.project.settings_of(m).size();
+                    let size = vec2(h * mw / mh, h);
+                    let name = m.name.clone();
+                    let tex = self.preview(u, (size.x * ppp).ceil() as u32, Prio::Grid).map(|t| t.hs[0].id());
+                    let r = ui.dnd_drag_source(egui::Id::unique(("magnet-photo-drag", u)), PhotoDrag(u), |ui| {
+                        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                        match tex {
+                            Some(t) => ui.painter().image(t, rect, super::super::UV, Color32::WHITE),
+                            None => ui.painter().rect_filled(rect, 4.0, Color32::from_gray(60)),
+                        }
+                    });
+                    r.response.on_hover_text(name).on_hover_cursor(egui::CursorIcon::Grab);
                 }
             });
-        }
+        });
     }
 
     pub fn edit_crop(&mut self, uid: u64, label: &str, f: impl FnOnce(&mut Crop)) {
@@ -252,7 +322,7 @@ impl MagnetsUi {
             let sig = {
                 use std::hash::{Hash, Hasher};
                 let mut h = std::collections::hash_map::DefaultHasher::new();
-                format!("{:?}{:?}{:?}{:?}", spec.layers, spec.size, spec.bleed, (&spec.name, &spec.date, &spec.event, spec.bg)).hash(&mut h);
+                format!("{:?}{:?}{:?}{:?}{:?}", spec.layers, spec.size, spec.bleed, (&spec.name, &spec.date, &spec.event, spec.bg), spec.extras).hash(&mut h);
                 px.hash(&mut h);
                 self.rev_global.hash(&mut h);
                 h.finish()
@@ -346,6 +416,36 @@ impl MagnetsUi {
             let f = (1.0 + scroll * 0.0015) * pinch;
             if (f - 1.0).abs() > 1e-4 && !crop.fit && !crop.stretch {
                 self.edit_crop(uid, "Zoom", |c| c.zoom = (c.zoom * f).clamp(1.0, 6.0));
+            }
+        }
+        // Empty extra areas print the magnet's own photo; say so, and invite a drop.
+        let areas = self.photo_areas(uid);
+        let extra = self.project.get(uid).map(|m| m.extra.clone()).unwrap_or_default();
+        for (n, a) in areas.iter().enumerate().skip(1) {
+            if extra.get(n - 1).is_none_or(|e| e.0.is_empty()) {
+                let r = Rect::from_min_max(to_screen(a.0, a.1), to_screen(a.0 + a.2, a.1 + a.3));
+                p.rect_filled(r, 2.0, Color32::from_gray(225));
+                p.add(egui::Shape::dashed_line(&[r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()], Stroke::new(1.0, Color32::from_gray(150)), 5.0, 4.0));
+                p.text(r.center() - vec2(0.0, 9.0), Align2::CENTER_CENTER, format!("Area {}", n + 1), FontId::proportional(14.0), Color32::from_gray(90));
+                p.text(r.center() + vec2(0.0, 9.0), Align2::CENTER_CENTER, "Prints photo 1 until you drag one here", FontId::proportional(11.5), Color32::from_gray(110));
+            }
+        }
+        // Dropping a photo from the strip onto one of the other photo areas.
+        if egui::DragAndDrop::has_payload_of_type::<PhotoDrag>(ctx) {
+            let pointer = ctx.pointer_latest_pos();
+            let mut over = None;
+            for (n, a) in areas.iter().enumerate().skip(1) {
+                let r = Rect::from_min_max(to_screen(a.0, a.1), to_screen(a.0 + a.2, a.1 + a.3));
+                let hot = pointer.is_some_and(|q| r.contains(q));
+                if hot {
+                    over = Some(n);
+                }
+                p.rect_filled(r, 2.0, theme::ACCENT.gamma_multiply(if hot { 0.75 } else { 0.45 }));
+                p.rect_stroke(r, 2.0, Stroke::new(if hot { 2.0 } else { 1.0 }, theme::ACCENT), egui::StrokeKind::Inside);
+                p.text(r.center(), Align2::CENTER_CENTER, format!("Drop for area {}", n + 1), FontId::proportional(15.0), Color32::WHITE);
+            }
+            if let (Some(n), Some(d)) = (over, resp.dnd_release_payload::<PhotoDrag>()) {
+                self.set_extra(uid, n, d.0);
             }
         }
         // Where the picture's safe area and numbers are.

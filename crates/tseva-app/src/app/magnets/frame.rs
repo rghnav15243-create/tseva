@@ -25,6 +25,8 @@ pub struct FrameState {
     pub id: Option<u64>,
     pub layer: Option<usize>,
     drag: Option<Drag>,
+    /// The other layers moving with a Move drag, with where each started.
+    drag_group: Vec<(usize, f32, f32)>,
     guides: Vec<(bool, f32)>,
     /// More layers selected along with `layer` (Ctrl+click in the list).
     multi: Vec<usize>,
@@ -294,6 +296,20 @@ impl MagnetsUi {
         }
         if dup {
             self.duplicate_layer();
+        }
+        // Ctrl+A selects every visible, unlocked layer; Escape clears the selection.
+        let (all, esc) = ctx.input(|i| (i.modifiers.command && i.key_pressed(egui::Key::A), i.key_pressed(egui::Key::Escape)));
+        if all {
+            if let Some(f) = self.cur_frame() {
+                let v: Vec<usize> = f.layers.iter().enumerate().filter(|(_, l)| l.visible && !l.locked).map(|(i, _)| i).collect();
+                let keep = self.frame.layer.filter(|i| v.contains(i)).or(v.first().copied());
+                self.frame.multi = v.into_iter().filter(|i| Some(*i) != keep).collect();
+                self.frame.layer = keep;
+            }
+        }
+        if esc {
+            self.frame.layer = None;
+            self.frame.multi.clear();
         }
     }
 
@@ -1311,7 +1327,47 @@ impl MagnetsUi {
                 }
             }
         }
-        // Press: grab a handle, else the layer under the pointer.
+        // The smallest visible layer under the point among `cands`, so full-frame borders and
+        // sparkles don't swallow clicks meant for the text or photo on them; ties go to the first.
+        let smallest = |cands: &mut dyn Iterator<Item = usize>, o: egui::Pos2| -> Option<usize> {
+            cands.filter(|&i| frame.layers.get(i).is_some_and(|l| l.visible && rect_of(l).contains(o))).min_by(|&a, &b| {
+                let (la, lb) = (&frame.layers[a], &frame.layers[b]);
+                (la.w * la.h).total_cmp(&(lb.w * lb.h))
+            })
+        };
+        let near_handle = |o: egui::Pos2| {
+            sel.filter(|i| !frame.layers[*i].locked).is_some_and(|i| {
+                let r = rect_of(&frame.layers[i]);
+                HANDLES.iter().any(|(hx, hy)| pos2(r.min.x + hx * r.width(), r.min.y + hy * r.height()).distance(o) < 9.0)
+            })
+        };
+        // Press: settle the selection at once, so a drag right after moves what is selected.
+        // Ctrl or Shift adds or removes the layer under the pointer, as in the layer list.
+        if resp.hovered() && ui.input(|i| i.pointer.primary_pressed()) {
+            if let Some(o) = ui.input(|i| i.pointer.press_origin().or(i.pointer.interact_pos())).filter(|o| !near_handle(*o)) {
+                // The smallest layer under the pointer, so full-frame borders and sparkles
+                // don't swallow clicks meant for the text or photo on them; ties go to the top one.
+                let hit = smallest(&mut (0..frame.layers.len()).rev(), o);
+                if ui.input(|i| i.modifiers.command || i.modifiers.shift) {
+                    if let Some(h) = hit {
+                        if self.frame.layer == Some(h) {
+                            self.frame.layer = if self.frame.multi.is_empty() { None } else { Some(self.frame.multi.remove(0)) };
+                        } else if let Some(p) = self.frame.multi.iter().position(|x| *x == h) {
+                            self.frame.multi.remove(p);
+                        } else if self.frame.layer.is_none() {
+                            self.frame.layer = Some(h);
+                        } else {
+                            self.frame.multi.push(h);
+                        }
+                    }
+                } else {
+                    // Pressing inside a selected layer keeps the selection, even where others overlap it.
+                    let inside = smallest(&mut self.frame.layer.into_iter().chain(self.frame.multi.iter().copied()), o);
+                    self.select_on_canvas(&frame, inside.or(hit));
+                }
+            }
+        }
+        // Drag: a handle resizes; inside a selected layer moves the whole selection.
         if resp.drag_started() {
             if let Some(o) = ui.input(|i| i.pointer.press_origin()) {
                 let mut drag = None;
@@ -1326,12 +1382,15 @@ impl MagnetsUi {
                     }
                 }
                 if drag.is_none() {
-                    let hit = (0..frame.layers.len()).rev().find(|&i| frame.layers[i].visible && rect_of(&frame.layers[i]).contains(o));
-                    let target = if sel.is_some_and(|i| rect_of(&frame.layers[i]).contains(o)) { sel } else { hit };
-                    self.frame.layer = target;
+                    let target = smallest(&mut self.frame.layer.into_iter().chain(self.frame.multi.iter().copied()), o);
+                    if target.is_some() {
+                        self.select_on_canvas(&frame, target);
+                    }
+                    self.frame.drag_group.clear();
                     if let Some(i) = target.filter(|i| !frame.layers[*i].locked) {
                         let l = &frame.layers[i];
                         drag = Some(Drag::Move { origin: o, orig: (l.x, l.y, l.w, l.h) });
+                        self.frame.drag_group = self.frame.multi.iter().filter(|j| **j != i && frame.layers.get(**j).is_some_and(|l| !l.locked)).map(|j| (*j, frame.layers[*j].x, frame.layers[*j].y)).collect();
                     }
                 }
                 self.frame.drag = drag;
@@ -1406,17 +1465,39 @@ impl MagnetsUi {
                 }
                 self.frame.guides = guides;
                 if let Some(r) = result {
-                    self.edit_layer("Move layer", |l| (l.x, l.y, l.w, l.h) = r);
+                    let group = std::mem::take(&mut self.frame.drag_group);
+                    if let (Drag::Move { orig: (x, y, ..), .. }, false) = (d, group.is_empty()) {
+                        let (gx, gy) = (r.0 - x, r.1 - y);
+                        let main = self.frame.layer;
+                        self.edit_frame("Move layers", |fr| {
+                            if let Some(l) = main.and_then(|i| fr.layers.get_mut(i)) {
+                                (l.x, l.y, l.w, l.h) = r;
+                            }
+                            for (j, ox, oy) in &group {
+                                if let Some(l) = fr.layers.get_mut(*j) {
+                                    (l.x, l.y) = (ox + gx, oy + gy);
+                                }
+                            }
+                        });
+                    } else {
+                        self.edit_layer("Move layer", |l| (l.x, l.y, l.w, l.h) = r);
+                    }
+                    self.frame.drag_group = group;
                 }
                 ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
             }
         }
         if resp.drag_stopped() {
             self.frame.drag = None;
+            self.frame.drag_group.clear();
         }
-        if resp.clicked() && !resp.dragged() {
-            if let Some(o) = resp.interact_pointer_pos() {
-                self.frame.layer = (0..frame.layers.len()).rev().find(|&i| frame.layers[i].visible && rect_of(&frame.layers[i]).contains(o));
+        // A plain click (no drag) inside a multi-selection narrows it to the layer clicked.
+        if resp.clicked() && !self.frame.multi.is_empty() && !ui.input(|i| i.modifiers.command || i.modifiers.shift) {
+            if let Some(o) = resp.interact_pointer_pos().filter(|o| !near_handle(*o)) {
+                let hit = smallest(&mut (0..frame.layers.len()).rev(), o);
+                self.frame.layer = None;
+                self.frame.multi.clear();
+                self.select_on_canvas(&frame, hit);
             }
         }
         for (vertical, v) in &self.frame.guides {
@@ -1461,6 +1542,32 @@ impl MagnetsUi {
                 }
             }
         });
+    }
+}
+
+impl MagnetsUi {
+    /// Canvas selection: a layer already in the selection keeps the selection (so a group
+    /// drag moves all of it); a grouped layer brings its whole group; others select alone.
+    fn select_on_canvas(&mut self, frame: &Frame, target: Option<usize>) {
+        let Some(t) = target else {
+            self.frame.layer = None;
+            self.frame.multi.clear();
+            return;
+        };
+        if self.frame.layer == Some(t) {
+            return;
+        }
+        if let Some(p) = self.frame.multi.iter().position(|x| *x == t) {
+            self.frame.multi.remove(p);
+            if let Some(old) = self.frame.layer {
+                self.frame.multi.push(old);
+            }
+            self.frame.layer = Some(t);
+            return;
+        }
+        self.frame.layer = Some(t);
+        let g = frame.layers.get(t).map_or(0, |l| l.group);
+        self.frame.multi = if g > 0 { (0..frame.layers.len()).filter(|j| *j != t && frame.layers[*j].group == g).collect() } else { Vec::new() };
     }
 }
 

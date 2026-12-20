@@ -1036,7 +1036,7 @@ impl MagnetsUi {
         self.switch_project(p);
         self.tab = match mode {
             "magnets-frame" | "magnets-frame-template" | "magnets-frame-import" | "magnets-frame-editor" => Tab::Frames,
-            "magnets-crop" => Tab::Crop,
+            "magnets-crop" | "magnets-crop-collage" | "magnets-crop-drop" => Tab::Crop,
             "magnets-layout" | "magnets-layout-tile" | "magnets-layout-puzzle" | "magnets-layout-shape" => Tab::Print,
             m if m.starts_with("magnets-event") => Tab::Event,
             _ => Tab::Grid,
@@ -1094,6 +1094,19 @@ impl MagnetsUi {
         }
         self.sel = self.project.magnets.iter().take(2).map(|m| m.uid).collect();
         self.cur = self.project.magnets.get(1).map(|m| m.uid);
+        if mode == "magnets-crop-collage" || mode == "magnets-crop-drop" {
+            if let Some(t) = templates::multi().into_iter().find(|f| f.name.starts_with("Collage")) {
+                let id = self.lib.add(t);
+                let other = self.project.magnets.get(2).map(|m| (m.path.clone(), m.edit.clone()));
+                if let (Some(m), Some(o)) = (self.project.magnets.get_mut(1), other) {
+                    m.frame = Some(id);
+                    m.extra = vec![o];
+                }
+            }
+            if mode == "magnets-crop-drop" {
+                self.crop.demo_drag = self.project.magnets.get(3).map(|m| m.uid);
+            }
+        }
         if event {
             self.demo_event(mode);
         }

@@ -430,6 +430,11 @@ impl Catalog {
         (cond, [key, prefix])
     }
 
+    /// Tells the app that edits were stored through another connection.
+    pub fn touch_edits(&self) {
+        self.edit_gen.set(self.edit_gen.get() + 1);
+    }
+
     /// Changes whenever any photo's edit is stored.
     pub fn edit_generation(&self) -> u64 {
         self.edit_gen.get()

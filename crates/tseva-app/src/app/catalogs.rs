@@ -54,7 +54,7 @@ pub(super) fn remember(data_dir: &Path, path: &Path) {
     write_entries(data_dir, &list);
 }
 
-fn set_name(data_dir: &Path, path: &Path, name: &str) {
+pub(super) fn set_name(data_dir: &Path, path: &Path, name: &str) {
     let mut list = entries(data_dir);
     match list.iter_mut().find(|e| e.0 == path) {
         Some(e) => e.1 = name.to_string(),
@@ -467,6 +467,10 @@ impl TsevaApp {
                 act = Some("open");
                 ui.close();
             }
+            if ui.button("Import Lightroom Catalog…").on_hover_text("Bring photos, ratings, keywords, collections and edits over from a .lrcat").clicked() {
+                act = Some("lrcat");
+                ui.close();
+            }
             // Every catalog you've opened, the open one ticked.
             let mut all: Vec<PathBuf> = recent(&self.data_dir).into_iter().filter(|p| p.is_file() || *p == self.catalog_path).collect();
             if !all.contains(&self.catalog_path) {
@@ -521,6 +525,7 @@ impl TsevaApp {
             Some("new") => self.open_catalog_dialog(false),
             Some("settings") => self.open_catalog_dialog(true),
             Some("open") => self.open_catalog(ctx),
+            Some("lrcat") => self.open_lr_import(),
             Some("folder") => self.pick_folder(ctx),
             Some("backup") => self.back_up_catalog(),
             Some("show") => {
@@ -537,6 +542,7 @@ impl TsevaApp {
             }
         }
         self.catalog_dialog_ui(ctx);
+        self.lr_import_ui(ctx);
     }
 }
 

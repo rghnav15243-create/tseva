@@ -23,6 +23,7 @@ mod sync;
 mod crop;
 mod masks;
 mod catalogs;
+mod lr_import;
 mod import;
 mod photo_menu;
 mod workflow;
@@ -290,6 +291,8 @@ pub struct TsevaApp {
     /// The Import tab, made when first opened.
     importer: Option<import::ImportUi>,
     catalog_dialog: Option<catalogs::CatalogDialog>,
+    /// Import Lightroom Catalog… dialog.
+    lr_import: Option<lr_import::LrImportUi>,
     focus: photo_menu::FocusCache,
     confirm_remove: Option<Vec<i64>>,
     /// Before-settings of the last sync, for undo.
@@ -504,6 +507,7 @@ impl TsevaApp {
             reference_id: None,
             importer: None,
             catalog_dialog: None,
+            lr_import: None,
             focus: Default::default(),
             confirm_remove: None,
             last_sync: None,
@@ -553,6 +557,7 @@ impl TsevaApp {
         if mode == "export" && self.shot.as_ref().is_some_and(|s| s.1 == 5) && self.selected.is_some() {
             self.open_export_dialog();
         }
+        self.lr_shot_setup(ctx, &mode, self.shot.as_ref().map_or(0, |s| s.1));
         if mode == "catalog-new" && self.shot.as_ref().is_some_and(|s| s.1 == 5) {
             self.open_catalog_dialog(false);
             if let Some(d) = &mut self.catalog_dialog {
@@ -768,6 +773,7 @@ impl TsevaApp {
         let culling = mode == "cull" && (self.analyzer.is_some() || !self.best_only);
         let limit = if mode == "cull" || find_ready.is_some() { 60_000 } else if mode.starts_with("develop-lensblur") || mode.starts_with("develop-remove-gen") || mode.starts_with("develop-masks-") { 6_000 } else { 600 };
         let loaded = (loaded && find_ready.is_none() && !mode.starts_with("merge")) || develop_ready || find_ready == Some(true);
+        let loaded = loaded && (!mode.starts_with("lrcat") || self.lr_shot_ready(&mode));
         // "view-menu" / "develop-menu": right-click the middle of the window once loaded.
         let wants_menu = mode.ends_with("-menu");
         if wants_menu && loaded && self.test_click == 0 {

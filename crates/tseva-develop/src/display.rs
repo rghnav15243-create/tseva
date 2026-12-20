@@ -44,7 +44,7 @@ impl DisplayProfile {
         }
         Ok(p)
     }
-    fn open(&self) -> Result<Profile, String> {
+    pub(crate) fn open(&self) -> Result<Profile, String> {
         Profile::new_icc(&self.data).map_err(|e| e.to_string())
     }
 }

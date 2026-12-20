@@ -147,6 +147,16 @@ fn smooth_upscale(src: &[u8], w: u32, h: u32, tw: u32, th: u32) -> Vec<u8> {
     out
 }
 
+/// Photo pixels as the monitor should get them: through the display transform, unless the
+/// render is already in the monitor's colour (soft proofing with the monitor profile).
+fn shown(buf: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if super::proof_view::native() {
+        std::borrow::Cow::Borrowed(buf)
+    } else {
+        tseva_develop::display::convert_rgba(buf)
+    }
+}
+
 fn clip_marked(px: &[u8], on: bool) -> std::borrow::Cow<'_, [u8]> {
     if !on {
         return std::borrow::Cow::Borrowed(px);
@@ -533,7 +543,7 @@ impl TsevaApp {
                 let (w, h) = tseva_develop::output_size(src, &bp);
                 d.split.buf.resize((w * h * 4) as usize, 0);
                 tseva_develop::render(src, &bp, &mut d.split.buf);
-                let color = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &d.split.buf);
+                let color = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &tseva_develop::display::convert_rgba(&d.split.buf));
                 match &mut d.split.tex {
                     Some(t) => t.set(color, TextureOptions::LINEAR),
                     None => d.split.tex = Some(ctx.load_texture("develop-before", color, TextureOptions::LINEAR)),
@@ -556,7 +566,7 @@ impl TsevaApp {
                 d.canvas = None;
             }
             d.hist = Some(crate::widgets::Histogram::from_rgba(&d.buf));
-            let color = ColorImage::from_rgba_unmultiplied([d.buf_dims.0 as usize, d.buf_dims.1 as usize], &clip_marked(&d.buf, d.clipping && !d.before));
+            let color = ColorImage::from_rgba_unmultiplied([d.buf_dims.0 as usize, d.buf_dims.1 as usize], &shown(&clip_marked(&d.buf, d.clipping && !d.before)));
             match &mut d.tex {
                 Some(t) => t.set(color, TextureOptions::LINEAR),
                 None => d.tex = Some(ctx.load_texture(format!("develop-{}", d.id), color, TextureOptions::LINEAR)),
@@ -815,7 +825,7 @@ impl TsevaApp {
                 let (w, h) = (fx1 - fx0, fy1 - fy0);
                 d.zbuf.resize((w * h * 4) as usize, 0);
                 super::proof_view::render_region(&src, &params, fx0, fy0, w, h, &mut d.zbuf);
-                let marked = clip_marked(&d.zbuf, d.clipping && !d.before);
+                let marked = shown(&clip_marked(&d.zbuf, d.clipping && !d.before));
                 let color = match up {
                     Some((tw, th)) => ColorImage::from_rgba_unmultiplied([tw as usize, th as usize], &smooth_upscale(&marked, w, h, tw, th)),
                     None => ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &marked),
@@ -873,8 +883,8 @@ impl TsevaApp {
                         d.split.zbuf.resize((w * h * 4) as usize, 0);
                         tseva_develop::render_region(&bsrc, &bp, bx0, by0, w, h, &mut d.split.zbuf);
                         let color = match up {
-                            Some((tw, th)) => ColorImage::from_rgba_unmultiplied([tw as usize, th as usize], &smooth_upscale(&d.split.zbuf, w, h, tw, th)),
-                            None => ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &d.split.zbuf),
+                            Some((tw, th)) => ColorImage::from_rgba_unmultiplied([tw as usize, th as usize], &smooth_upscale(&tseva_develop::display::convert_rgba(&d.split.zbuf), w, h, tw, th)),
+                            None => ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &tseva_develop::display::convert_rgba(&d.split.zbuf)),
                         };
                         let opts = TextureOptions::LINEAR;
                         match &mut d.split.ztex {
@@ -1719,7 +1729,7 @@ impl TsevaApp {
     pub(super) fn poll_edited_thumbs(&mut self) {
         let Some(rx) = &self.edited_thumb_rx else { return };
         while let Ok((id, w, h, buf)) = rx.try_recv() {
-            let color = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &buf);
+            let color = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &tseva_develop::display::convert_rgba(&buf));
             let tex = self.egui_ctx.load_texture(format!("edited-{id}"), color, TextureOptions::LINEAR);
             self.edited_thumbs.insert(id, tex);
         }
@@ -1730,7 +1740,7 @@ fn render_texture(ctx: &egui::Context, img: &Linear, p: &Params, name: String) -
     let (w, h) = tseva_develop::output_size(img, p);
     let mut buf = vec![0u8; (w * h * 4) as usize];
     tseva_develop::render(img, p, &mut buf);
-    let color = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &buf);
+    let color = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &tseva_develop::display::convert_rgba(&buf));
     ctx.load_texture(name, color, TextureOptions::LINEAR)
 }
 

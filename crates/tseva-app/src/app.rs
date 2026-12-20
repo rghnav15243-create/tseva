@@ -324,7 +324,7 @@ fn fit(tex: Vec2, area: Rect) -> Rect {
 }
 
 fn to_texture(ctx: &egui::Context, name: String, img: &image::RgbaImage) -> TextureHandle {
-    let color = ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+    let color = ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], &tseva_develop::display::convert_rgba(img.as_raw()));
     ctx.load_texture(name, color, TextureOptions::LINEAR)
 }
 

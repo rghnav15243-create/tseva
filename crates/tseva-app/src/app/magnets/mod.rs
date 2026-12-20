@@ -874,16 +874,18 @@ impl MagnetsUi {
     pub fn settings_ui(&mut self, ui: &mut egui::Ui, s: &mut Settings) -> bool {
         let mut changed = false;
         let before = s.clone();
-        ui.horizontal(|ui| {
-            let cur = project::PRESETS.iter().find(|p| (p.1 == s.w && p.2 == s.h) || (p.1 == s.h && p.2 == s.w)).map(|p| p.0).unwrap_or("Custom");
-            egui::ComboBox::from_id_salt("mag_preset").width(120.0).selected_text(cur).show_ui(ui, |ui| {
-                for p in project::PRESETS {
-                    if ui.selectable_label(cur == p.0, p.0).clicked() {
-                        (s.w, s.h) = (p.1, p.2);
-                    }
+        // The preset names are long ("7.4 × 10.5 cm (8 per A4)"): a row of their own, so the
+        // panel never grows wider than the window gives it.
+        let cur = project::PRESETS.iter().find(|p| (p.1 == s.w && p.2 == s.h) || (p.1 == s.h && p.2 == s.w)).map(|p| p.0).unwrap_or("Custom");
+        egui::ComboBox::from_id_salt("mag_preset").width((ui.available_width() - 8.0).max(120.0)).selected_text(cur).show_ui(ui, |ui| {
+            for p in project::PRESETS {
+                if ui.selectable_label(cur == p.0, p.0).clicked() {
+                    (s.w, s.h) = (p.1, p.2);
                 }
-                let _ = ui.selectable_label(cur == "Custom", "Custom");
-            });
+            }
+            let _ = ui.selectable_label(cur == "Custom", "Custom");
+        });
+        ui.horizontal(|ui| {
             ui.selectable_value(&mut s.landscape, false, "Portrait");
             ui.selectable_value(&mut s.landscape, true, "Landscape");
         });

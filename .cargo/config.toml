@@ -2,3 +2,8 @@
 # Windows 260-character path limit (the linker fails with LNK1104). Build elsewhere.
 [build]
 target-dir = "C:/Users/User/.cache/lumen-target"
+
+# x86-64-v2 (SSE4.2, POPCNT): every PC that runs Windows 11 24H2 has it (Intel since 2008,
+# AMD since 2011). Newer instructions (AVX2, AVX-512) are picked at run time where they pay off.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-cpu=x86-64-v2"]

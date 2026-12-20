@@ -6,6 +6,8 @@ license.workspace = true
 description = "Developer tool: inspect, preview, decode and benchmark RAW files"
 
 [dependencies]
+# Faster than the Windows heap when many threads allocate at once (decode, render, AI).
+mimalloc = { version = "0.1", default-features = false }
 tseva-develop = { path = "../tseva-develop" }
 tseva-raw = { path = "../tseva-raw" }
 tseva-catalog = { path = "../tseva-catalog" }

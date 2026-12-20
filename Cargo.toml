@@ -13,5 +13,6 @@ license = "GPL-3.0-or-later"
 opt-level = 3
 
 [profile.release]
-lto = "thin"
+# Whole-program optimisation across all crates: a few percent faster everywhere.
+lto = "fat"
 codegen-units = 1

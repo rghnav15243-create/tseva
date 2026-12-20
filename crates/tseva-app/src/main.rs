@@ -51,6 +51,12 @@ fn gpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     use eframe::egui_wgpu::{WgpuSetup, WgpuSetupCreateNew};
     use tseva_develop::wgpu;
     let mut setup = WgpuSetupCreateNew::without_display_handle();
+    // Vulkan, DirectX 12 (Metal elsewhere) and OpenGL as the last resort; the best card and
+    // driver path for each vendor is picked below.
+    setup.instance_descriptor.backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY | wgpu::Backends::GL);
+    setup.native_adapter_selector = Some(std::sync::Arc::new(|adapters: &[wgpu::Adapter], surface: Option<&wgpu::Surface<'_>>| {
+        tseva_develop::pick_adapter(adapters, |a| surface.is_none_or(|s| a.is_surface_supported(s))).ok_or_else(|| "no usable graphics card".to_string())
+    }));
     setup.device_descriptor = std::sync::Arc::new(|adapter: &wgpu::Adapter| {
         let gl = adapter.get_info().backend == wgpu::Backend::Gl;
         let base = if gl { wgpu::Limits::downlevel_webgl2_defaults() } else { wgpu::Limits::default() };
@@ -68,6 +74,19 @@ fn gpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     });
     eframe::egui_wgpu::WgpuConfiguration { wgpu_setup: WgpuSetup::CreateNew(setup), ..Default::default() }
 }
+
+/// Hybrid laptops: ask the NVIDIA (Optimus) and AMD (PowerXpress) drivers to run TSEVA on the
+/// dedicated card. The drivers look these names up in the exe's export table (see build.rs).
+#[cfg(windows)]
+#[no_mangle]
+#[used]
+#[allow(non_upper_case_globals)]
+pub static NvOptimusEnablement: u32 = 1;
+#[cfg(windows)]
+#[no_mangle]
+#[used]
+#[allow(non_upper_case_globals)]
+pub static AmdPowerXpressRequestHighPerformance: u32 = 1;
 
 fn main() -> eframe::Result {
     let start_folder = std::env::args().nth(1).map(PathBuf::from);
@@ -90,3 +109,6 @@ fn main() -> eframe::Result {
         Box::new(move |cc| Ok(Box::new(app::TsevaApp::new(cc, data_dir(), start_folder)))),
     )
 }
+
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;

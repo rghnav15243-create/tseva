@@ -921,3 +921,6 @@ fn ai_try(raw: &Path, out: &Path, extra: &str) -> Result<()> {
     println!("dust: {} spots in {:?}: {:?}", dust.len(), t.elapsed(), &dust[..dust.len().min(5)]);
     Ok(())
 }
+
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;

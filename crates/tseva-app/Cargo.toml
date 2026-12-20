@@ -11,6 +11,8 @@ name = "tseva"
 path = "src/main.rs"
 
 [dependencies]
+# Faster than the Windows heap when many threads allocate at once (decode, render, AI).
+mimalloc = { version = "0.1", default-features = false }
 raw-window-handle = "0.6"
 tseva-catalog = { path = "../tseva-catalog" }
 tseva-preview = { path = "../tseva-preview" }

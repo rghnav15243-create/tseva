@@ -126,6 +126,62 @@ pub(crate) struct Gpu {
 
 static G: OnceLock<Option<Gpu>> = OnceLock::new();
 
+const NVIDIA: u32 = 0x10DE;
+const AMD: u32 = 0x1002;
+const INTEL: u32 = 0x8086;
+
+/// How good a graphics card and driver path is for this app; higher is better, `None` = never.
+///
+/// A dedicated card beats an integrated one (hybrid laptops: NVIDIA Optimus, AMD switchable
+/// graphics). Per vendor, the backend with the better driver and shader compiler wins: Vulkan on
+/// NVIDIA, AMD and Intel Arc; DirectX 12 on Intel integrated graphics, whose Vulkan driver is the
+/// less tested path. OpenGL is the last resort. `TSEVA_GPU_BACKEND=vulkan|dx12|gl` and
+/// `TSEVA_GPU_NAME=<part of the card's name>` override the choice.
+pub fn adapter_score(info: &wgpu::AdapterInfo) -> Option<i32> {
+    use wgpu::{Backend, DeviceType};
+    if info.device_type == DeviceType::Cpu {
+        return None; // a software renderer is slower than our own CPU code
+    }
+    let mut score = match info.device_type {
+        DeviceType::DiscreteGpu => 3000,
+        DeviceType::IntegratedGpu => 2000,
+        DeviceType::VirtualGpu => 1000,
+        _ => 500,
+    };
+    let integrated = info.device_type == DeviceType::IntegratedGpu;
+    score += match (info.vendor, info.backend) {
+        (INTEL, Backend::Dx12) if integrated => 30,
+        (INTEL, Backend::Vulkan) if integrated => 20,
+        (NVIDIA | AMD | INTEL, Backend::Vulkan) => 30,
+        (_, Backend::Dx12) => 20,
+        (_, Backend::Vulkan) => 25,
+        (_, Backend::Metal) => 30,
+        _ => 0, // GL
+    };
+    if let Ok(want) = std::env::var("TSEVA_GPU_BACKEND") {
+        let hit = match want.to_ascii_lowercase().as_str() {
+            "vulkan" | "vk" => info.backend == Backend::Vulkan,
+            "dx12" | "d3d12" | "directx" => info.backend == Backend::Dx12,
+            "gl" | "opengl" => info.backend == Backend::Gl,
+            _ => false,
+        };
+        if hit {
+            score += 10_000;
+        }
+    }
+    if let Ok(want) = std::env::var("TSEVA_GPU_NAME") {
+        if !want.is_empty() && info.name.to_lowercase().contains(&want.to_lowercase()) {
+            score += 20_000;
+        }
+    }
+    Some(score)
+}
+
+/// The best of `adapters` by [`adapter_score`] that `usable` accepts (e.g. can draw to the window).
+pub fn pick_adapter(adapters: &[wgpu::Adapter], usable: impl Fn(&wgpu::Adapter) -> bool) -> Option<wgpu::Adapter> {
+    adapters.iter().filter(|a| usable(a)).filter_map(|a| adapter_score(&a.get_info()).map(|s| (s, a))).max_by_key(|(s, _)| *s).map(|(_, a)| a.clone())
+}
+
 /// Shares an existing GPU connection (the app's window's) for the editing work, instead of
 /// opening a second one. Call before any editing; a later call has no effect.
 pub fn use_gpu(device: wgpu::Device, queue: wgpu::Queue, name: String) {
@@ -166,11 +222,9 @@ fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
 impl Gpu {
     fn new() -> Option<Self> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: wgpu::Backends::PRIMARY, ..wgpu::InstanceDescriptor::new_without_display_handle() });
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() })).ok()?;
+        let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::PRIMARY));
+        let adapter = pick_adapter(&adapters, |_| true)?;
         let info = adapter.get_info();
-        if info.device_type == wgpu::DeviceType::Cpu {
-            return None; // a software renderer would be slower than our own CPU code
-        }
         let lim = adapter.limits();
         let required_limits = wgpu::Limits {
             max_storage_buffer_binding_size: lim.max_storage_buffer_binding_size,
@@ -186,6 +240,10 @@ impl Gpu {
 
     fn from_device(device: wgpu::Device, queue: wgpu::Queue, name: String) -> Option<Self> {
         let lim = device.limits();
+        // OpenGL-level devices have no compute storage buffers: edit on the CPU, quietly.
+        if lim.max_storage_buffers_per_shader_stage < 4 || lim.max_compute_workgroup_size_x < 256 {
+            return None;
+        }
         let uniform = wgpu::BindGroupLayoutEntry {
             binding: 0,
             visibility: wgpu::ShaderStages::COMPUTE,

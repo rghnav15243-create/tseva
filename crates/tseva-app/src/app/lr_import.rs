@@ -116,6 +116,7 @@ impl TsevaApp {
                     *first = Some(r);
                 }
             }
+            c.opts.overwrite_existing = go; // the photos are in the catalog already
             start = go;
         }
         if start {
@@ -264,7 +265,7 @@ impl TsevaApp {
         let mut close = false;
         let mut start = false;
         let mut open_explorer: Option<PathBuf> = None;
-        egui::Modal::new(egui::Id::new("lr_import_dialog")).show(ctx, |u| {
+        egui::Modal::new(egui::Id::unique("lr_import_dialog")).show(ctx, |u| {
             u.set_width(600.0);
             u.label(RichText::new("Import Lightroom Catalog").size(18.0).strong());
             widgets::dim_text(u, file_name);
@@ -395,7 +396,7 @@ impl TsevaApp {
 /// it somewhere else when it isn't there (a new drive, a new letter).
 fn root_row(u: &mut egui::Ui, r: &LrRoot, relink: &mut Option<PathBuf>) {
     let shown = r.path.trim_end_matches('/').to_string();
-    u.add(egui::Label::new(shown).truncate());
+    u.add_sized([250.0, 18.0], egui::Label::new(shown).truncate());
     u.label(RichText::new(plural(r.photos, "photo", "photos")).color(theme::text_dim()));
     u.horizontal(|u| match relink {
         Some(new) => {

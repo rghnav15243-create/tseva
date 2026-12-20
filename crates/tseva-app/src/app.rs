@@ -746,6 +746,7 @@ impl TsevaApp {
         let find_ready = self.find_screenshot(ctx, &mode, frame_now);
         let develop_ready = develop_ready || self.merge_screenshot(&mode);
         let magnets_ready = self.magnets_screenshot(ctx, &mode, self.shot.as_ref().map_or(0, |s| s.1));
+        let lr_ready = self.lr_shot_ready(&mode);
         let Some((path, frames, requested)) = &mut self.shot else { return };
         if *frames == 5 && self.selected.is_some() && mode != "" {
             if mode == "cull" || find_ready.is_some() || mode.starts_with("magnets") {
@@ -773,7 +774,7 @@ impl TsevaApp {
         let culling = mode == "cull" && (self.analyzer.is_some() || !self.best_only);
         let limit = if mode == "cull" || find_ready.is_some() { 60_000 } else if mode.starts_with("develop-lensblur") || mode.starts_with("develop-remove-gen") || mode.starts_with("develop-masks-") { 6_000 } else { 600 };
         let loaded = (loaded && find_ready.is_none() && !mode.starts_with("merge")) || develop_ready || find_ready == Some(true);
-        let loaded = loaded && (!mode.starts_with("lrcat") || self.lr_shot_ready(&mode));
+        let loaded = loaded && (!mode.starts_with("lrcat") || lr_ready);
         // "view-menu" / "develop-menu": right-click the middle of the window once loaded.
         let wants_menu = mode.ends_with("-menu");
         if wants_menu && loaded && self.test_click == 0 {

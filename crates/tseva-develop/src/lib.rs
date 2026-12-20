@@ -35,6 +35,7 @@ mod dng;
 mod formats;
 pub mod hdr;
 pub mod proof;
+pub mod display;
 pub use dng::read_tags as read_tiff_tags;
 mod nafnet;
 pub use nafnet::{ai_denoise_available, denoise_planar, set_denoise_model};

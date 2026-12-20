@@ -108,13 +108,18 @@ pub struct Proof {
     out: Vec<f32>,
     /// The paper's colour on the monitor (sRGB, display values 0..1).
     pub paper: [f32; 3],
+    /// The table holds the monitor profile's own (encoded) values instead of linear sRGB.
+    pub native: bool,
 }
 
 impl Proof {
     pub fn new(s: &ProofSettings) -> Result<Proof, String> {
         let input = Profile::new_icc(&icc_profile(ColorSpace::ProPhoto)).map_err(|e| e.to_string())?;
         let proof = s.profile.open()?;
-        let monitor = Profile::new_srgb();
+        // The display end of the proof: the monitor's own profile when colour management is on.
+        let native_monitor = crate::display::active_profile().and_then(|p| p.open().ok());
+        let native = native_monitor.is_some();
+        let monitor = native_monitor.unwrap_or_else(Profile::new_srgb);
         let intent = match s.intent {
             RenderIntent::Perceptual => Intent::Perceptual,
             RenderIntent::Relative => Intent::RelativeColorimetric,
@@ -135,9 +140,11 @@ impl Proof {
         let mut color = vec![[0f32; 3]; grid.len()];
         t.transform_pixels(&grid, &mut color);
         // sRGB-encoded → linear (lcms float output is the encoded value, unbounded).
-        for c in &mut color {
-            for v in c.iter_mut() {
-                *v = crate::export::srgb_decode(*v);
+        if !native {
+            for c in &mut color {
+                for v in c.iter_mut() {
+                    *v = crate::export::srgb_decode(*v);
+                }
             }
         }
         // Gamut check: lcms replaces out-of-gamut colours by the alarm colour.
@@ -152,8 +159,8 @@ impl Proof {
         g.transform_pixels(&grid, &mut checked);
         let out = checked.iter().map(|c| if *c == alarm { 1.0 } else { 0.0 }).collect();
         let white = color[N * N * N - 1];
-        let paper = if s.paper_ink { white.map(|v| srgb_encode(v).clamp(0.0, 1.0)) } else { [1.0; 3] };
-        Ok(Proof { color, out, paper })
+        let paper = if s.paper_ink { white.map(|v| if native { v } else { srgb_encode(v) }.clamp(0.0, 1.0)) } else { [1.0; 3] };
+        Ok(Proof { color, out, paper, native })
     }
 
     /// Trilinear lookup of ProPhoto display values (0..1): (linear monitor colour, out of gamut 0..1).
@@ -192,7 +199,7 @@ impl Proof {
                 } else if monitor_warning && c.iter().any(|v| *v < -0.002 || *v > 1.002) {
                     [40, 110, 255]
                 } else {
-                    c.map(|v| (srgb_encode(v).clamp(0.0, 1.0) * 255.0 + 0.5) as u8)
+                    c.map(|v| (if self.native { v } else { srgb_encode(v) }.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)
                 };
                 o[..3].copy_from_slice(&rgb);
                 o[3] = 255;

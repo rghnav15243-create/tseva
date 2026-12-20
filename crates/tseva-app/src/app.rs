@@ -13,6 +13,7 @@ use tseva_preview::{Source, ThumbCache};
 
 use crate::loader::{Kind, Loader};
 
+mod colour;
 mod cull;
 mod toolbar;
 use crate::theme;
@@ -267,6 +268,8 @@ pub struct TsevaApp {
     lens_defaults: std::collections::HashMap<String, lens_defaults::LensValues>,
     /// Appearance: "dark", "light" or "system".
     theme_choice: String,
+    /// Monitor colour management (see colour.rs).
+    colour: colour::Colour,
     /// Actions picked in a right-click menu, run next frame like shortcuts.
     menu_actions: Vec<Action>,
     /// Screenshot test of the right-click menus: > 0 = draw the menu open, counting frames.
@@ -324,7 +327,7 @@ fn fit(tex: Vec2, area: Rect) -> Rect {
 }
 
 fn to_texture(ctx: &egui::Context, name: String, img: &image::RgbaImage) -> TextureHandle {
-    let color = ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+    let color = ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], &tseva_develop::display::convert_rgba(img.as_raw()));
     ctx.load_texture(name, color, TextureOptions::LINEAR)
 }
 
@@ -488,6 +491,7 @@ impl TsevaApp {
             export_dialog: None,
             export_settings: export::ExportSettings::load(&data_dir),
             theme_choice: crate::theme::saved(&data_dir),
+            colour: colour::Colour::load(&data_dir),
             menu_actions: Vec::new(),
             test_click: 0,
             lens_defaults: lens_defaults::load(&data_dir),
@@ -1769,6 +1773,9 @@ impl eframe::App for TsevaApp {
             crate::theme::set_light(ctx, light);
             title_bar(frame, !light);
         }
+        if self.colour.tick(frame) {
+            self.refresh_photo_colours();
+        }
         self.poll_import();
         self.receive_images(ctx);
         self.poll_analysis();
@@ -1948,6 +1955,7 @@ impl TsevaApp {
                     ui.close();
                 }
             }
+            self.colour_menu(ui);
         });
     }
 }

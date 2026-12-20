@@ -127,13 +127,48 @@ fn builtin() -> Vec<Preset> {
     ];
     LIST.iter()
         .map(|(folder, name, text)| (*folder, *name, *text, ""))
-        .chain(FILM.iter().map(|(name, note, text)| ("Film", *name, *text, *note)))
+        .chain(FILM.iter().map(|(name, note, text)| ("Film Simulations", *name, *text, *note)))
+        .chain(STOCKS.iter().map(|(name, note, text)| ("Film Stocks", *name, *text, *note)))
         .map(|(folder, name, text, note)| {
             let params = Params::from_text(text);
             Preset { name: name.into(), folder, groups: touched_groups(&params), params, file: None, iso: 0.0, versions: Vec::new(), note }
         })
         .collect()
 }
+
+/// Classic film stocks, colour negative, slide and black and white, in the spirit of the
+/// looks photographers recreate from them. TSEVA's own approximations, named on their own;
+/// the note says which film each follows. Not affiliated with the film makers.
+const STOCKS: [(&str, &str, &str); 14] = [
+    ("Portrait 160", "Soft, true skin and gentle contrast for people. After Kodak Portra 160",
+     "temp=3;contrast=-12;highlights=-15;shadows=10;saturation=-12;curve=0:0.03,0.25:0.26,0.75:0.76,1:0.98;hue.orange=-3;sat.orange=-5;lum.orange=5;hue.green=-8;sat.green=-15;sat.blue=-10;cg.hi.hue=40;cg.hi.sat=6;grain.amount=10;grain.size=20"),
+    ("Portrait 400", "Warm pastels, glowing skin, lifted shadows. After Kodak Portra 400",
+     "temp=6;contrast=-8;highlights=-25;shadows=15;saturation=-8;vibrance=5;curve=0:0.05,0.25:0.27,0.75:0.77,1:0.97;hue.red=4;hue.orange=-4;sat.orange=-4;lum.orange=8;hue.yellow=-8;hue.green=-15;sat.green=-20;lum.green=5;hue.blue=-6;sat.blue=-15;lum.blue=6;cg.sh.hue=200;cg.sh.sat=6;cg.hi.hue=40;cg.hi.sat=10;grain.amount=18;grain.size=26"),
+    ("Portrait 800", "Warmer, richer colour with visible grain. After Kodak Portra 800",
+     "temp=8;contrast=-3;highlights=-25;shadows=12;saturation=2;vibrance=8;curve=0:0.05,0.25:0.26,0.75:0.78,1:0.97;hue.orange=-3;lum.orange=6;hue.green=-12;sat.green=-12;sat.blue=-8;cg.hi.hue=40;cg.hi.sat=14;cg.sh.hue=30;cg.sh.sat=5;grain.amount=30;grain.size=35"),
+    ("Vivid 100", "Saturated, crisp colour with bold reds and blues. After Kodak Ektar 100",
+     "contrast=18;highlights=-10;blacks=-8;saturation=18;vibrance=10;curve=0:0,0.25:0.21,0.75:0.79,1:1;sat.red=15;hue.orange=-3;sat.orange=-4;sat.yellow=8;sat.green=8;hue.blue=-5;sat.blue=18;lum.blue=-12;grain.amount=6;grain.size=15"),
+    ("Gold 200", "Warm, golden everyday film with nostalgic yellows. After Kodak Gold 200",
+     "temp=12;tint=2;contrast=5;highlights=-15;shadows=8;saturation=5;curve=0:0.04,0.25:0.25,0.75:0.78,1:0.97;hue.red=5;sat.orange=6;hue.yellow=-6;sat.yellow=12;hue.green=-15;sat.green=-10;sat.blue=-12;cg.hi.hue=48;cg.hi.sat=16;grain.amount=20;grain.size=26"),
+    ("Everyday 400", "Punchy, warm consumer film with grain. After Kodak UltraMax 400",
+     "temp=8;contrast=12;highlights=-12;saturation=10;vibrance=5;curve=0:0.03,0.25:0.23,0.75:0.79,1:0.98;sat.red=10;sat.yellow=8;hue.green=-10;hue.blue=-4;sat.blue=5;cg.hi.hue=45;cg.hi.sat=10;grain.amount=28;grain.size=30"),
+    ("Slide 100", "Clean, cool slide film with deep blues. After Kodak Ektachrome E100",
+     "temp=-4;contrast=20;highlights=-12;blacks=-10;saturation=10;vibrance=8;curve=0:0,0.25:0.2,0.75:0.8,1:1;sat.orange=-4;sat.green=6;hue.aqua=5;sat.blue=15;lum.blue=-10;cg.sh.hue=220;cg.sh.sat=6"),
+    ("Classic Slide 64", "Rich reds, dense shadows, warm mid-century colour. After Kodachrome 64",
+     "temp=4;contrast=25;highlights=-15;shadows=-12;blacks=-12;saturation=8;curve=0:0,0.25:0.19,0.5:0.49,0.75:0.79,1:0.98;sat.red=20;lum.red=-8;hue.orange=-5;hue.yellow=-8;sat.yellow=10;hue.green=-12;sat.green=-8;lum.green=-8;hue.blue=-8;sat.blue=10;lum.blue=-15;cg.sh.hue=20;cg.sh.sat=6;grain.amount=8"),
+    ("Tungsten 800", "Cool, cinematic night colour with teal shadows. After CineStill 800T",
+     "temp=-18;tint=4;contrast=8;highlights=-20;shadows=10;saturation=-5;curve=0:0.04,0.25:0.24,0.75:0.78,1:0.98;hue.red=-6;sat.red=10;hue.orange=-6;sat.orange=-6;hue.aqua=-8;sat.blue=8;cg.sh.hue=195;cg.sh.sat=18;cg.hi.hue=30;cg.hi.sat=10;grain.amount=28;grain.size=35"),
+    ("Pastel 400", "Airy, bright pastels with minty greens. After Fujicolor Pro 400H",
+     "exposure=0.15;temp=-2;contrast=-15;highlights=-25;shadows=20;saturation=-15;curve=0:0.06,0.25:0.28,0.75:0.78,1:0.97;hue.orange=-3;lum.orange=6;hue.green=20;sat.green=-10;lum.green=8;hue.aqua=-5;sat.blue=-15;lum.blue=10;cg.sh.hue=160;cg.sh.sat=8;cg.hi.hue=50;cg.hi.sat=5;grain.amount=15;grain.size=22"),
+    ("Everyday Green 400", "Cool consumer film with a green cast and punch. After Fujicolor Superia 400",
+     "temp=-4;tint=-5;contrast=12;highlights=-10;saturation=6;curve=0:0.03,0.25:0.23,0.75:0.79,1:0.98;sat.red=8;hue.green=10;sat.green=10;hue.blue=-6;sat.blue=6;cg.sh.hue=150;cg.sh.sat=10;grain.amount=25;grain.size=28"),
+    ("Classic Mono 400", "Gritty, contrasty black and white. After Kodak Tri-X 400",
+     "bw=1;contrast=30;highlights=-10;shadows=-10;blacks=-10;clarity=12;bw.red=10;bw.blue=-15;curve=0:0,0.25:0.19,0.75:0.81,1:1;grain.amount=40;grain.size=30;grain.rough=65"),
+    ("Smooth Mono 100", "Fine-grained, smooth black and white. After Kodak T-Max 100",
+     "bw=1;contrast=12;highlights=-12;shadows=8;clarity=5;bw.orange=8;bw.blue=-8;curve=0:0.01,0.25:0.23,0.75:0.78,1:1;grain.amount=12;grain.size=12;grain.rough=30"),
+    ("Street Mono 400", "Classic, forgiving black and white with grain. After Ilford HP5 Plus",
+     "bw=1;contrast=18;highlights=-15;shadows=5;clarity=8;bw.red=5;bw.yellow=5;bw.blue=-10;curve=0:0.02,0.25:0.22,0.75:0.79,1:0.99;grain.amount=32;grain.size=28;grain.rough=55"),
+];
 
 /// Film looks in the spirit of Fujifilm's film simulations and the recipes photographers build
 /// from them: tone curve, colour mix, colour grading and grain. TSEVA's own approximations,
@@ -426,7 +461,7 @@ impl TsevaApp {
         let text = RichText::new("Presets").size(13.0);
         let resp = ui.add_sized([ui.available_width(), 26.0], egui::Button::new(text)).on_hover_text("TSEVA's looks and your own. Hover one to preview it on the photo");
         egui::Popup::menu(&resp).width(resp.rect.width()).show(|ui| {
-            for folder in ["Color", "Film", "B&W", "Effects", "Detail", "My Presets"] {
+            for folder in ["Color", "Film Simulations", "Film Stocks", "B&W", "Effects", "Detail", "My Presets"] {
                 let items: Vec<&Preset> = all.iter().filter(|p| p.folder == folder).collect();
                 if items.is_empty() {
                     continue;
@@ -488,7 +523,7 @@ impl TsevaApp {
                 ui.close();
             }
             ui.menu_button("Export", |ui| {
-                for folder in ["Color", "Film", "B&W", "Effects", "Detail", "My Presets"] {
+                for folder in ["Color", "Film Simulations", "Film Stocks", "B&W", "Effects", "Detail", "My Presets"] {
                     let items: Vec<&Preset> = all.iter().filter(|p| p.folder == folder).collect();
                     if items.is_empty() {
                         continue;
@@ -504,7 +539,7 @@ impl TsevaApp {
                 }
             });
             ui.menu_button("Export Folder", |ui| {
-                for folder in ["Color", "Film", "B&W", "Effects", "Detail", "My Presets"] {
+                for folder in ["Color", "Film Simulations", "Film Stocks", "B&W", "Effects", "Detail", "My Presets"] {
                     if all.iter().any(|p| p.folder == folder) && ui.button(folder).clicked() {
                         cmd = Some(PresetCmd::ExportFolder(folder.to_string()));
                         ui.close();
@@ -997,13 +1032,13 @@ mod tests {
     /// they set and a count of what was skipped.
     #[test]
     fn film_presets_use_only_real_settings() {
-        for (name, note, text) in FILM {
+        for (name, note, text) in FILM.iter().chain(STOCKS.iter()) {
             assert!(!note.is_empty(), "{name}");
             for kv in text.split(';') {
                 assert!(Params::from_text(kv) != Params::default(), "{name}: '{kv}' changes nothing");
             }
         }
-        assert_eq!(builtin().iter().filter(|p| p.folder == "Film").count(), FILM.len());
+        assert_eq!(builtin().iter().filter(|p| p.folder == "Film Simulations").count(), FILM.len());
     }
 
     #[test]

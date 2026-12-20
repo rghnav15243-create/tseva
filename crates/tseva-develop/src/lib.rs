@@ -39,7 +39,7 @@ pub use dng::read_tags as read_tiff_tags;
 mod nafnet;
 pub use nafnet::{ai_denoise_available, denoise_planar, set_denoise_model};
 mod gpu;
-pub use gpu::{adapter_score, compute_gpu_name, pick_adapter, use_gpu};
+pub use gpu::{adapter_score, compute_device, compute_gpu_name, pick_adapter, use_gpu};
 /// The GPU library, for sharing a device with [`use_gpu`].
 pub use wgpu;
 pub use spots::{find_source, Spot, SpotKind};

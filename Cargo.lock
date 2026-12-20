@@ -4610,8 +4610,12 @@ dependencies = [
 name = "tseva-ai"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "image",
+ "pollster",
  "tract-onnx",
+ "tseva-develop",
+ "wgpu",
 ]
 
 [[package]]

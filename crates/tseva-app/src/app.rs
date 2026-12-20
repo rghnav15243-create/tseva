@@ -779,9 +779,24 @@ impl TsevaApp {
         let cmp_ready = self.cmp_screenshot(&mode, self.shot.as_ref().map_or(0, |s| s.1));
         let magnets_ready = self.magnets_screenshot(ctx, &mode, self.shot.as_ref().map_or(0, |s| s.1));
         let lr_ready = self.lr_shot_ready(&mode);
+        if mode.starts_with("sync-match") && self.shot.as_ref().is_some_and(|s| s.1 == 5) && self.selected.is_some() {
+            // Edit the first photo, select all, and sync with Match Look (dialog, or run it).
+            if let Some(id) = self.selected {
+                let _ = self.catalog.set_edit_params(id, "exposure=0.4;contrast=20;shadows=25;temp=8");
+            }
+            self.view = View::Grid;
+            self.also = (0..self.visible.len()).filter_map(|p| self.record_at(p).map(|r| r.id)).filter(|id| Some(*id) != self.selected).collect();
+            self.match_look = true;
+            if mode == "sync-match" {
+                self.open_settings_dialog(workflow::Purpose::Sync);
+            } else {
+                self.sync_now(sync::default_groups());
+            }
+        }
         let Some((path, frames, requested)) = &mut self.shot else { return };
         if *frames == 5 && self.selected.is_some() && mode != "" {
-            if mode == "cull" || find_ready.is_some() || cmp_ready.is_some() || mode.starts_with("magnets") {
+            if mode.starts_with("sync-match") {
+            } else if mode == "cull" || find_ready.is_some() || cmp_ready.is_some() || mode.starts_with("magnets") {
             } else {
                 self.view = View::Loupe;
             }
@@ -808,6 +823,7 @@ impl TsevaApp {
         let limit = if mode == "cull" || find_ready.is_some() || mode.contains("cull") { 60_000 } else if mode.starts_with("develop-lensblur") || mode.starts_with("develop-remove-gen") || mode.starts_with("develop-masks-") { 6_000 } else { 600 };
         let loaded = (loaded && find_ready.is_none() && cmp_ready.is_none() && !mode.starts_with("merge")) || develop_ready || find_ready == Some(true) || cmp_ready == Some(true);
         let loaded = loaded && (!mode.starts_with("lrcat") || lr_ready);
+        let loaded = loaded && (mode != "sync-match-run" || (self.matching.is_none() && *frames > 240));
         // "view-menu" / "develop-menu": right-click the middle of the window once loaded.
         let wants_menu = mode.ends_with("-menu");
         if wants_menu && loaded && self.test_click == 0 {

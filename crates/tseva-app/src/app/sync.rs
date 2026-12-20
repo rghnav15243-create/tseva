@@ -131,7 +131,7 @@ impl TsevaApp {
         self.open_settings_dialog(super::workflow::Purpose::Sync);
     }
 
-    fn sync_now(&mut self, groups: [bool; GROUPS.len()]) {
+    pub(super) fn sync_now(&mut self, groups: [bool; GROUPS.len()]) {
         let Some(src) = self.selected else { return };
         let from = self.params_of(src);
         let targets: Vec<i64> = self.selection().into_iter().filter(|id| *id != src).collect();

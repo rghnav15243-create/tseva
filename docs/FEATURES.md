@@ -21,8 +21,12 @@ The app has four tabs along the top: **Import · View · Edit · Magnets**.
 
 ### Catalogs
 - Your library lives in a catalog file (.tsevacat). Make several (one per client or year), switch between your last 8.
-- Automatic backups: never, weekly or every time TSEVA closes; the last 5 are kept.
-- Edits save themselves a moment after you stop changing them.
+- **Backups you can trust:** daily, weekly or on every close, to a folder you choose. Each backup is opened and checked before it counts; a banner warns if the last one failed or is overdue. Restore a whole catalog (the current one is kept aside), or just one photo's marks and edits, with a before/after table and undo.
+- **Catalog checks:** the catalog is checked every time TSEVA starts. A damaged one is never opened as if fine; you're offered the newest good backup, a repair copy, or read-only. Catalog > Check Catalog runs a full check.
+- **Crash safety:** if TSEVA didn't close properly, it says so next time and offers a check; a crash report stays on your PC (nothing is sent). Edits save themselves a moment after you stop changing them.
+- **Safe imports:** copied and moved files are read back and compared before anything is deleted, and nothing is ever overwritten. An interrupted import can be resumed or rolled back.
+- **Relocate Folders:** photos moved to a new drive are found again in one step, with a preview first.
+- **Import Lightroom Catalog:** reads a Lightroom Classic .lrcat (without changing it) and brings over folders, ratings, flags, colour labels, keywords, captions, collections, stacks, virtual copies and edits. A report lists anything that couldn't come across, such as masks and smart collections.
 - Appearance: Dark, Light or Match Windows.
 
 ### Folders, collections and stacks
@@ -123,12 +127,15 @@ Adds realistic background blur after the fact, using an AI depth map of the phot
 
 ### HDR and Soft Proofing
 - **HDR:** keeps highlights brighter than white (1–4 stops of headroom), with an SDR version for normal screens and a visualisation mode.
+- **Monitor colour management:** TSEVA uses the colour profile Windows has for your monitor, so wide-gamut and calibrated screens show colours correctly (Appearance menu; nothing changes on a standard sRGB screen). Exports are never affected.
 - **Soft Proofing (S):** see how a photo will look in sRGB, Display P3, Adobe RGB or any printer profile on your PC, with out-of-gamut warnings and paper/ink simulation.
 
 ### Comparing and working faster
 - Before/After (\\), split views (Y, Alt+Y), clipping warnings (J), **Reference view** (Shift+R: another photo beside this one to match the look).
 - **History:** every change is a named step; hover to preview, click to go back. **Snapshots** save a version to return to.
 - **Copy / Paste Settings** (Ctrl+Shift+C / V) with a choice of 24 groups, and **Sync Settings** to every selected photo.
+- **Match look** (in Sync Settings): copies an edit to a whole set and adapts Exposure and White Balance to each photo, from the camera's own exposure and white balance, so frames shot a little faster or under shifting auto white balance come out the same. Photos taken in other light are matched by how they look instead. Ctrl+Z undoes it.
+- **Rotate** (Ctrl+[ / Ctrl+]) works in the grid too, on every selected photo.
 - Zoom smoothly to 800% with full RAW detail.
 
 ### Presets: 43 built in, plus your own
@@ -223,7 +230,7 @@ A complete studio for photo fridge magnets: from photo to framed, cropped, quali
 
 ## 8. Cameras and file types
 
-- **RAW:** Sony (ARW), Canon (CR2, CR3), Nikon (NEF), Fujifilm (RAF) and DNG. TSEVA's RAW engine (LibRaw) knows about 1,180 camera models. It's tested most on the Sony A7 IV, A7 III and Canon R10.
+- **RAW:** Sony (ARW, SRF, SR2), Canon (CR3, CR2, CRW), Nikon (NEF, NRW), Fujifilm (RAF), OM System / Olympus (ORF), Panasonic (RW2), Pentax (PEF), Samsung (SRW), Leica (RWL), Hasselblad (3FR, FFF), Phase One (IIQ), GoPro (GPR), DNG and more. TSEVA's RAW engine (LibRaw) knows about 1,180 camera models. It's tested most on the Sony A7 IV, A7 III and Canon R10.
 - **Other photos:** JPEG, PNG, TIFF, HEIC/HEIF (HEIC needs Microsoft's free HEIF extension).
 - **RAW+JPEG pairs** show once, as the RAW.
 - **Videos:** MP4, MOV, M4V, AVI, MTS, M2TS, MKV, 3GP, WMV (HEVC needs Microsoft's HEVC extension).
@@ -233,7 +240,7 @@ A complete studio for photo fridge magnets: from photo to framed, cropped, quali
 ## 9. Speed and hardware
 
 - Built for speed: about 2,000 thumbnails a second, slider changes in 5–25 ms, almost no CPU use while idle, so it's light on a laptop battery.
-- **Graphics cards:** picks the best GPU and driver path for NVIDIA, AMD and Intel, and the dedicated GPU on gaming laptops. Uses it for drawing, blur and noise-reduction steps, and AI Denoise.
+- **Graphics cards:** picks the best GPU and driver path for NVIDIA, AMD and Intel, and the dedicated GPU on gaming laptops. Uses it for drawing, blur and noise-reduction steps, and the AI: Generative Remove (about 0.8 s instead of 15 s on the CPU), landscape masks, objects on click and depth run on the graphics card, with an automatic fallback to the CPU.
 - **CPU:** uses every core and AVX2 instructions where available, with a fallback for older CPUs.
 - AI results (masks, depth, fills, denoise, face and search data) are saved, so they're computed only once per photo.
 
@@ -252,9 +259,9 @@ Face detection (YuNet), face recognition (SFace), expressions (MobileFaceNet), e
 
 ## 11. Not included yet
 
-- Compare and Survey views; a sort-order control in the grid.
+- A sort-order control in the grid.
 - Focus stacking; tethered shooting; map/geotagging; slideshow, book and web modules; cloud sync.
 - Writing edits into XMP files (edits live in the catalog).
 - Per-mask sharpening, noise, curves and grain.
-- AI features other than Denoise run on the CPU (Generative Remove ~9 s, landscape masks ~4.5 s, object masks ~2.4 s, depth ~1.4 s). Moving them to the graphics card is in progress.
+- AI on the graphics card has been tested on AMD; other cards fall back to the CPU if anything goes wrong.
 - Windows only (no Mac or Linux version).

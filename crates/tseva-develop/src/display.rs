@@ -2,7 +2,7 @@
 //!
 //! Photos are rendered as sRGB. To look right on a wide-gamut or calibrated monitor the
 //! pixels are converted from sRGB to the monitor's ICC profile just before they are shown.
-//! LittleCMS builds a 65^3 table once per profile; pixels are then looked up (tetrahedral
+//! LittleCMS builds a 33^3 table once per profile; pixels are then looked up (tetrahedral
 //! interpolation) in parallel. Nothing here touches exports or saved files.
 //!
 //! The active profile is process-wide (`set_profile`): the app installs the detected
@@ -13,7 +13,7 @@ use lcms2::{Flags, Intent, PixelFormat, Profile, Transform};
 use rayon::prelude::*;
 use std::sync::{Arc, RwLock};
 
-const N: usize = 65;
+const N: usize = 33;
 
 /// The grid is spaced evenly in the square root of the sRGB value: dense in the shadows,
 /// where a monitor's curve can differ most from sRGB's.
@@ -91,38 +91,31 @@ impl DisplayLut {
         Ok(DisplayLut { table, idx, frac })
     }
 
-    #[inline(always)]
-    fn at(&self, r: usize, g: usize, b: usize) -> [f32; 4] {
-        self.table[(r * N + g) * N + b]
-    }
-
-    /// One colour, tetrahedral interpolation, result 0..255 (float).
+    /// One colour, tetrahedral interpolation, result 0..255 (float). Branch-free: the
+    /// fractions are sorted with compare-and-select, then the path c0 -> c1 -> c2 -> c3
+    /// through the cell follows that order.
     #[inline(always)]
     fn lookup(&self, rgb: [u8; 3]) -> [f32; 3] {
-        let (r, g, b) = (self.idx[rgb[0] as usize] as usize, self.idx[rgb[1] as usize] as usize, self.idx[rgb[2] as usize] as usize);
-        let (x, y, z) = (self.frac[rgb[0] as usize], self.frac[rgb[1] as usize], self.frac[rgb[2] as usize]);
-        let c000 = self.at(r, g, b);
-        let c111 = self.at(r + 1, g + 1, b + 1);
-        // The path through the cube's corners depends on the order of the fractions.
-        let (a, ca, b2, cb) = if x >= y {
-            if y >= z {
-                (x, self.at(r + 1, g, b), y, self.at(r + 1, g + 1, b)) // x >= y >= z
-            } else if x >= z {
-                (x, self.at(r + 1, g, b), z, self.at(r + 1, g, b + 1)) // x >= z > y
-            } else {
-                (z, self.at(r, g, b + 1), x, self.at(r + 1, g, b + 1)) // z > x >= y
-            }
-        } else if x >= z {
-            (y, self.at(r, g + 1, b), x, self.at(r + 1, g + 1, b)) // y > x >= z
-        } else if y >= z {
-            (y, self.at(r, g + 1, b), z, self.at(r, g + 1, b + 1)) // y >= z > x
-        } else {
-            (z, self.at(r, g, b + 1), y, self.at(r, g + 1, b + 1)) // z > y > x
-        };
-        let lo = x.min(y).min(z);
+        let (ir, ig, ib) = (rgb[0] as usize, rgb[1] as usize, rgb[2] as usize);
+        let base = (self.idx[ir] as usize * N + self.idx[ig] as usize) * N + self.idx[ib] as usize;
+        // Keys: fraction bits (non-negative floats order like integers) over the index step.
+        let ka = (self.frac[ir].to_bits() as u64) << 32 | (N * N) as u64;
+        let kb = (self.frac[ig].to_bits() as u64) << 32 | N as u64;
+        let kc = (self.frac[ib].to_bits() as u64) << 32 | 1;
+        let hi = ka.max(kb).max(kc);
+        let lo = ka.min(kb).min(kc);
+        let mid = ka.wrapping_add(kb).wrapping_add(kc).wrapping_sub(hi).wrapping_sub(lo);
+        let f = |k: u64| (f32::from_bits((k >> 32) as u32), (k & 0xffff_ffff) as usize);
+        let (a, b, c) = (f(hi), f(mid), f(lo));
+        let i1 = base + a.1;
+        let i2 = i1 + b.1;
+        let i3 = i2 + c.1;
+        debug_assert!(i3 < self.table.len());
+        // SAFETY: idx <= N-2 so every corner is inside the N^3 table.
+        let (c0, c1, c2, c3) = unsafe { (*self.table.get_unchecked(base), *self.table.get_unchecked(i1), *self.table.get_unchecked(i2), *self.table.get_unchecked(i3)) };
         let mut o = [0f32; 3];
         for j in 0..3 {
-            o[j] = c000[j] + a * (ca[j] - c000[j]) + b2 * (cb[j] - ca[j]) + lo * (c111[j] - cb[j]);
+            o[j] = c0[j] + a.0 * (c1[j] - c0[j]) + b.0 * (c2[j] - c1[j]) + c.0 * (c3[j] - c2[j]);
         }
         o
     }
@@ -246,8 +239,8 @@ mod tests {
         DisplayProfile::from_bytes(icc_profile(ColorSpace::DisplayP3)).unwrap()
     }
 
-    fn direct(p: &DisplayProfile) -> Transform<[u8; 3], [u8; 3]> {
-        Transform::new_flags(&Profile::new_srgb(), PixelFormat::RGB_8, &p.open().unwrap(), PixelFormat::RGB_8, Intent::RelativeColorimetric, Flags::BLACKPOINT_COMPENSATION | Flags::NO_CACHE).unwrap()
+    fn direct(p: &DisplayProfile) -> Transform<[u16; 3], [u16; 3]> {
+        Transform::new_flags(&Profile::new_srgb(), PixelFormat::RGB_16, &p.open().unwrap(), PixelFormat::RGB_16, Intent::RelativeColorimetric, Flags::BLACKPOINT_COMPENSATION | Flags::NO_CACHE).unwrap()
     }
 
     #[test]
@@ -269,8 +262,10 @@ mod tests {
                 samples.push([0, 255, v]);
                 samples.push([v, 0, 255]);
             }
-            let mut want = vec![[0u8; 3]; samples.len()];
-            t.transform_pixels(&samples, &mut want);
+            let wide: Vec<[u16; 3]> = samples.iter().map(|s| s.map(|v| v as u16 * 257)).collect();
+            let mut want16 = vec![[0u16; 3]; samples.len()];
+            t.transform_pixels(&wide, &mut want16);
+            let want: Vec<[u8; 3]> = want16.iter().map(|c| c.map(|v| ((v as u32 + 128) / 257) as u8)).collect();
             for (s, w) in samples.iter().zip(&want) {
                 let g = lut.convert(*s);
                 for j in 0..3 {
@@ -280,9 +275,7 @@ mod tests {
                 }
             }
             println!("{}: max error {worst}, channels over 2 levels: {over} of {}", prof.name, samples.len() * 3);
-            // The table interpolates across the sharp bend where a saturated dark colour
-            // leaves the monitor's gamut; that costs a few levels in a handful of pixels.
-            assert!(worst <= 6 && over * 5000 <= samples.len() * 3, "{} max error {worst}, {over} over", prof.name);
+            assert!(worst <= 2, "{} max error {worst}, {over} over", prof.name);
         }
     }
 
@@ -308,12 +301,27 @@ mod tests {
     fn apply_cost_for_edit_preview() {
         let lut = DisplayLut::build(&p3()).unwrap();
         let (w, h) = (2400usize, 1600usize);
-        let mut buf: Vec<u8> = (0..w * h * 4).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+        // A photo-like image: smooth gradients with some noise.
+        let mut buf: Vec<u8> = (0..w * h * 4)
+            .map(|i| {
+                let (px, c) = (i / 4, i % 4);
+                let (x, y) = (px % w, px / w);
+                ((x * 255 / w + y * 90 / h + c * 20) as u32 + (i as u32).wrapping_mul(2654435761) % 6) as u8
+            })
+            .collect();
         lut.apply_rgba(&mut buf);
-        let t = std::time::Instant::now();
-        for _ in 0..10 {
+        let mut best = f64::MAX;
+        for _ in 0..20 {
+            let t = std::time::Instant::now();
             lut.apply_rgba(&mut buf);
+            best = best.min(t.elapsed().as_secs_f64() * 1000.0);
         }
-        println!("2400x1600 apply: {:.2} ms", t.elapsed().as_secs_f64() * 100.0);
+        let t = std::time::Instant::now();
+        for p in buf[..4 * 400_000].chunks_exact_mut(4) {
+            let o = lut.convert([p[0], p[1], p[2]]);
+            p[..3].copy_from_slice(&o);
+        }
+        println!("single thread: {:.1} Mpx/s", 0.4 / t.elapsed().as_secs_f64());
+        println!("2400x1600 apply (best of 20): {best:.2} ms");
     }
 }

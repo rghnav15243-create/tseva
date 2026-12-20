@@ -31,6 +31,8 @@ use tract_onnx::tract_core::ops::source::TypedSource;
 use tract_onnx::tract_hir::internal::DimLike;
 use wgpu::util::DeviceExt;
 
+use crate::Result;
+
 macro_rules! bail {
     ($($t:tt)*) => {
         return Err(TractError::msg(format!($($t)*)))
@@ -277,6 +279,36 @@ fn flat_groups(n: usize) -> (u32, u32, u32) {
 
 // ---------------------------------------------------------------------------------------------
 // The model
+
+/// A model at fixed input shapes that runs on the graphics card when it can and otherwise on
+/// the CPU (tract's optimised plan, built the first time it's needed).
+pub struct Runner {
+    gpu: Option<GpuModel>,
+    failed: std::sync::atomic::AtomicBool,
+    cpu: OnceLock<Option<crate::Plan>>,
+    load_cpu: Box<dyn Fn() -> Result<crate::Plan> + Send + Sync>,
+}
+
+impl Runner {
+    /// `path` and `inputs` describe the model for the card; `load_cpu` builds the CPU plan.
+    pub fn new(path: &std::path::Path, inputs: &[(DatumType, &[usize])], load_cpu: impl Fn() -> Result<crate::Plan> + Send + Sync + 'static) -> Self {
+        let gpu = crate::timing::time("ai gpu load", || GpuModel::load(path, inputs));
+        Runner { gpu, failed: Default::default(), cpu: OnceLock::new(), load_cpu: Box::new(load_cpu) }
+    }
+
+    pub fn run(&self, inputs: TVec<TValue>) -> TractResult<TVec<TValue>> {
+        if let Some(g) = &self.gpu {
+            if !self.failed.load(std::sync::atomic::Ordering::Relaxed) {
+                match crate::timing::time("ai gpu run", || g.run(inputs.clone())) {
+                    Some(o) => return Ok(o),
+                    None => self.failed.store(true, std::sync::atomic::Ordering::Relaxed),
+                }
+            }
+        }
+        let plan = self.cpu.get_or_init(|| crate::timing::time("ai cpu load", || (self.load_cpu)()).map_err(|e| eprintln!("model: {e}")).ok());
+        crate::timing::time("ai cpu run", || plan.as_ref().ok_or_else(|| format_err!("model not available"))?.run(inputs))
+    }
+}
 
 /// A model prepared for the card. Cheap to share; runs one at a time.
 pub struct GpuModel {
@@ -1279,5 +1311,62 @@ impl<'a> Run<'a> {
         self.dispatch("resize", pm, [Some(&a), None, None], &out, flat_groups(n));
         self.put(node, out, osh);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn neighbouring_axes_merge() {
+        // Contiguous axes become one; a broadcast axis (stride 0) stays apart from a real one.
+        let (d, s) = collapse(&[2, 3, 4], &[&[12, 4, 1], &[0, 4, 1]]).unwrap();
+        assert_eq!(d, vec![2, 12]);
+        assert_eq!(s, vec![vec![12, 1], vec![0, 1]]);
+        let (d, _) = collapse(&[1, 5, 1], &[&[5, 1, 1]]).unwrap();
+        assert_eq!(d, vec![5]);
+        assert!(collapse(&[2, 2, 2, 2, 2, 2, 2], &[&[1000, 100, 10, 7, 5, 3, 1]]).is_none());
+    }
+
+    /// Runs `file` on the card and on the CPU at `inputs` and compares; skips quietly without a
+    /// card or the model.
+    fn same_as_cpu(file: &str, inputs: &[(DatumType, Vec<usize>)], tolerance: f32) {
+        let Some(dir) = crate::find_models(None) else { return };
+        let path = dir.join(file);
+        if !path.is_file() || !available() {
+            return;
+        }
+        let facts: Vec<(DatumType, &[usize])> = inputs.iter().map(|(d, s)| (*d, &s[..])).collect();
+        let g = GpuModel::load(&path, &facts).expect("model for the card");
+        let vals: TVec<TValue> = inputs
+            .iter()
+            .map(|(dt, s)| {
+                let n: usize = s.iter().product();
+                if *dt == i64::datum_type() {
+                    Tensor::from_shape(s, &vec![1i64; n]).unwrap().into_tvalue()
+                } else {
+                    Tensor::from_shape(s, &(0..n).map(|i| (i as f32 * 0.37).sin() * 0.5 + 0.5).collect::<Vec<f32>>()).unwrap().into_tvalue()
+                }
+            })
+            .collect();
+        let got = g.run(vals.clone()).expect("run on the card");
+        let want = crate::depth::load_fixed(&path, &facts).unwrap().run(vals).unwrap();
+        for (a, b) in got.iter().zip(want.iter()) {
+            let (a, b) = (a.to_plain_array_view::<f32>().unwrap(), b.to_plain_array_view::<f32>().unwrap());
+            assert_eq!(a.shape(), b.shape());
+            let worst = a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs() / (1.0 + y.abs())).fold(0f32, f32::max);
+            assert!(worst < tolerance, "{file}: relative difference {worst}");
+        }
+    }
+
+    #[test]
+    fn depth_model_matches_cpu() {
+        same_as_cpu(crate::DEPTH_FILE, &[(f32::datum_type(), vec![1, 3, 126, 126])], 1e-3);
+    }
+
+    #[test]
+    fn landscape_model_matches_cpu() {
+        same_as_cpu(crate::LANDSCAPE_FILE, &[(f32::datum_type(), vec![1, 3, 64, 96]), (i64::datum_type(), vec![1, 64, 64])], 1e-3);
     }
 }

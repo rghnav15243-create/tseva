@@ -3,14 +3,15 @@
 
 use super::*;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use crate::gpuexec::Runner;
+use std::sync::{Arc, Mutex};
 
 pub const DEPTH_FILE: &str = "depth_anything_v2_small.onnx";
 
 /// The model, optimised once per input shape (photos of one camera share a shape).
 pub struct DepthModel {
     path: PathBuf,
-    plans: Mutex<HashMap<(usize, usize), Plan>>,
+    plans: Mutex<HashMap<(usize, usize), Arc<Runner>>>,
 }
 
 /// An ONNX file whose saved intermediate shapes use symbols tract can't unify with fixed
@@ -43,7 +44,9 @@ impl DepthModel {
             match plans.get(&(mw as usize, mh as usize)) {
                 Some(p) => p.clone(),
                 None => {
-                    let p = load_fixed(&self.path, &[(f32::datum_type(), &[1, 3, mh as usize, mw as usize])]).map_err(|e| eprintln!("depth model: {e}")).ok()?;
+                    let shape = [1, 3, mh as usize, mw as usize];
+                    let path = self.path.clone();
+                    let p = Arc::new(Runner::new(&self.path, &[(f32::datum_type(), &shape)], move || load_fixed(&path, &[(f32::datum_type(), &shape)])));
                     plans.insert((mw as usize, mh as usize), p.clone());
                     p
                 }

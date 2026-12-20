@@ -4648,6 +4648,7 @@ dependencies = [
 name = "tseva-catalog"
 version = "1.0.0"
 dependencies = [
+ "blake3",
  "image",
  "rusqlite",
  "tseva-cull",

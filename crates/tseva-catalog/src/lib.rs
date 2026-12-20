@@ -15,6 +15,7 @@ mod library;
 mod people;
 pub use people::{FaceRow, NewFace, Person};
 pub mod xmp;
+pub mod lrcat;
 pub use library::{format_capture_time, parse_capture_time, Collection, CollectionKind, FolderInfo, Meta, MetaField, Stack};
 
 #[derive(Debug)]

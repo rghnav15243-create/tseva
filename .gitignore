@@ -15,3 +15,6 @@
 # website (its photos stay out of the repository)
 /site
 wrangler.jsonc
+
+# notes for Claude (personal)
+CLAUDE.md
